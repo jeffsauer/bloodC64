@@ -48,19 +48,61 @@ pub struct Voice {
 
 pub fn Voice.new() -> Voice { Voice { freq: 0, pw: 0, ctrl: 0, adsr: [0, 0, 0, 0], phase: 0x555555, env: 0xaa, lfsr: 0x7fff, exp_cnt: 0, env_pipe: 0, exp_pipe: 0, state_pipe: 0, next_env_state: 0, env_state: 4, noise: 0x7fffff, pulse_out: 0, msb_rising: false } }
 
-@derive(Copy)
 pub struct Sid {
     pub voices: [Voice; 3]
     pub regs: [u8; 32]
-    pub vhp: i64 // HP integrator output (filter input minus BP)
-    pub vbp: i64 // BP integrator output
-    pub vlp: i64 // LP integrator output
+    pub fmc: Fmc // reSIDfp analog filter tables (6581 or 8580)
+    // Filter state (reSIDfp Filter::clock)
+    pub vhp: i32
+    pub vbp: i32
+    pub vlp: i32
+    pub filt_out: u16
+    pub fc: u16
+    pub filt1: bool
+    pub filt2: bool
+    pub filt3: bool
+    pub filte: bool
+    pub lp: bool
+    pub bp: bool
+    pub hp: bool
+    pub voice3off: bool
+    pub vol: u8
+    pub summer_base: u64
+    pub summer_size: u64
+    pub mixer_base: u64
+    pub mixer_size: u64
+    pub volume_base: u64
+    pub resonance_base: u64
+    // Integrator state
+    pub hp_vx: i32
+    pub hp_vc: i32
+    pub bp_vx: i32
+    pub bp_vc: i32
+    pub hp_nvddt_vw_2: u32 // 6581: ((nVddt - Vw)^2) >> 1
+    pub bp_nvddt_vw_2: u32
+    pub n_dac: u16 // 8580: normalized current factor
+    pub n_vgt: u16 // 8580: Vgt normalized
     pub model_8580: bool
     pub sample_accum: u64
 }
 
 pub fn Sid.new(model_8580: bool) -> Sid {
-    Sid { voices: [Voice.new(), Voice.new(), Voice.new()], regs: [0; 32], vhp: 0, vbp: 0, vlp: 0, model_8580, sample_accum: 0 }
+    let fmc = if model_8580 { Fmc.new8580() } else { Fmc.new6581() }
+    let sid = Sid {
+        voices: [Voice.new(), Voice.new(), Voice.new()],
+        regs: [0; 32],
+        fmc,
+        vhp: 0, vbp: 0, vlp: 0, filt_out: 32768, fc: 0,
+        filt1: false, filt2: false, filt3: false, filte: false,
+        lp: false, bp: false, hp: false, voice3off: false, vol: 0,
+        summer_base: 0, summer_size: 2 << 16, mixer_base: 0, mixer_size: 1, volume_base: 0, resonance_base: 0,
+        hp_vx: 16384, hp_vc: 16384, bp_vx: 16384, bp_vc: 16384,
+        hp_nvddt_vw_2: 0, bp_nvddt_vw_2: 0, n_dac: 0, n_vgt: 0,
+        model_8580, sample_accum: 0,
+    }
+    update_mixing(mut sid)
+    update_center_frequency(mut sid)
+    sid
 }
 
 pub fn Sid.reset(mut sid: Sid) {
@@ -69,6 +111,22 @@ pub fn Sid.reset(mut sid: Sid) {
     sid.vhp = 0
     sid.vbp = 0
     sid.vlp = 0
+    sid.fc = 0
+    sid.filt1 = false
+    sid.filt2 = false
+    sid.filt3 = false
+    sid.filte = false
+    sid.lp = false
+    sid.bp = false
+    sid.hp = false
+    sid.voice3off = false
+    sid.vol = 0
+    sid.hp_vx = 16384
+    sid.hp_vc = 16384
+    sid.bp_vx = 16384
+    sid.bp_vc = 16384
+    update_mixing(mut sid)
+    update_center_frequency(mut sid)
 }
 
 pub fn Sid.read(sid: Sid, addr: u16) -> u8 {
@@ -108,6 +166,27 @@ pub fn Sid.write(mut sid: Sid, addr: u16, v: u8) {
             6 => { sid.voices[voice].adsr[1] = v } // $D406 = sustain (hi) / release (lo)
             _ => ()
         }
+    }
+    match reg {
+        0x15 => { sid.fc = (sid.fc & 0x7f8) | (v & 0x07).to_u16(); update_center_frequency(mut sid) }
+        0x16 => { sid.fc = (((v.to_u64() << 3) & 0x7f8).to_u16()) | (sid.fc & 0x07); update_center_frequency(mut sid) }
+        0x17 => {
+            sid.filt1 = (v & 0x01) != 0
+            sid.filt2 = (v & 0x02) != 0
+            sid.filt3 = (v & 0x04) != 0
+            sid.filte = (v & 0x08) != 0
+            sid.resonance_base = ((v >> 4).to_u64() << 16)
+            update_mixing(mut sid)
+        }
+        0x18 => {
+            sid.vol = v & 0x0f
+            sid.lp = (v & 0x10) != 0
+            sid.bp = (v & 0x20) != 0
+            sid.hp = (v & 0x40) != 0
+            sid.voice3off = (v & 0x80) != 0
+            update_mixing(mut sid)
+        }
+        _ => ()
     }
 }
 
@@ -310,46 +389,149 @@ pub fn Sid.clock(mut sid: Sid) {
             }
         }
     }
-    // Filter: two-integrator biquad clocked per CPU cycle. HP
-    // integrator takes the routed sum minus BP plus resonance
-    // feedback from LP; BP and LP integrate with alpha = (cutoff+1)/45760
-    // (the sample-rate alpha (cutoff+1)/2048 divided by ~22.35 cycles
-    // per audio sample).
-    let cutoff = (sid.regs[0x15].to_u64() | (sid.regs[0x16].to_u64() << 8)).to_i64()
-    let res = (sid.regs[0x17] >> 4).to_i64()
-    let filt = sid.regs[0x17]
-    let vsum: i64 = 0
+    // Filter: reSIDfp analog two-integrator filter (Filter::clock).
+    filter_clock(mut sid)
+}
+
+priv fn update_mixing(mut sid: Sid) {
+    let nsum: u64 = 0
+    let nmix: u64 = 0
+    if sid.filt1 { nsum = nsum + 1 } else { nmix = nmix + 1 }
+    if sid.filt2 { nsum = nsum + 1 } else { nmix = nmix + 1 }
+    if sid.filt3 { nsum = nsum + 1 } else if !sid.voice3off { nmix = nmix + 1 }
+    if sid.filte { nsum = nsum + 1 } else { nmix = nmix + 1 }
+    if sid.lp { nmix = nmix + 1 }
+    if sid.bp { nmix = nmix + 1 }
+    if sid.hp { nmix = nmix + 1 }
+    // summer_offset: section i starts at [0, 2<<16, 5<<16, 9<<16, 14<<16]
+    sid.summer_base = match nsum { 0 => 0, 1 => 2 << 16, 2 => 5 << 16, 3 => 9 << 16, _ => 14 << 16 }
+    // mixer_offset: [0, 1, 1+(1<<16), 1+(1+2)<<16, ...]
+    sid.mixer_base = match nmix {
+        0 => 0, 1 => 1, 2 => 1 + (1 << 16), 3 => 1 + (3 << 16), 4 => 1 + (6 << 16),
+        5 => 1 + (10 << 16), 6 => 1 + (15 << 16), _ => 1 + (21 << 16)
+    }
+    sid.volume_base = (sid.vol.to_u64() << 16)
+    sid.summer_size = (2 + nsum) << 16
+    sid.mixer_size = if nmix == 0 { 1 } else { nmix << 16 }
+}
+
+priv fn update_center_frequency(mut sid: Sid) {
+    if sid.model_8580 {
+        // 8580: wl from the 11-bit FC DAC (DAC_WL0 accumulation).
+        let wl: f64 = 0.0
+        let dac_wl: f64 = 0.00615
+        if sid.fc != 0 {
+            for i in 0..11 {
+                if (sid.fc & (1u64 << i).to_u16()) != 0 { wl = wl + dac_wl }
+                dac_wl = dac_wl * 2.0
+            }
+        } else {
+            wl = dac_wl / 2.0
+        }
+        sid.n_dac = ((131072.0 * sid.fmc.curr_factor_coeff * wl).to_u16())
+        // cp = 1.5 (setFilterCurve(0.5)); Vg = Vref * cp.
+        sid.n_vgt = (sid.fmc.n16 * (sid.fmc.vref * 1.5 - sid.fmc.vth - sid.fmc.vmin)).to_u16()
+    } else {
+        let vw = sid.fmc.f0_dac[sid.fc.to_u64()]
+        let n_vddt = (sid.fmc.n16 * (sid.fmc.vddt - sid.fmc.vmin)).to_u16()
+        let d = n_vddt.to_u32() - vw.to_u32()
+        sid.hp_nvddt_vw_2 = (d * d) >> 1
+        sid.bp_nvddt_vw_2 = (d * d) >> 1
+    }
+}
+
+priv fn norm_voice(fmc: Fmc, v: f64, env: u16) -> i32 {
+    let dc = if fmc.is_8580 { fmc.vref } else { fmc.voice_dc[env.to_u64()] }
+    (fmc.n16 * (v * fmc.vvr + dc - fmc.vmin)).to_i32()
+}
+
+priv fn clamp_idx(v: i32, max: u64) -> u64 {
+    if v < 0 { 0 } else if v.to_u64() >= max { max - 1 } else { v.to_u64() }
+}
+
+// Integrator6581::solve: snake + VCR currents, one fixpoint step.
+priv fn solve6581(fmc: Fmc, vi: i32, vx: i32, vc: i32, nvddt_vw_2: u32) -> (i32, i32, i32) {
+    let n_vddt = (fmc.n16 * (fmc.vddt - fmc.vmin)).to_u16()
+    let n_vt = (fmc.n16 * (fmc.vth - fmc.vmin)).to_u16()
+    let n_vmin = (fmc.n16 * fmc.vmin).to_u16()
+    let vgst = n_vddt.to_u32() - vx.to_u32()
+    let vgdt = n_vddt.to_u32() - vi.to_u32()
+    let vgst_2 = vgst * vgst
+    let vgdt_2 = vgdt * vgdt
+    let n_snake = ((8192.0 * fmc.curr_factor_coeff * (1.0 / 115.0)).to_u16().to_i32()) * (((vgst_2.to_i64() - vgdt_2.to_i64()) >> 15).to_i32())
+    let n_vg = fmc.vcr_n_vg[((nvddt_vw_2 + (vgdt_2 >> 1)) >> 16).to_u64()]
+    let k_vgt = (n_vg.to_i32() - n_vt.to_i32()) - n_vmin.to_i32()
+    let k_vs = (k_vgt - vx) - (-32768)
+    let k_vd = (k_vgt - vi) - (-32768)
+    let if_v = (fmc.vcr_n_ids_term[k_vs.to_u64()] * fmc.vcr_mult).to_u16().to_u32() << 15
+    let ir_v = (fmc.vcr_n_ids_term[k_vd.to_u64()] * fmc.vcr_mult).to_u16().to_u32() << 15
+    let n_vcr = if_v.to_i32() - ir_v.to_i32()
+    let vc2 = vc + n_snake + n_vcr
+    let tmp = (vc2 >> 15) - (-32768)
+    let vx2 = fmc.opamp_rev[clamp_idx(tmp, 65536)]
+    (vx2.to_i32() - (vc2 >> 14), vx2.to_i32(), vc2)
+}
+
+// Integrator8580::solve: DAC current only.
+priv fn solve8580(fmc: Fmc, vi: i32, vx: i32, vc: i32, n_dac: u16, n_vgt: u16) -> (i32, i32, i32) {
+    let vgst = n_vgt.to_u32() - vx.to_u32()
+    let vgdt = if vi.to_u32() < n_vgt.to_u32() { n_vgt.to_u32() - vi.to_u32() } else { 0 }
+    let vgst_2 = vgst * vgst
+    let vgdt_2 = vgdt * vgdt
+    let n_i_dac = (n_dac.to_i32() * (((vgst_2.to_i64() - vgdt_2.to_i64()) >> 15).to_i32())) >> 4
+    let vc2 = vc + n_i_dac
+    let tmp = (vc2 >> 15) - (-32768)
+    let vx2 = fmc.opamp_rev[clamp_idx(tmp, 65536)]
+    (vx2.to_i32() - (vc2 >> 14), vx2.to_i32(), vc2)
+}
+
+priv fn filter_clock(mut sid: Sid) {
+    // Voice outputs as floats in [-1, 1] (wavDAC * envDAC).
+    let floats: [f64; 3] = [0.0, 0.0, 0.0]
     for i in 0..3 {
         let (v, nv) = voice_output(mut sid.voices[i], sid.voices[(i + 2) % 3].phase, sid.model_8580)
         sid.voices[i] = nv
-        if (filt & (1u64 << i).to_u8()) != 0 { vsum = vsum + v }
+        floats[i] = v.to_f64() / 2048.0
     }
-    sid.vhp = vsum - sid.vbp + ((res * sid.vlp) >> 4)
-    sid.vbp = sid.vbp + (((sid.vhp - sid.vbp) * (cutoff + 1)) / 45760)
-    sid.vlp = sid.vlp + (((sid.vbp - sid.vlp) * (cutoff + 1)) / 45760)
+    let routed = [sid.filt1, sid.filt2, sid.filt3]
+    let vsum: i32 = 0
+    for i in 0..3 {
+        if routed[i] { vsum = vsn(vsum, i, floats, sid) }
+    }
+    vsum = vsum + sid.vlp
+    vsum = vsum + sid.fmc.resonance[clamp_idx(sid.vbp, 65536) + sid.resonance_base].to_i32()
+    sid.vhp = sid.fmc.summer[clamp_idx(vsum, sid.summer_size) + sid.summer_base].to_i32()
+    if sid.model_8580 {
+        let (vbp, vx, vc) = solve8580(sid.fmc, sid.vhp, sid.hp_vx, sid.hp_vc, sid.n_dac, sid.n_vgt)
+        sid.vbp = vbp; sid.hp_vx = vx; sid.hp_vc = vc
+        let (vlp, vx2, vc2) = solve8580(sid.fmc, sid.vbp, sid.bp_vx, sid.bp_vc, sid.n_dac, sid.n_vgt)
+        sid.vlp = vlp; sid.bp_vx = vx2; sid.bp_vc = vc2
+    } else {
+        let (vbp, vx, vc) = solve6581(sid.fmc, sid.vhp, sid.hp_vx, sid.hp_vc, sid.hp_nvddt_vw_2)
+        sid.vbp = vbp; sid.hp_vx = vx; sid.hp_vc = vc
+        let (vlp, vx2, vc2) = solve6581(sid.fmc, sid.vbp, sid.bp_vx, sid.bp_vc, sid.bp_nvddt_vw_2)
+        sid.vlp = vlp; sid.bp_vx = vx2; sid.bp_vc = vc2
+    }
+    let vmix: i32 = 0
+    for i in 0..3 {
+        if !routed[i] && !(i == 2 && sid.voice3off) {
+            let v = if sid.model_8580 { floats[i] } else { floats[i] * 1.07 }
+            vmix = vmix + norm_voice(sid.fmc, v, sid.voices[i].env)
+        }
+    }
+    if sid.lp { vmix = vmix + sid.vlp }
+    if sid.bp { vmix = vmix + sid.vbp }
+    if sid.hp { vmix = vmix + sid.vhp }
+    let mix_idx = clamp_idx(vmix, sid.mixer_size) + sid.mixer_base
+    sid.filt_out = sid.fmc.volume[clamp_idx(sid.fmc.mixer[mix_idx].to_i32(), 65536) + sid.volume_base]
+}
+
+priv fn vsn(acc: i32, i: u64, floats: [f64; 3], sid: Sid) -> i32 {
+    acc + norm_voice(sid.fmc, floats[i], sid.voices[i].env)
 }
 
 pub fn Sid.sample(mut sid: Sid) -> i16 {
-    // D417: bits 0-2 route voices through the filter, bit 3 = external.
-    // D418: bits 4-6 = low/band/high-pass modes, bit 7 mutes voice 3
-    // when unrouted, bits 0-3 = volume.
-    let filt = sid.regs[0x17]
-    let modes = sid.regs[0x18] & 0x70
-    let direct: i64 = 0
-    for i in 0..3 {
-        let (v, nv) = voice_output(mut sid.voices[i], sid.voices[(i + 2) % 3].phase, sid.model_8580)
-        sid.voices[i] = nv
-        if (filt & (1u64 << i).to_u8()) != 0 { () } // routed: handled by filter clock
-        else if i == 2 && (sid.regs[0x18] & 0x80) != 0 { () }
-        else { direct = direct + v }
-    }
-    let value = direct
-    if modes != 0 {
-        if (modes & 0x10) != 0 { value = value + sid.vlp }
-        if (modes & 0x20) != 0 { value = value + sid.vbp }
-        if (modes & 0x40) != 0 { value = value + sid.vhp }
-    }
-    // Modes off: Vfilt = 0, so routed voices are lost (reSID).
-    let volume = (sid.regs[0x18] & 0x0f).to_i64()
-    ((value * volume * 2) / 15).to_i16()
+    // Filter::clock result is a normalized 16-bit value (0..65535,
+    // centred at 32768); scale to i16 like reSID's resampler output.
+    ((sid.filt_out.to_i64() - 32768) / 8).to_i16()
 }

@@ -1,0 +1,404 @@
+namespace bloodC64
+
+// reSIDfp analog filter model (src/lib/libresidfp):
+// FilterModelConfig (summer/mixer/volume/resonance/opamp_rev
+// tables), OpAmp (Newton-Raphson root solve), Dac (kinked R-2R
+// ladder), Spline (Monotone cubic). Built once per Sid.
+
+@derive(Copy)
+pub struct SplineParam { pub x1: f64, pub x2: f64, pub a: f64, pub b: f64, pub c: f64, pub d: f64 }
+
+pub struct Spline {
+    pub params: Vec<SplineParam>
+    pub cache: u64 // index of the segment last evaluated
+}
+
+pub fn Spline.new(input: Vec<(f64, f64)>) -> Spline {
+    let n = input.len()
+    let coeff_len = n - 1
+    let dxs: Vec<f64> = Vec.new()
+    let ms: Vec<f64> = Vec.new()
+    for i in 0..coeff_len {
+        let dx = input[i + 1].0 - input[i].0
+        dxs.push(dx)
+        ms.push((input[i + 1].1 - input[i].1) / dx)
+    }
+    let params: Vec<SplineParam> = Vec.new()
+    for _ in 0..n { params.push(SplineParam { x1: 0.0, x2: 0.0, a: 0.0, b: 0.0, c: 0.0, d: 0.0 }) }
+    // Degree-1 coefficients
+    params[0] = SplineParam { x1: 0.0, x2: 0.0, a: 0.0, b: 0.0, c: ms[0], d: 0.0 }
+    for i in 1..coeff_len {
+        let m = ms[i - 1]
+        let m_next = ms[i]
+        let c = if m * m_next <= 0.0 { 0.0 } else {
+            let dx = dxs[i - 1]
+            let dx_next = dxs[i]
+            let common = dx + dx_next
+            3.0 * common / ((common + dx_next) / m + (common + dx) / m_next)
+        }
+        params[i] = SplineParam { x1: 0.0, x2: 0.0, a: 0.0, b: 0.0, c, d: 0.0 }
+    }
+    params[coeff_len] = SplineParam { x1: 0.0, x2: 0.0, a: 0.0, b: 0.0, c: ms[coeff_len - 1], d: 0.0 }
+    // Degree-2 and degree-3 coefficients
+    for i in 0..coeff_len {
+        let c1 = params[i].c
+        let m = ms[i]
+        let inv_dx = 1.0 / dxs[i]
+        let common = c1 + params[i + 1].c - m - m
+        params[i] = SplineParam {
+            x1: input[i].0,
+            x2: input[i + 1].0,
+            a: common * inv_dx * inv_dx,
+            b: (m - c1 - common) * inv_dx,
+            c: c1,
+            d: input[i].1,
+        }
+    }
+    // Fix the upper range: interpolate outside original bounds if necessary.
+    params[coeff_len - 1] = SplineParam { x1: params[coeff_len - 1].x1, x2: 1.0e30, a: params[coeff_len - 1].a, b: params[coeff_len - 1].b, c: params[coeff_len - 1].c, d: params[coeff_len - 1].d }
+    Spline { params, cache: 0 }
+}
+
+// Evaluate the spline at x, returning (value, derivative).
+pub fn Spline.evaluate(mut spline: Spline, x: f64) -> (f64, f64) {
+    let c = spline.cache
+    if x < spline.params[c].x1 || x > spline.params[c].x2 {
+        for i in 0..spline.params.len() {
+            if x <= spline.params[i].x2 { c = i; break }
+        }
+        spline.cache = c
+    }
+    let p = spline.params[c]
+    let diff = x - p.x1
+    let out_x = ((p.a * diff + p.b) * diff + p.c) * diff + p.d
+    let out_y = (3.0 * p.a * diff + 2.0 * p.b) * diff + p.c
+    (out_x, out_y)
+}
+
+pub struct OpAmp {
+    pub spline: Spline
+    pub vddt: f64
+    pub vmin: f64
+    pub vmax: f64
+    pub x: f64 // cached root guess
+}
+
+pub fn OpAmp.new(input: Vec<(f64, f64)>, vddt: f64, vmin: f64, vmax: f64) -> OpAmp {
+    OpAmp { spline: Spline.new(input), vddt, vmin, vmax, x: vmin }
+}
+
+pub fn OpAmp.reset(mut opamp: OpAmp) { opamp.x = opamp.vmin }
+
+pub fn OpAmp.solve(mut opamp: OpAmp, n: f64, vi: f64) -> f64 {
+    let ak = opamp.vmin
+    let bk = opamp.vmax
+    let a = n + 1.0
+    let b = opamp.vddt
+    let b_vi = if b > vi { b - vi } else { 0.0 }
+    let c = n * (b_vi * b_vi)
+    loop {
+        let xk = opamp.x
+        let (vo, dvo) = Spline.evaluate(mut opamp.spline, xk)
+        let b_vx = if b > xk { b - xk } else { 0.0 }
+        let b_vo = if b > vo { b - vo } else { 0.0 }
+        let f = a * (b_vx * b_vx) - c - (b_vo * b_vo)
+        let df = 2.0 * (b_vo * dvo - a * b_vx)
+        opamp.x = xk - f / df
+        if (opamp.x - xk).abs() < 1.0e-8 {
+            let (out, _) = Spline.evaluate(mut opamp.spline, opamp.x)
+            return out
+        }
+        if f < 0.0 { bk = xk } else { ak = xk }
+        if opamp.x <= ak || opamp.x >= bk {
+            opamp.x = (ak + bk) * 0.5
+        }
+    }
+}
+
+pub struct Dac {
+    pub dac: Vec<f64>
+    pub leakage: f64
+}
+
+pub fn Dac.new(bits: u64) -> Dac {
+    let dac: Vec<f64> = Vec.new()
+    for _ in 0..bits { dac.push(0.0) }
+    Dac { dac, leakage: 0.0 }
+}
+
+pub fn Dac.getOutput(dac: Dac, input: u64) -> f64 {
+    let dac_value: f64 = 0.0
+    for i in 0..dac.dac.len() {
+        if (input & (1u64 << i)) != 0 { dac_value += dac.dac[i] } else { dac_value += dac.dac[i] * dac.leakage }
+    }
+    dac_value
+}
+
+pub fn Dac.kinkedDac(mut dac: Dac, is_6581: bool) {
+    let r_inf = 1.0e6
+    let two_r_div_r: f64 = if is_6581 { 2.20 } else { 2.00 }
+    let term = !is_6581
+    dac.leakage = if is_6581 { 0.0075 } else { 0.0035 }
+    let vsum: f64 = 0.0
+    for set_bit in 0..dac.dac.len() {
+        let vn: f64 = 1.0
+        let rn = if term { two_r_div_r } else { r_inf }
+        let bit: u64 = 0
+        while bit < set_bit {
+            rn = if rn == r_inf { 1.0 + two_r_div_r } else { 1.0 + (two_r_div_r * rn) / (two_r_div_r + rn) }
+            bit = bit + 1
+        }
+        if rn == r_inf {
+            rn = two_r_div_r
+        } else {
+            rn = (two_r_div_r * rn) / (two_r_div_r + rn)
+            vn = vn * rn / two_r_div_r
+        }
+        bit = bit + 1
+        while bit < dac.dac.len() {
+            rn = rn + 1.0
+            let cur = vn / rn
+            rn = (two_r_div_r * rn) / (two_r_div_r + rn)
+            vn = rn * cur
+            bit = bit + 1
+        }
+        dac.dac[set_bit] = vn
+        vsum += vn
+    }
+    for i in 0..dac.dac.len() { dac.dac[i] = dac.dac[i] / vsum }
+}
+
+// FilterModelConfig: opamp transfer tables + integrator parameters.
+pub struct Fmc {
+    pub vmin: f64
+    pub vmax: f64
+    pub n16: f64
+    pub curr_factor_coeff: f64
+    pub opamp_rev: Vec<u16>
+    pub summer: Vec<u16>
+    pub mixer: Vec<u16>
+    pub volume: Vec<u16>
+    pub resonance: Vec<u16>
+    // 6581 only
+    pub vcr_n_vg: Vec<u16>
+    pub vcr_n_ids_term: Vec<f64>
+    pub vcr_mult: f64
+    pub voice_dc: Vec<f64>
+    pub f0_dac: Vec<u16>
+    // 8580 only
+    pub vref: f64
+    pub is_8580: bool
+    pub vvr: f64
+    pub vddt: f64
+    pub vth: f64
+}
+
+priv fn fmc_base(vvr: f64, c: f64, vdd: f64, vth: f64, ucox: f64, input: Vec<(f64, f64)>) -> (f64, f64, f64, f64) {
+    let vmin = input[0].0
+    let vddt = vdd - vth
+    let vmax = if vddt > input[0].1 { vddt } else { input[0].1 }
+    let denorm = vmax - vmin
+    let n16 = (1.0 / denorm) * 65535.0
+    let curr_factor_coeff = denorm * (ucox / 2.0 * 1.0e-6 / c)
+    (vmin, vmax, n16, curr_factor_coeff)
+}
+
+priv fn build_opamp_rev(input: Vec<(f64, f64)>, vmin: f64, n16: f64) -> Vec<u16> {
+    let scaled: Vec<(f64, f64)> = Vec.new()
+    for i in 0..input.len() {
+        scaled.push((n16 * (input[i].0 - input[i].1) / 2.0 + 32768.0, n16 * (input[i].0 - vmin)))
+    }
+    let spline = Spline.new(scaled)
+    let rev: Vec<u16> = Vec.new()
+    for x in 0..65536 {
+        let (out, _) = Spline.evaluate(mut spline, x.to_f64())
+        rev.push(if out > 0.0 { out.to_u16() } else { 0 })
+    }
+    rev
+}
+
+priv fn build_summer(input: Vec<(f64, f64)>, vddt: f64, vmin: f64, vmax: f64, n16: f64) -> Vec<u16> {
+    let table: Vec<u16> = Vec.new()
+    for i in 0..5 {
+        let idiv = 2 + i
+        let size = idiv * 65536
+        let opamp = OpAmp.new(input.clone(), vddt, vmin, vmax)
+        OpAmp.reset(mut opamp)
+        for vi in 0..size {
+            let vin = vmin + vi.to_f64() * (1.0 / n16) * (1.0 / idiv.to_f64())
+            let out = OpAmp.solve(mut opamp, idiv.to_f64(), vin)
+            table.push((n16 * (out - vmin)).to_u16())
+        }
+    }
+    table
+}
+
+priv fn build_mixer(input: Vec<(f64, f64)>, vddt: f64, vmin: f64, vmax: f64, n16: f64, n_ratio: f64) -> Vec<u16> {
+    let table: Vec<u16> = Vec.new()
+    for i in 0..8 {
+        let idiv = if i == 0 { 1 } else { i }
+        let size = if i == 0 { 1 } else { i * 65536 }
+        let opamp = OpAmp.new(input.clone(), vddt, vmin, vmax)
+        OpAmp.reset(mut opamp)
+        for vi in 0..size {
+            let vin = vmin + vi.to_f64() * (1.0 / n16) * (1.0 / idiv.to_f64())
+            let out = OpAmp.solve(mut opamp, i.to_f64() * n_ratio, vin)
+            table.push((n16 * (out - vmin)).to_u16())
+        }
+    }
+    table
+}
+
+priv fn build_gain(input: Vec<(f64, f64)>, vddt: f64, vmin: f64, vmax: f64, n16: f64, n_divisor: f64) -> Vec<u16> {
+    let table: Vec<u16> = Vec.new()
+    for n8 in 0..16 {
+        let opamp = OpAmp.new(input.clone(), vddt, vmin, vmax)
+        OpAmp.reset(mut opamp)
+        for vi in 0..65536 {
+            let vin = vmin + vi.to_f64() * (1.0 / n16)
+            let out = OpAmp.solve(mut opamp, n8.to_f64() / n_divisor, vin)
+            table.push((n16 * (out - vmin)).to_u16())
+        }
+    }
+    table
+}
+
+priv fn build_resonance(input: Vec<(f64, f64)>, vddt: f64, vmin: f64, vmax: f64, n16: f64, resonance_n: Vec<f64>) -> Vec<u16> {
+    let table: Vec<u16> = Vec.new()
+    for n8 in 0..16 {
+        let opamp = OpAmp.new(input.clone(), vddt, vmin, vmax)
+        OpAmp.reset(mut opamp)
+        for vi in 0..65536 {
+            let vin = vmin + vi.to_f64() * (1.0 / n16)
+            let out = OpAmp.solve(mut opamp, resonance_n[n8], vin)
+            table.push((n16 * (out - vmin)).to_u16())
+        }
+    }
+    table
+}
+
+pub fn Fmc.new6581() -> Fmc {
+        let input: Vec<(f64, f64)> = Vec.new()
+    input.push((0.81, 10.31))
+    input.push((2.40, 10.31))
+    input.push((2.60, 10.30))
+    input.push((2.70, 10.29))
+    input.push((2.80, 10.26))
+    input.push((2.90, 10.17))
+    input.push((3.00, 10.04))
+    input.push((3.10, 9.83))
+    input.push((3.20, 9.58))
+    input.push((3.30, 9.32))
+    input.push((3.50, 8.69))
+    input.push((3.70, 8.00))
+    input.push((4.00, 6.89))
+    input.push((4.40, 5.21))
+    input.push((4.54, 4.54))
+    input.push((4.60, 4.19))
+    input.push((4.80, 3.00))
+    input.push((4.90, 2.30))
+    input.push((4.95, 2.03))
+    input.push((5.00, 1.88))
+    input.push((5.05, 1.77))
+    input.push((5.10, 1.69))
+    input.push((5.20, 1.58))
+    input.push((5.40, 1.44))
+    input.push((5.60, 1.33))
+    input.push((5.80, 1.26))
+    input.push((6.00, 1.21))
+    input.push((6.40, 1.12))
+    input.push((7.00, 1.02))
+    input.push((7.50, 0.97))
+    input.push((8.50, 0.89))
+    input.push((10.00, 0.81))
+    input.push((10.31, 0.81))
+    let vdd = 12.0 * 1.015
+    let vth = 1.31
+    let ucox = 20.0e-6
+    let (vmin, vmax, n16, curr_factor_coeff) = fmc_base(1.5, 470.0e-12, vdd, vth, ucox, input.clone())
+    let vddt = vdd - vth
+    // VCR tables
+    let n_vddt = n16 * (vddt - vmin)
+    let vcr_n_vg: Vec<u16> = Vec.new()
+    for i in 0..65536 {
+        vcr_n_vg.push((n_vddt - ((i.to_f64() * 65536.0).pow(0.5))).to_u16())
+    }
+    let ut = (1.380649e-23 * (27.0 + 273.15)) / 1.602176634e-19
+    let is_val = 2.0 * ut * ut * 9.0
+    let n_is = (1.0 / (vmax - vmin)) * 32767.0 * 1.0e-6 / 470.0e-12 * is_val
+    let r_n16_2ut = 1.0 / (n16 * 2.0 * ut)
+    let vcr_n_ids_term: Vec<f64> = Vec.new()
+    for i in 0..65536 {
+        let k_vgt_vx = i.to_f64() - 32768.0
+        let log_term = std.f64.log1p(std.f64.exp(k_vgt_vx * r_n16_2ut))
+        vcr_n_ids_term.push(n_is * log_term * log_term)
+    }
+    // Voice DC table (8-bit env DAC)
+    let env_dac = Dac.new(8)
+    Dac.kinkedDac(mut env_dac, true)
+    let voice_dc: Vec<f64> = Vec.new()
+    for i in 0..256 {
+        voice_dc.push(5.0 * 1.015 + 0.2143 * Dac.getOutput(env_dac, i))
+    }
+    // Cutoff DAC table (11-bit, adjustment 0.5 => dac_zero 7.15)
+    let dac = Dac.new(11)
+    Dac.kinkedDac(mut dac, true)
+    let f0_dac: Vec<u16> = Vec.new()
+    for i in 0..2048 {
+        f0_dac.push((n16 * (7.15 + Dac.getOutput(dac, i) * 2.63 - vmin)).to_u16())
+    }
+    let res_n: Vec<f64> = Vec.new()
+    for n8 in 0..16 { res_n.push((((~n8 & 0xf).to_f64()) / 8.0)) }
+    Fmc {
+        vmin, vmax, n16, curr_factor_coeff,
+        opamp_rev: build_opamp_rev(input.clone(), vmin, n16),
+        summer: build_summer(input.clone(), vddt, vmin, vmax, n16),
+        mixer: build_mixer(input.clone(), vddt, vmin, vmax, n16, 8.0 / (6.0 * 1.07)),
+        volume: build_gain(input.clone(), vddt, vmin, vmax, n16, 12.0),
+        resonance: build_resonance(input.clone(), vddt, vmin, vmax, n16, res_n),
+        vcr_n_vg, vcr_n_ids_term, vcr_mult: ucox, voice_dc, f0_dac,
+        vref: 0.0, is_8580: false, vvr: 1.5, vddt, vth,
+    }
+}
+
+pub fn Fmc.new8580() -> Fmc {
+        let input: Vec<(f64, f64)> = Vec.new()
+    input.push((1.30, 8.91))
+    input.push((4.76, 8.91))
+    input.push((4.77, 8.90))
+    input.push((4.78, 8.88))
+    input.push((4.785, 8.86))
+    input.push((4.79, 8.80))
+    input.push((4.795, 8.60))
+    input.push((4.80, 8.25))
+    input.push((4.805, 7.50))
+    input.push((4.81, 6.10))
+    input.push((4.815, 4.05))
+    input.push((4.82, 2.27))
+    input.push((4.825, 1.65))
+    input.push((4.83, 1.55))
+    input.push((4.84, 1.47))
+    input.push((4.85, 1.43))
+    input.push((4.87, 1.37))
+    input.push((4.90, 1.34))
+    input.push((5.00, 1.30))
+    input.push((5.10, 1.30))
+    input.push((8.91, 1.30))
+    let vdd = 9.0 * 1.01
+    let vth = 0.80
+    let ucox = 100.0e-6
+    let (vmin, vmax, n16, curr_factor_coeff) = fmc_base(0.24, 22.0e-9, vdd, vth, ucox, input.clone())
+    let vddt = vdd - vth
+    let res_gain: Vec<f64> = Vec.new()
+    for v in [1.4f64, 1.28263, 1.17471, 1.07869, 1.0, 0.916168, 0.83908, 0.770492, 0.7, 0.641317, 0.587356, 0.539344, 0.5, 0.458084, 0.41954, 0.385246] { res_gain.push(v) }
+    Fmc {
+        vmin, vmax, n16, curr_factor_coeff,
+        opamp_rev: build_opamp_rev(input.clone(), vmin, n16),
+        summer: build_summer(input.clone(), vddt, vmin, vmax, n16),
+        mixer: build_mixer(input.clone(), vddt, vmin, vmax, n16, 8.0 / 5.0),
+        volume: build_gain(input.clone(), vddt, vmin, vmax, n16, 16.0),
+        resonance: build_resonance(input.clone(), vddt, vmin, vmax, n16, res_gain),
+        vcr_n_vg: Vec.new(), vcr_n_ids_term: Vec.new(), vcr_mult: 0.0, voice_dc: Vec.new(), f0_dac: Vec.new(),
+        vref: 4.75 * 1.01, is_8580: true, vvr: 0.24, vddt, vth,
+    }
+}
