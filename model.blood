@@ -1,0 +1,49 @@
+namespace bloodC64
+
+// Model table from VICE src/c64/c64.h and src/c64/c64model.c.
+// PAL: 985248 Hz, 63 cycles/line, 312 lines. NTSC: 1022730 Hz, 65/line, 263 lines.
+// NTSCOLD: 1022730 Hz, 64/line, 262 lines. PALN: 1023440 Hz, 65/line, 312 lines.
+@derive(Copy, Eq, Show)
+pub enum VideoStandard { Pal, Ntsc, NtscOld, PalN }
+
+pub struct Model {
+    pub name: str
+    pub standard: VideoStandard
+    pub cpu_freq: u64
+    pub cycles_per_line: u64
+    pub screen_lines: u64
+    pub cycles_per_frame: u64
+    pub frame_width: u64
+    pub vic_model: str
+    pub sid_model: str
+    pub cia_model: str
+    pub kernal_rev: u64
+}
+
+pub fn model_for(standard: VideoStandard) -> Model {
+    match standard {
+        .Pal => Model { name: "c64", standard: .Pal, cpu_freq: 985248, cycles_per_line: 63, screen_lines: 312, cycles_per_frame: 19656, frame_width: 504, vic_model: "6569", sid_model: "6581", cia_model: "6526", kernal_rev: 3 }
+        .Ntsc => Model { name: "c64", standard: .Ntsc, cpu_freq: 1022730, cycles_per_line: 65, screen_lines: 263, cycles_per_frame: 17095, frame_width: 520, vic_model: "6567", sid_model: "6581", cia_model: "6526", kernal_rev: 3 }
+        .NtscOld => Model { name: "c64old", standard: .NtscOld, cpu_freq: 1022730, cycles_per_line: 64, screen_lines: 262, cycles_per_frame: 16768, frame_width: 512, vic_model: "6567", sid_model: "6581", cia_model: "6526", kernal_rev: 1 }
+        .PalN => Model { name: "paln", standard: .PalN, cpu_freq: 1023440, cycles_per_line: 65, screen_lines: 312, cycles_per_frame: 20280, frame_width: 520, vic_model: "6569", sid_model: "6581", cia_model: "6526", kernal_rev: 3 }
+    }
+}
+
+// VICE -model names (src/c64/c64-cmdline-options.c): c64/c64c/c64old, ntsc/newntsc/oldntsc, drean, jap, c64gs, pet64, ultimax
+pub fn model_from_name(name: str) -> Option<Model> {
+    match name {
+        "c64" | "c64c" | "pal" | "c64-pal" => .Some(model_for(.Pal))
+        "ntsc" | "newntsc" | "c64-ntsc" => .Some(model_for(.Ntsc))
+        "oldntsc" | "c64old" | "ntscold" => .Some(model_for(.NtscOld))
+        "paln" | "drean" => .Some(model_for(.PalN))
+        "jap" | "c64gs" | "pet64" | "ultimax" => .Some(model_for(.Pal))
+        _ => .None
+    }
+}
+
+pub fn model_standard(name: str) -> Option<VideoStandard> {
+    match model_from_name(name) {
+        .Some(m) => .Some(m.standard)
+        .None => .None
+    }
+}

@@ -1,0 +1,64 @@
+namespace bloodC64
+
+test "cpu lda imm and sta" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    Machine.inject(mut m, 0x0200, 0xa9)
+    Machine.inject(mut m, 0x0201, 0x42)
+    Machine.inject(mut m, 0x0202, 0x85)
+    Machine.inject(mut m, 0x0203, 0x10)
+    Machine.inject(mut m, 0x0204, 0xea)
+    Machine.inject(mut m, 0xfffc, 0x00)
+    Machine.inject(mut m, 0xfffd, 0x02)
+    m.cpu.pc = 0x0200
+    let cpu = m.cpu
+    let _ = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    assert m.cpu.a == 0x42
+    let cpu = m.cpu
+    let _ = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    assert m.ram[0x10] == 0x42
+}
+
+test "cpu adc carry" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    Machine.inject(mut m, 0x0200, 0xa9)
+    Machine.inject(mut m, 0x0201, 0xff)
+    Machine.inject(mut m, 0x0202, 0x69)
+    Machine.inject(mut m, 0x0203, 0x01)
+    m.cpu.pc = 0x0200
+    let cpu = m.cpu
+    let _ = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    let cpu = m.cpu
+    let _ = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    assert m.cpu.a == 0
+    assert Cpu.get_flag(m.cpu, 1)
+    assert Cpu.get_flag(m.cpu, 2)
+}
+
+test "cpu jmp and branch" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    Machine.inject(mut m, 0x0200, 0x4c)
+    Machine.inject(mut m, 0x0201, 0x00)
+    Machine.inject(mut m, 0x0202, 0x03)
+    m.cpu.pc = 0x0200
+    let cpu = m.cpu
+    let _ = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    assert m.cpu.pc == 0x0300
+}
+
+test "cpu inc dec and asl" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    Machine.inject(mut m, 0x0200, 0xe6)
+    Machine.inject(mut m, 0x0201, 0x20)
+    Machine.inject(mut m, 0x0020, 0x7f)
+    m.cpu.pc = 0x0200
+    let cpu = m.cpu
+    let _ = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    assert m.ram[0x20] == 0x80
+    assert Cpu.get_flag(m.cpu, 0x80)
+}

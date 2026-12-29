@@ -1,0 +1,500 @@
+# bloodC64 — Session notes (2026-12-28)
+
+## Current status (2026-12-28, end of session)
+
+Everything works: `blood check` ok, **20/20 tests**, `blood build
+--release --opt 2` ok, `-console -limitcycles 19656` exit 0. GUI on
+`special:agent` shows the periwinkle border / medium-blue display /
+light text, `READY.` with no click, typing (incl. quotes, backspace),
+Ctrl+V / middle-click paste with auto-`LIST`, Ctrl+C copy, and a
+cursor blinking at the real KERNAL rate (~1.33 s per toggle). The
+history below (blank blue screen, `@` screen, init stall) is all
+resolved — see the dated fix sections from "Fixed (2026-12-28,
+later session)" onward.
+
+## Objective
+
+- Port VICE (https://vice-emu.sourceforge.io) to Blood:
+  clone the original to `/home/jsauer/Data/Development/Blood/vice/original`,
+  create the Blood project `bloodC64` at
+  `/home/jsauer/Data/Development/Blood/vice/bloodC64`, matching CLI flags,
+  output format, GUI and exit codes; full port including GUI, VIC, SID and
+  peripherals; `blood check`, `blood test`, `blood build` pass; binary
+  output identical to the original.
+- Do NOT use Copper64 as a template — Blood implementation from scratch,
+  solely based on the VICE original.
+- Fix GUI: when running `bloodC64` a window opens but is all black, then a
+  Hyprland modal dialog says the application is not responding.
+- Then: blue screen full of `@` symbols (usually means something wrong
+  loading the ROM files) — fix so the C64 screen shows the BASIC prompt /
+  `READY.`.
+
+## Requirements / constraints
+
+- Read the Blood skill / `blood guide` completely before writing code;
+  Blood is newer than training, not Rust — trust `blood guide` and the
+  skill over instincts.
+- Blood installed via mise on Omarchy Linux; consult the Omarchy skills
+  for additional info.
+- Port tests too, or write Blood tests covering the same cases.
+- Note anything unportable / done differently, and why.
+- Match original behavior: same CLI flags, same output format, same GUI
+  as close as possible, same exit codes.
+- GUI must actually display the C64 screen (not all black, not
+  `@`-filled) and not hang / freeze the window manager.
+
+## Decisions
+
+- Original source: VICE 3.11 tarball from SourceForge
+  (`https://downloads.sourceforge.net/project/vice-emu/releases/vice-3.11.tar.gz`,
+  14.50M), extracted to `/home/jsauer/Data/Development/Blood/vice/original`
+  with `--strip-components=1`. GitHub `VICE-Team/vice.git` is 404;
+  SourceForge SVN/git URLs are not git repos; `VICE-Team/svn-mirror` HEAD
+  `6dab92f1876372341766a205a01423cefd4ae2b5`.
+- Focus: main binary `x64sc` (C64), not all VICE machines yet.
+- Planned Blood architecture (from scratch, not Copper64):
+  `cpu.blood` fetch-decode 6510 taking `Machine` directly,
+  `machine.blood` PLA/Bus, `vic.blood` line raster, `sid.blood` native,
+  `cia.blood`, `loader.blood` PRG/P00/TAP/D64/CRT, `gui.blood` `pkg/ui`,
+  `main.blood` CLI.
+- Package: name `bloodC64`, namespace `bloodC64`, entry `bloodC64.main`
+  (see `package.blood`; deps `ui` + `ui.app`, version `3.11`).
+- ROMs: PAL rev 3 set copied to `res/rom/` —
+  `kernal-901227-03.bin` → `kernal.bin` (8192 B),
+  `basic-901226-01.bin` → `basic.bin` (8192 B),
+  `chargen-901225-01.bin` → `chargen.bin` (4096 B);
+  defaults in `main.blood`; `-kernal`/`-basic`/`-chargen` override.
+- GUI Tick: at most one `Machine.run_frame` per Tick, resync
+  `next_frame_at_ns` to the wall clock (a catch-up loop can never
+  terminate: one frame costs ~50 ms real vs 19.95 ms emulated).
+- VIC bank: selected by CIA2 port A bits 0–1 inverted
+  (VICE `c64cia2.c` `store_ciapa` / `vicii_set_vbank`), NOT by `$D018`
+  bits 0–1; chargen ROM mapped where `(cpu & 0x7000) == 0x1000`
+  (VICE `vicii_set_chargen_addr_options(0x7000, 0x1000)`).
+
+## Work state — completed
+
+- Read Blood guides: `blood guide`, `std`, `language`, `ownership`,
+  `effects`, `ui`, `testing`, `packages`, `traps`, `style`; Omarchy
+  skill; Copper64 reference (only to discard it).
+- Cloned/extracted VICE 3.11 to `/home/jsauer/Data/Development/Blood/vice/original`;
+  built the original `x64sc` at `original/src/x64sc` (SDL2 UI,
+  20,053,048 B, built 2026-12-27 21:59).
+- Verified original CLI: `-version`/`--version` → `x64sc (VICE 3.11)`
+  exit 0; `-help`/`-h` → 1984-line list, exit 0; `-bogus` →
+  `Unknown option '-bogus'.` exit 255; `-console -limitcycles 1000`
+  without ROMs → exit 0.
+- Captured full help to `/tmp/opencode/x64sc-help.txt` (1984 lines).
+- Studied key VICE constants: PAL 985248 Hz, 63 cycles/line, 312 lines,
+  19656 cycles/refresh; NTSC 1022730 Hz, 65/line, 263 lines; VIC-II PAL
+  504×312 / NTSC 520×263 framebuffer, display area x 92..412, y 51..251
+  (320×200, 40×25); palette `vicii_palette_6569r5` YUV in
+  `src/vicii/vicii-color.c`; models in `src/c64/c64model.c`; PLA in
+  `src/c64/c64memsc.c`; CPU in `src/6510core.c`; VIC in
+  `src/vicii/vicii.c`; SID in `src/sid/sid.c`; D64 in
+  `src/diskimage/diskimage.c`.
+- Extracted keyboard matrix from
+  `data/C64/sdl_sym_us_pi_4-500_bmc64.vkm` (keysym row column).
+- `blood new` created `bloodC64` (Blood 0.0.25); `blood pkg lock`
+  verified deps `ui` + `ui.app`.
+- Wrote from scratch: `model.blood`, `cpu.blood`, `cia.blood`,
+  `sid.blood`, `vic.blood`, `machine.blood`, `keymap.blood`,
+  `loader.blood`, `gui.blood`, `main.blood`, `cpu_tests.blood`,
+  `machine_tests.blood`, `loader_tests.blood`, `NOTES.md`.
+- `blood check` ok; **`blood test` 17/17 pass** (16 real tests + 1 debug
+  test, `dbg_tests.blood`); `blood lint` warnings only;
+  `blood build` → `./bloodC64` (1,414,904 B, built 2026-12-28 00:25).
+- CLI diff: `-version` → `bloodC64 (VICE 3.11)` exit 0; `-help` 223
+  lines exit 0 (C64 subset); `-bogus` exit 255;
+  `-console -limitcycles 19656` exit 0 (with and without ROMs).
+- Fixed `u8` overflow traps: `push`/`pull`/`sp` wraps, and
+  `INX`/`INY`/`DEX`/`DEY`/`INC`/`DEC` wrap (`cpu.blood:230` was
+  `cpu.x + 1`); `-console -limitcycles 19656` with real ROMs now exits 0.
+- GUI window opens: `timeout 3 ./bloodC64` → exit 124 (window was open,
+  killed by timeout).
+- Fixed GUI hang: `gui_on` `.Tick` catch-up loop ran frames until
+  `wall < next_frame_at_ns`, but one `run_frame` costs ~50 ms real
+  (6510 core ~390k cycles/s in Blood native codegen), so `wall` always
+  advanced past `next`; the loop never terminated, the event loop never
+  returned, Hyprland Wayland ping timed out. Fix: run at most one frame
+  per Tick and resync `next_frame_at_ns = wall + frame_ns`.
+- Fixed `op_cmp`/`AXS` underflow (`reg - v` traps when `reg < v`):
+  `diff = (reg.to_u64() + 256 - v.to_u64()) & 0xff`.
+- Fixed no-argument path loading empty ROM vectors: `main.blood` now
+  loads `res/rom/basic.bin`, `kernal.bin`, `chargen.bin` via
+  `load_if_exists` like the flag path.
+- Cut blocking warmup in `gui_main` from 150 to 20 frames (window opens
+  in ~1 s instead of ~7.6 s).
+- Reverted `Vic.tick` move-by-value experiment (alias fights:
+  `view_escapes`, `use_after_move`); kept working `m.vic.clone()`
+  version — it was not the bottleneck (commenting out
+  `render_text_line`/`Cia.clock`/`Sid.clock` still 0.51 s for 196560
+  cycles).
+- Fixed `@` root cause in `vic_read` (`vic.blood`): old code used
+  `vic_bank_base = (3 - (regs[0x18] & 3)) * 16384` → screen `$0400`
+  read from CPU `$C400` (zeros → code 0 → `@`). New code (lines 60–72):
+  `cpu = ((~m.cia2.port_a & 3).to_u64() * 16384) + addr`, chargen when
+  `(cpu & 0x7000) == 0x1000`, else RAM/BASIC/KERNAL by CPU address.
+- Verified VIC fix: 300-frame debug test passes — `$D018 == 0x14`,
+  `$D011` bit 4 set, `$0400 == $20`, `$0401 == $20`, frame pixel at
+  y=60, x=100 is bg 6. GUI screenshot after fix changed: blue 218,966 px
+  / light-blue 317,398 px (was 127,893 / 408,471) — display area now
+  drawn, not just border.
+- Verified individual `Machine.step` calls advance PC/cycles normally
+  (20-step trace: PC 64740→64950, cycles 2→73, steps 2–6).
+- `Machine.run_frame` advances exactly 19659 `total_cycles` per frame
+  (verified, 3 frames + 1).
+- `$FD50` RAM test exits: `LEFT fd50 range at step=560771 pc=65069`
+  (`$FE2D`), `$0282 == 8`, `$0288 == 4`, `c2` walks pages 4→59 in
+  200k steps (~4000 steps/page, ~3 cycles/step). So init passes that
+  stage in ~86 frames.
+
+## Active — init stall, blank blue screen (RESOLVED, see below)
+
+After 600 frames: `$2D == 0`, `$2E == 0`, `$0480 == 32` (space),
+PC `58591` (`$E4BF`, `$AA` padding), `$D018 == 20` (0x14),
+`$D011 == 155` (0x9B), `$D020 == 14`, `$D021 == 6` — KERNAL/BASIC init
+still running, `READY.` never prints.
+
+Evidence (last debug runs):
+
+- Frame-boundary PC trace (frames 0–29) cycles only `$FD33` (64885) –
+  `$FD5B` (64918), `sp == 253`, `p == 37/39`, `d019 == 0`, `pend == 0` —
+  CPU appeared stuck in `$FCEC → $FDA3 → $FD50 → $FD15 → $FD33 → $FD45
+  → $F70A → $FFCC → $ED9C` chain, but never showed `$ED9C`–`$EDA8`
+  (the `$DC0D` bit 1 wait). Later shown to be the slow `$FD50` test
+  (560,771 steps), not a hard stall.
+- After 4M steps: PC cycles `$EA1A` (59914), `$E4BD` (58589),
+  `$E5CA` (58706), `$E4BF` (58591); `$2D`/`$2E == 0`; `dc0d == 1`
+  (irq_pending bit 0), `dc0f == 8` (CRB bit 3 set, timer B gated by
+  timer A underflow); never reached `$E394`.
+- 20k-step histogram at step 900k: dominant PCs `$E4DA`/`$E4DD`/`$E4DF`
+  (2171 each) and `$EA07`/`$EA0A`/`$EA0C`/`$EA0E`/`$EA0F` (2171 each) —
+  the `$E9FA`/`$EA02` clear loop (`LDY #$27`, `JSR $E9F0`, `JSR $EA24`,
+  `JSR $E4DA`, `LDA #$20`, `STA ($D1),Y`, `DEY`, `BNE -10`), called
+  ~68×; `$E9F0` count 56; `$E5CD` area count 54. `$EA87` (60039),
+  `$EAF0` (60176), `$F69B` (63643) never appear in the histogram.
+- After 900k steps: `c6=0 cc=12 ce=0 cf=0 0287=0 028a=0 028f=72
+  0290=235 d3=0 f3=128 f4=218`.
+- PC sequence (200 steps after 900k): `$EA1A`/`$EA0A`/`$EA0C`/`$EA0E`/
+  `$EA0F` + `$E4DA` repeated, then `$EA11`, `$E5CB`, `$E5CC`, `$E5C8`,
+  `$E9F0`, `$EA24`, `$EA07` loop again.
+
+Suspects (KERNAL disassembly, verified from `res/rom/kernal.bin`):
+
+- `$E5CA` loop: `JSR $E716; LDA $C6; STA $CC; STA $0292; BEQ -9`
+  (`$E5CD` target) — loops until `$C6 != 0`. `$C6` is set only by
+  `$EAF0` (`$EB40` `STX $C6`, reached via `$EA87` IRQ handler →
+  `JMP ($028F)` = `$EB48` → `JMP $EB76` → `JMP $EAE0` → fall-through
+  `$EAF0`) or by `$E5F1` (`STX $C6`, X=9, in the `$E5CA` loop itself
+  after `CMP #$83`).
+- `$E716 → $E684 → $E6B6 → $E8B3 / $E8EA / $E6C4 → $E87C → $E56C →
+  $E9F0 → $EA24 → $EA2A → $FFEA ($F69B) → $EA87` chain should set
+  `$C6` via `$EAF0`, but `$EA87`/`$EAF0` never appear in the histogram.
+- `$E5C8` is `CLC; RTS`; `$E5CA` loop is entered by fall-through from
+  `$E5B4`'s `RTS`? (no `JSR $E5CA` / `JMP $E5CA` exists) — entry
+  mechanism still unclear.
+- `$E9FA` is entered by fall-through from `$E9F0`'s `RTS`? (no
+  `JSR $E9FA` exists) — entry mechanism still unclear.
+- `$FD15` entry `Y` value (loop `TYA, DEX, CPX #$15, STA $0259,Y,
+  BNE -6`); `$B8`/`$BA`/`$B9` set from `$0259/$0263/$026D` table;
+  `$FD50` `STA $0259,X`; `$EAF0` writing `$DC0F` (CRB bit 0) /
+  `$DC04/$DC05` (timer B latch) via `$E5C8`/`$E9F0`/`$E684`/`$E6C4`;
+  CIA1 timer B never underflowing so `$ED9C` (`LDA $DC0D, AND #$02,
+  BNE +10, JSR $EEA9, BCS -12`) waits forever.
+- `Cpu.step` `RTS` (`0x60`) / `JSR` (`0x20`) return-address handling
+  (push `pc-1` high-then-low; pull low-then-high + 1) and `addr_izy`
+  (`0xB1`/`0x91`/`0xD1`, pointer high byte from `((zp+1) & 0xff)`).
+
+KERNAL cold-start chain (verified):
+
+- `$FCE2` (`LDX #$FF, SEI, TXS, LDA #$20, STA $02FD, LDA #$03,
+  JMP ($8000)`) → `$FD02` (`LDX #$05, LDA $FD0F,X, STA $03FD,X …`)
+  sets `$8000` from `$FD0F` table → BASIC `$A000` → `JMP ($A000)`
+  → `$FCEC` (`JMP ($8000), JSR $FDA3, JSR $FD50, JSR $FD15,
+  JSR $FF5B, CLI, JMP ($A000)`) → `$FF5B` → `$E518` → `$E5A0`
+  (copy `$ECB8`→`$CF00`) → `$E5C8` (compute `$0276..$028C`) →
+  `$EAF0` (write `$DC00..$DC0F`) → `$ED9C` waits for CIA1 `$DC0D`
+  bit 1 (timer B underflow).
+- Vectors: reset `$FFFC` = `$FCE2`, IRQ `$FFFE` = `$FF48`;
+  `$D018 == 0x14` means screen at VIC `$0400`, chars at VIC `$1000`
+  (chargen ROM).
+- `$FD70` RAM test: `LDA ($C1),Y / TAX / LDA #$55 / STA ($C1),Y /
+  CMP ($C1),Y / BNE +15 / ROL A / STA ($C1),Y / CMP ($C1),Y /
+  BNE +8 / TXA / STA ($C1),Y / INY / BNE -24 → $FD6A / BEQ -28 →
+  $FD6A`; `$FD6A` = `STA $C2 / INC $C2 / LDA ($C1),Y`; exits on CMP
+  mismatch to `$FD8C` (`CLC, JSR $FE2D, LDA #8, STA $0282, LDA #4,
+  STA $0288, RTS`).
+
+## Fixed (2026-12-28, later session)
+
+Two bugs, both in the CPU/IRQ path (not the ROMs, not `$FD15`, not `$EAF0`):
+
+1. **IRQ dispatch pushed `p | 0x30` (B=1)** in `Machine.step`
+   (`machine.blood:184`). `$FF48` reads the pushed status, sees bit 4
+   set, and takes the BRK vector `$0316 → $FE66` instead of IRQ
+   `$0314 → $EA31`. Every IRQ re-ran `FD15/FDA3/E518` and
+   `JMP ($A002) → $E37B`, so `$E38B`/`$A474`/`$A644` never ran and
+   `READY.` never printed. Fix: `(m.cpu.p & 0xef) | 0x20`.
+2. **Missing `BIT` arm** (`0x24` zp / `0x2C` abs / `0x89` imm) in
+   `cpu.blood`. `BIT $66` at `$BDE1` fell to `_ => cycles = 2`, so PC
+   advanced by 1 and the operand byte `0x66` (ROR zp) then `0x02`
+   (JAM) executed as opcodes, jamming the CPU at `$FF48`.
+
+Verified: 3M-step trace — `E422`, `A644`, `E38B`, `A474`, `A483` hit;
+`$2D=3`, `$2E=8`; banner + `READY.` at `$04C8` (`18 5 1 4 25 46`);
+`blood check` ok, 17/17 tests, `blood build --release --opt 2` ok,
+`-console -limitcycles 19656` exit 0; GUI screenshot after ~15 s shows
+light-blue border, blue display, `**** COMMODORE 64 BASIC V2 ****`,
+`64K RAM SYSTEM  38911 BASIC BYTES FREE`, `READY.` (window at absolute
+`[4312, 1038]`, 841×1390; DP-4-local crop `841x1390+872+38`).
+
+## Relevant files
+
+- `/home/jsauer/Data/Development/Blood/vice/bloodC64/vic.blood`:
+  `vic_read`, `vic_bank_base` (removed), `render_text_line`,
+  `render_sprites`, `Vic.tick` — `@` fix lives here.
+- `/home/jsauer/Data/Development/Blood/vice/bloodC64/machine.blood`:
+  `Machine.step`, `Machine.run_frame`, PLA, keyboard queue, IRQ dispatch.
+- `/home/jsauer/Data/Development/Blood/vice/bloodC64/cpu.blood`:
+  6510 core (`Cpu.step`, `op_cmp`, `AXS`).
+- `/home/jsauer/Data/Development/Blood/vice/bloodC64/cia.blood`:
+  CIA ports/timers/TOD — timer B underflow drives `$ED9C` wait.
+- `/home/jsauer/Data/Development/Blood/vice/bloodC64/gui.blood`:
+  `gui_paint`, `gui_draw`, `gui_on`, `gui_main` — Tick loop + 20-frame
+  warmup.
+- `/home/jsauer/Data/Development/Blood/vice/bloodC64/main.blood`: CLI,
+  ROM defaults `res/rom/*.bin`, no-args path.
+- `/home/jsauer/Data/Development/Blood/vice/bloodC64/dbg_tests.blood`:
+  current debug test is `"debug seq"` (900k steps, dump 200 PCs +
+  `c6/cc/ce/cf/0287/028a/028f/0290/d3/f3/f4` to `/tmp/opencode/seq.txt`).
+- `/home/jsauer/Data/Development/Blood/vice/bloodC64/res/rom/`:
+  `kernal.bin`, `basic.bin`, `chargen.bin` (copied from VICE `data/C64/`).
+- `/home/jsauer/Data/Development/Blood/vice/bloodC64/bloodC64`: built
+  binary (1,414,904 B, 2026-12-28 00:25).
+- `/home/jsauer/Data/Development/Blood/vice/bloodC64/NOTES.md`:
+  unportable/simplified list (help subset, no reSID/1541, line-based
+  VIC fetch, flat 60 Hz TOD, SID sampling not played).
+- `/home/jsauer/Data/Development/Blood/vice/original`: VICE 3.11 source
+  (extracted tarball).
+- `/home/jsauer/Data/Development/Blood/vice/original/src/x64sc`: built
+  original binary.
+- `/home/jsauer/Data/Development/Blood/vice/original/src/vicii/vicii.c`:
+  `vicii_update_memory_ptrs`, `vicii_set_vbank`, chargen mask
+  0x7000/0x1000.
+- `/home/jsauer/Data/Development/Blood/vice/original/src/c64/c64cia2.c`:
+  `store_ciapa` — vbank = `(~byte) & 3`.
+- `/tmp/opencode/x64sc-help.txt`: original `-help` capture (1984 lines).
+- Debug dumps: `/tmp/opencode/dump.txt`, `pc*.txt`, `pc2_*.txt`,
+  `pc3_*.txt`, `st_*.txt`, `trace.txt`, `trace2.txt`, `hist.txt`,
+  `seq.txt`, `spf.txt`, `fd70.txt`, `vec.txt`.
+
+## Important context
+
+- Blood 0.0.25 via mise (`~/.local/share/mise/shims/blood`);
+  `blood guide list` topics: overview, std, language, ownership,
+  effects, bytes, packages, concurrency, testing, ui, perf, ffi,
+  style, naming, traps, upgrading.
+- VICE `-version` prints `x64sc (VICE 3.11)` (version from
+  `src/version.h` / configure.ac `vice_version_major=3, minor=11,
+  build=0`); `-help` prints `\nAvailable command-line options:\n\n`
+  then `%s %s\n\t%s\n` per option.
+- Original build needed shims: `dos2unix`, `xa`, `xa65` in
+  `/tmp/opencode` on PATH, configure
+  `--disable-pdf-docs --disable-html-docs --enable-sdl2ui
+  --disable-gtk3ui --disable-sdlui --disable-ffmpeg
+  --disable-network --disable-hvsc --disable-printer`, then
+  `make -j$(nproc)`.
+- PLA (from `c64memsc.c`): `$01` BANK bits: `$A000-$BFFF` BASIC if
+  LORAM+HIROM, `$D000-$DFFF` chargen if CHAREN=1 & LORAM=0 else IO,
+  `$E000-$FFFF` KERNAL if HIROM; writes to `$D000-$DFFF` go to RAM
+  unless BANK bit1=1.
+- VIC display: PAL normal first/last displayed lines 0x10/0x11f,
+  left/right border width 0x20; NTSC normal 0x1c/0x112, border 0x20.
+- `ui.app.run` signature: `run(title, w, h, move state, draw, on)`;
+  `on` is `(mut S, move Msg, mut ui.Cmds<Msg>) -> ()` and must return
+  `()` (cmds mutated in place, not returned).
+- `bloodC64` GUI: `gui_main` runs 20 `Machine.run_frame` warm-up
+  frames, then `ui.app.run("bloodC64", 640.0, 480.0, ...)`; `gui_on`
+  `.Tick` runs at most one frame, reschedules with
+  `ui.Cmds.after(..., 4000000, .Tick)`.
+- Test timeouts: 600 frames takes ~30 s (50 ms/frame); use
+  `--timeout='bloodC64.debug ...=90'` for long tests; `blood test
+  'bloodC64.debug ...'` filter needs exact name after `blood test`
+  (query-v2 refused otherwise).
+- Screenshot: window class `bloodc64`, size `846x688`, absolute
+  position `[6022, 1740]` on DP-4 (3440×1440 at offset 3440,1000);
+  `grim -o DP-4` captures that monitor only, so crop
+  `846x688+2582+740`.
+- Debug-print plumbing gotchas: `let mut` removed (use `let`);
+  no `u8.to_char`; `std.num.to_hex` doesn't exist (`std.text.to_hex`
+  returns `Vec<u8>`); `str` has no `+` (interpolate `"${line} ${c}"`);
+  test `eprintln` output is swallowed — write to `/tmp/opencode/*.txt`
+  with `std.sys.write_text` instead.
+- File timestamps at session end: `cpu.blood` 2026-12-28 00:05,
+  `machine.blood` 00:04, `vic.blood` 00:22, `gui.blood`/`main.blood`
+  00:08, `bloodC64` binary 00:25, `dbg_tests.blood` 01:24 (test-only,
+  binary not rebuilt after it).
+
+## Typing fix (2026-12-28, continued)
+
+- Root cause was NOT `0xB1` (LDA `($zp),Y` — `addr_izy` was correct;
+  changing it to `addr_izx` broke `$FD15`). It was `io_read` in
+  `machine.blood`: `$DC00`/`$DC01` had row and column swapped.
+  VICE `c64cia1.c` `read_ciapb`: port-A low bit = row, cleared
+  port-B bit = column; `read_ciapa`: port-B low bit = column,
+  cleared port-A bit = row. `KeyMap` entries are already VKM
+  `(row, column)` and were correct.
+- Fix: swap the two loops in `io_read` `$DC00`/`$DC01`.
+  Also: `0xA1` (`($zp,X)`) cycles 4 -> 6 (and same for `0x01/21/41/
+  61/C1/E1`, `STA 0x81` -> 6, `STA 0x8D` -> 4).
+- Verified: `debug kbd9` `EB26` now `a=65` (was 82); `debug kbd5`
+  CR scan `$0277=13, $CB=1, $C6=1`; `debug kbd7` (A then CR, 30
+  frames each) `$0200=65 0` (`"A\0"`), screen row 6 = `1` ('A'),
+  `READY.` intact; `trace9` banner + `$2D/$2E=3/8`.
+- `blood check` ok, 17/17 tests, `blood build --release --opt 2`
+  ok, `-console -limitcycles 19656` exit 0. `dbg_tests.blood`
+  restored from `/tmp/opencode/dbg_tests.bak`.
+
+## Typing speed / quotes / DEL (2026-12-28)
+
+- Slow: `Machine.step` cloned the 157KB VIC framebuffer every cycle
+  (3GB/frame). Refactored `Vic.tick`/`render_*`/`vic_read` to take
+  `mut m: Machine` only (no separate `vic` param). 300 frames:
+  17.3s -> 2.1s. GUI Tick repaint 4ms -> 16ms.
+- `"` (34): missing from KeyMap; shifted chars need LSHIFT held so
+  KERNAL `$028D` picks `$EBC2` table. `queue_text` now queues shift
+  (row 1, col 7) around shifted chars (33-126 set from VKM).
+- Backspace/Delete: `queue_text` dropped `c<32` (so `"\x08"` never
+  queued). Now any `map_char` char queues down/up; 127 -> (0,0) DEL;
+  GUI `.Delete` -> `"\x7f"`.
+- Verified: `A"B\r` -> `$0200=65 34 66 0`, screen `1 34 2`;
+  `AB` + `"\x08"` + CR -> `$0200=65 0`, screen `1`.
+  `blood check` ok, 17/17, build ok, `-console -limitcycles 19656` exit 0.
+
+## Paste BASIC source (2026-12-28)
+
+- `tokenize.blood`: `BasicTokenize.to_prg` — ASCII -> .prg ($0801,
+  link/line LE, $00 terminator). Keywords -> tokens $80-$CF from
+  BASIC ROM table at $A09E (last char |0x80); operators + - * / ^ > = <
+  -> $AA-$AE/$B1-$B3; lowercase -> PETSCII +96 ($C1-$DA), uppercase
+  unchanged; quoted strings/numbers/REM/DATA tails verbatim PETSCII.
+  Word-boundary rule (TOTAL != TO), FN allows letter, TAB(/SPC(/
+  PRINT#/INPUT# longest-first.
+- `Machine.paste_basic` tokenizes + `load_prg`. Bug found: `load_prg`
+  set `$2B` = high byte of load address; `$2B/$2C` is BASIC start
+  (low/high) -> start became $0808. Now `$2B/$2C` = load address,
+  `$2D/$2E` = end. (machine_tests.blood updated.)
+- GUI `.Text` with len>1 and first non-blank char a digit ->
+  `paste_basic` (tokenize + load), else `queue_text` typing.
+- Verified: paste `10 PRINT "HI"` / `20 END`, `RUN` -> HI printed;
+  paste 4-line program, `LIST` -> all 4 lines detokenized correctly.
+  20/20 tests (3 new tokenize), check ok, build ok, console exit 0.
+
+## GUI paste (2026-12-28)
+
+- Root cause: `on_input` `.Text` only fires on typing/IME commits.
+  Ctrl+V is a `Key` chord; pkg/ui only handles paste for focused
+  `TextField`s (`EditKey.Paste` -> `field_paste`), never for a plain
+  `stack` node. So paste did nothing.
+- Fix in gui.blood: `.Key { .Char 'v' }` with ctrl/cmd, or middle
+  click, -> `GuiMsg.Paste`; `gui_on` reads
+  `ui.engine.host_clipboard_read(s.host_handle)` and routes through
+  `handle_pasted_text` (numbered -> tokenize + load .prg, else type).
+- `gui_main` opens window by hand (`Window.open` + `Scene.new` +
+  `sh.run_with`) to keep `host_handle`; `gui_on` returns
+  `ui.Cmds<GuiMsg>`. 20/20 tests, check ok, build ok, console exit 0.
+
+## Black-until-focus + live paste test (2026-12-28)
+
+- Root cause: `.Tick` chain only starts on an `.On` event (mouse
+  focus); `RunDriver` only re-draws on a `Rebuild` or a due
+  `Cmds.after` timer, so the first `gui_draw` (black, cold start
+  incomplete) blocked in `poll_window` until a click.
+- Fix in gui.blood: `GuiState.machine`/`next_frame` behind
+  `Shared<Mutex<...>>` so `gui_draw` (view borrow) advances the
+  machine itself; `gui_main` runs the `RunDriver` loop by hand
+  (state is linear, `run_with`/`run_app` need `Discard`) and seeds
+  `scene.later` with a `Later { due_ns: 16000000, msg: .Tick }` —
+  scene time, not wall clock (`rebase_clock` anchors it on the
+  first host `EV_TICK`).
+- Live test on special:agent: `READY.` appears with no click
+  (CPU 6.8% vs 0.2%); `wl-copy examples/sinewave.txt` + middle
+  click pastes, `LIST` shows all 9 lines, `RUN` draws the sine
+  wave. Note: `omarchy agent computer key`/`type` need
+  `python-gobject` from system python3.14 — prepend `/usr/bin`
+  (no mise shims) to `PATH`. 20/20 tests, check ok, build ok,
+  console exit 0.
+
+## Ctrl+C / Ctrl+V / middle-click paste (2026-12-28)
+
+- Ctrl+V and middle-click already worked (verified: `hyprctl eval
+  'hl.dispatch(hl.dsp.send_shortcut({mods="CTRL", key="V"}))'`
+  pastes; `click --button middle` pastes) — but `omarchy agent
+  computer key ctrl+v` is intercepted by the computer daemon
+  itself ("ctrl+v pastes the person's clipboard"), so use
+  `send_shortcut` for a real Ctrl+V. Ctrl+C did nothing: no
+  clipboard write existed.
+- Fix in gui.blood: `GuiMsg.Copy` on Ctrl/Cmd+C; `gui_on` reads
+  the 25 rows of screen RAM at $0400 (PETSCII -> ASCII, trailing
+  spaces trimmed, blank rows skipped) and writes them with
+  `ui.engine.host_clipboard_write(s.host_handle, text)`.
+- Live test: Ctrl+C after `LIST` put the banner + listing into
+  `wl-paste`; Ctrl+V and middle-click both pasted `sinewave.txt`
+  and `LIST`/`RUN` worked. 20/20 tests, check ok, build ok,
+  console exit 0.
+
+## Auto-LIST after paste (2026-12-28)
+
+- Pasting a .prg was invisible: the screen stayed at `READY.`
+  until the user typed `LIST`. Fix in gui.blood:
+  `handle_pasted_text` now returns true when a .prg was loaded,
+  and the `.Paste` and `.Text` arms in `gui_on` queue
+  `LIST\n` through `queue_text` in that case only (plain text
+  pastes still type as keystrokes).
+- Live test: middle-click and Ctrl+V paste of `sinewave.txt`
+  each auto-printed the full listing with no typing. 20/20
+  tests, check ok, build ok, console exit 0.
+
+## Cursor blink / CIA prescaler (2026-12-28)
+
+- Default is PAL (model_for(.Pal), 985248 Hz, 19656 cycles/frame).
+- Cursor blinked 256x too fast: KERNAL sets CIA1 timer A latch
+  $00FF and CRA $11 (bit 5 clear = prescaler 256), so the IRQ
+  period is 65536 cycles (~15 Hz). Cia.clock decremented every
+  cycle. Fix: presc_a divider in Cia.clock (tick every 256th
+  clock when CRA bit 5 clear).
+- Second bug: Cia.write ignored CRA bit 4 (force-load), so the
+  timer counted down from $FFFF and the first IRQ took 16.7M
+  cycles. Now bit 4 reloads timer_a/timer_b from the latch.
+  Also fixed one-shot bit: CRA/CRB bit 3 (0x08), not bit 1.
+- Verified: EA31 fires 10x in 200k steps post-cold-start
+  (expected ~9.2); $CD decrements ~2 per 120k cycles and $CF
+  flips every 20 IRQs (1.31M cycles, ~1.33 s). 20/20 tests,
+  check ok, build ok, console exit 0.
+
+## Prescaler broke typing / GUI pacing (2026-12-28)
+
+- Typing missed ~70% of keys: queue_text held each key for one
+  20k-cycle drain window, but the scan IRQ now fires every
+  65,536 cycles. Fix: hold each key for 5 drain windows
+  (100k cycles > one scan period) in Machine.queue_text.
+  Verified: "AB\r" -> $0200 = 65 66 0, screen row 1 2.
+- Cursor period in cycles was correct (flip-to-flip
+  1,316,989 cycles = 20 IRQs), but the GUI ran at half speed:
+  Tick every 16 ms vs frame_ns 19.96 ms, and gui_draw reset
+  the deadline to now + frame_ns, dropping debt. Fix: accumulate
+  t = t + frame_ns. Live: cursor block toggled between shots
+  2 s apart. 20/20 tests, check ok, build ok, console exit 0.
+
+## Palette (2026-12-28)
+
+- The GUI palette was saturated guesses: light blue (14) was
+  #0055FF and blue (6) #0000AA, unlike VICE. Replaced `vic_palette`
+  with VICE 3.11's 6569r5 TOBIAS_COLORS YUV table
+  (src/vicii/vicii-color.c) converted with the CRT renderer's
+  formulas: U = sign*chroma*cos(hue), V = sign*chroma*sin(hue),
+  R = Y+V, G = Y-(0.1953*U+0.5078*V), B = Y+U. Light blue is now
+  #716DAD (periwinkle) and blue #383474 (medium blue), matching
+  x64sc's border/background/text. 20/20 tests, check ok, build
+  ok, console exit 0.

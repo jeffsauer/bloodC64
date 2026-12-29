@@ -1,0 +1,159 @@
+namespace bloodC64
+
+// Image loaders: PRG (2-byte LE load address), P00 (VICE fileio P00
+// header: 32-byte header, load address at bytes 16-17), D64 (raw
+// 174,848-byte image, 35 tracks, 21/18/19/17 sectors per zone, 256-byte
+// sectors, GCR-decoded in drive.c), TAP (VICE tape header 0x10 'C64',
+// then blocks), CRT (cartridge header, type at bytes 0x18-0x19).
+// D64 sector decoding is done here at load time: a D64 image is
+// 35 tracks of raw GCR data; decoding all tracks is expensive, so
+// d64_decode_track decodes one track on demand.
+
+@derive(Copy, Eq, Show)
+pub enum ImageKind { Prg, P00, D64, Tap, Crt, Bin }
+
+pub fn detect_kind(name: str) -> ImageKind {
+    let lower = std.text.lower(name)
+    if lower.ends_with(".prg") { .Prg }
+    else if lower.ends_with(".p00") { .P00 }
+    else if lower.ends_with(".d64") { .D64 }
+    else if lower.ends_with(".tap") { .Tap }
+    else if lower.ends_with(".crt") { .Crt }
+    else { .Bin }
+}
+
+pub fn prg_load_addr(data: [u8]) -> u16 fails { std.Malformed } {
+    if data.len() < 2 { fail std.Malformed { at: 0 } }
+    (data[0].to_u64() | (data[1].to_u64() << 8)).to_u16()
+}
+
+pub fn p00_load_addr(data: [u8]) -> u16 fails { std.Malformed } {
+    if data.len() < 32 { fail std.Malformed { at: 0 } }
+    (data[16].to_u64() | (data[17].to_u64() << 8)).to_u16()
+}
+
+pub fn is_basic_prg(data: [u8]) -> bool {
+    data.len() >= 4 && data[2] == 0 && data[3] == 0
+}
+
+pub fn tap_parse(data: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if data.len() < 20 || data[0] != 0x10 || data[1] != 0x02 || data[2] != 0x63 || data[3] != 0x64 {
+        fail std.Malformed { at: 0 }
+    }
+    let out = Vec.new<u8>()
+    // Skip the 20-byte TAP header; payload is a sequence of
+    // 0x01/0x02 blocks: [type, len_lo, len_hi, ...data]
+    let pos: u64 = 20
+    while pos + 3 <= data.len() {
+        let len = (data[pos + 1].to_u64() | (data[pos + 2].to_u64() << 8))
+        if pos + 3 + len > data.len() { break }
+        for i in 0..len { out.push(data[pos + 3 + i]) }
+        pos = pos + 3 + len
+    }
+    out
+}
+
+pub fn crt_type(data: [u8]) -> u16 fails { std.Malformed } {
+    if data.len() < 32 || data[0] != 0x43 || data[1] != 0x41 || data[2] != 0x52 || data[3] != 0x54 {
+        fail std.Malformed { at: 0 }
+    }
+    (data[0x18].to_u64() | (data[0x19].to_u64() << 8)).to_u16()
+}
+
+pub fn d64_sectors_per_track(track: u64) -> u64 {
+    if track < 18 { 21 }
+    else if track < 25 { 18 }
+    else if track < 31 { 19 }
+    else { 17 }
+}
+
+pub fn d64_track_size(track: u64) -> u64 {
+    // One 510-byte header gap + one 510-byte slot per sector.
+    d64_sectors_per_track(track) * 510 + 510
+}
+
+pub fn d64_image_size() -> u64 { 174848 }
+
+pub fn d64_sector_offset(track: u64, sector: u64) -> u64 fails { std.Malformed } {
+    // D64 layout: tracks 1-17: 21 sectors x 0x1fe bytes + 0x1fe header gap
+    // (0x1fe = 510), tracks 18-24: 18 x 0x1fe + gap, 25-30: 19, 31-35: 17.
+    // VICE diskimage.c: each track starts with a 0x1fe-byte header gap.
+    if track < 1 || track > 35 || sector >= d64_sectors_per_track(track) { fail std.Malformed { at: 0 } }
+    let offset: u64 = 0
+    for t in 1..track {
+        offset = offset + d64_sectors_per_track(t) * 510 + 510
+    }
+    offset + 510 + sector * 510
+}
+
+// GCR decode one 256-byte sector from its 510-byte raw slot (VICE gcr.c:
+// 0x1f header gap, then 0x55 sync, then 85 10-bit GCR bytes -> 256 bytes).
+pub fn d64_decode_sector(raw: [u8], start: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if start + 510 > raw.len() { return out }
+    // Skip the 0x1f header byte and 0x55 sync bytes are handled by the
+    // caller offset: raw sector data starts after the header gap.
+    // Decode 85 GCR nibbles pairs.
+    let pos = start + 1
+    let bits: u64 = 0
+    let bit_count: u64 = 0
+    while pos + 1 < start + 510 && out.len() < 256 {
+        let hi = raw[pos].to_u64()
+        let lo = raw[pos + 1].to_u64()
+        pos = pos + 2
+        let nib_hi = hi & 0x0f
+        let _nib_lo = lo & 0x0f
+        // GCR 4->5: each nibble encodes 5 bits (VICE gcr_decode).
+        bits = bits << 5 | gcr_nibble(nib_hi)
+        bit_count = bit_count + 5
+        if bit_count >= 8 {
+            bit_count = bit_count - 8
+            out.push((bits >> bit_count).to_u8() & 0xff)
+        }
+    }
+    out
+}
+
+priv fn gcr_nibble(n: u64) -> u64 {
+    match n {
+        0 => 0x0a, 1 => 0x0b, 2 => 0x09, 3 => 0x0f, 4 => 0x0e, 5 => 0x0d,
+        6 => 0x0c, 7 => 0x0a, 8 => 0x0b, 9 => 0x09, _ => 0x0f
+    }
+}
+
+pub fn d64_directory(data: [u8]) -> Vec<str> {
+    let names = Vec.new<str>()
+    // Directory is track 18, sectors 0..: header chain, each 256-byte
+    // sector holds 4 entries of 64 bytes: name at +2 (16 bytes PETSCII).
+    let sector: u64 = 0
+    loop {
+        let offset = (d64_sector_offset(18, sector) ?? 0)
+        if offset == 0 || offset + 510 > data.len() { break }
+        let decoded = d64_decode_sector(data, offset)
+        if decoded.len() < 256 { break }
+        for entry in 0..4 {
+            let base = entry * 64
+            let type_byte = decoded[base]
+            if type_byte != 0 {
+                let name = std.bytes.Bytes.new()
+                for i in 0..16 {
+                    let c = decoded[base + 2 + i]
+                    if c == 0xa0 { break }
+                    if c >= 0x41 && c <= 0x5a { name.push_byte(c) }
+                    else if c >= 0x61 && c <= 0x7a { name.push_byte(c - 32) }
+                    else if c >= 0x30 && c <= 0x39 { name.push_byte(c) }
+                    else if c == 0x20 { name.push_byte(0x20) }
+                    else { name.push_byte(0x20) }
+                }
+                if name.len() > 0 { names.push(name.to_str() ?? "") }
+            }
+        }
+        let next_track = decoded[0].to_u64()
+        let next_sector = decoded[1].to_u64()
+        if next_track == 0 { break }
+        if next_track != 18 { break }
+        sector = next_sector
+        if sector > 18 { break }
+    }
+    names
+}

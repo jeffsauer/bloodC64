@@ -1,0 +1,182 @@
+namespace bloodC64
+
+// MOS 6567/6569 VIC-II (VICE src/vicii/*). Simplified raster: one line
+// rendered per raster line (not the cycle sequencer / fetch units),
+// but register map, bad lines, raster IRQ, text + multicolor, sprites
+// (expand, priority, multicolor), border and display-enable are kept.
+// Framebuffer: PAL 504x312, NTSC 520x263 (cycles_per_line*8 x lines).
+// Display area: x 92..412, y 51..251 (320x200, 40x25 cells, 8px each).
+
+pub struct Vic {
+    pub regs: [u8; 64]
+    pub raster_y: u64
+    pub raster_cycle: u64
+    pub irq_pending: u8
+    pub frame: Vec<u8>
+    pub model: Model
+}
+
+pub fn Vic.new(move model: Model) -> Vic {
+    let frame = Vec.filled<u8>(model.frame_width * model.screen_lines, 0)
+    Vic { regs: [0; 64], raster_y: 0, raster_cycle: 0, irq_pending: 0, frame, model }
+}
+
+pub fn Vic.reset(mut vic: Vic) {
+    vic.regs = [0; 64]
+    vic.raster_y = 0
+    vic.raster_cycle = 0
+    vic.irq_pending = 0
+    vic.frame = Vec.filled<u8>(vic.model.frame_width * vic.model.screen_lines, 0)
+}
+
+pub fn Vic.read(vic: Vic, addr: u16) -> u8 {
+    match addr & 0x1f {
+        0x11 => { // $D011: bit 0 = raster line bit 8, bit 4 display enable etc.
+            let base = vic.regs[0x11]
+            if vic.raster_y >= 256 { base | 0x80 } else { base & 0x7f }
+        }
+        0x12 => (vic.raster_y & 0xff).to_u8()
+        0x19 => { // $D019: clear on read
+            vic.irq_pending
+        }
+        _ => vic.regs[(addr & 0x3f).to_u64()]
+    }
+}
+
+pub fn Vic.write(mut vic: Vic, addr: u16, v: u8) {
+    let reg = (addr & 0x3f).to_u64()
+    if reg == 0x19 { vic.regs[0x19] = vic.regs[0x19] & v; return }
+    vic.regs[reg] = v
+}
+
+pub fn Vic.irq_active(vic: Vic) -> bool { (vic.regs[0x19] & 0x80) != 0 && (vic.irq_pending & 1) != 0 }
+
+// Bad line (VICE vicii-badline.c): display enabled, line in 0x30..0xf7
+// and (line & 7)==0 and (line - 0x30)?? display starts at 0x33 for 25 rows.
+pub fn Vic.is_bad_line(vic: Vic) -> bool {
+    (vic.regs[0x11] & 0x10) != 0 && vic.raster_y >= 0x30 && vic.raster_y <= 0xf7 && (vic.raster_y & 7) == 0
+}
+
+priv fn vic_read(mut m: Machine, addr: u64) -> u8 {
+    // VIC bus: 16KB window selected by CIA2 port A bits 0-1 (inverted,
+    // VICE c64cia2.c store_ciapa / vicii_set_vbank). $D018 bits 0-1 are
+    // NOT the bank. Chargen ROM is mapped where (cpu & 0x7000) == 0x1000
+    // (VICE vicii_set_chargen_addr_options(0x7000, 0x1000)); the rest
+    // goes to RAM/BASIC/KERNAL by CPU address.
+    let cpu = ((~m.cia2.port_a & 3).to_u64() * 16384) + addr
+    if (cpu & 0x7000) == 0x1000 { m.chargen[(cpu - 0x1000) & 0xfff] }
+    else if cpu < 0xa000 { m.ram[cpu] }
+    else if cpu < 0xc000 { if m.basic.len() > 0 { m.basic[cpu - 0xa000] } else { m.ram[cpu] } }
+    else if cpu < 0xe000 { m.ram[cpu] }
+    else { if m.kernal.len() > 0 { m.kernal[cpu - 0xe000] } else { m.ram[cpu] } }
+}
+
+priv fn render_text_line(mut m: Machine, y: u64) {
+    let display_enabled = (m.vic.regs[0x11] & 0x10) != 0
+    let border = m.vic.regs[0x20] & 0x0f
+    let w = m.vic.model.frame_width
+    let base_y = y * w
+    if !display_enabled || y < 51 || y >= 251 {
+        for x in 0..w { m.vic.frame[base_y + x] = border }
+        return
+    }
+    let cell_y = (y - 51) / 8
+    let cell_line = (y - 51) % 8
+    let multicolor = (m.vic.regs[0x11] & 0x20) != 0
+    let bitmap = (m.vic.regs[0x18] & 8) != 0
+    let screen_base = (m.vic.regs[0x18] >> 4).to_u64() * 1024
+    let char_base = ((m.vic.regs[0x18] >> 1) & 7).to_u64() * 2048
+    let bg = m.vic.regs[0x21] & 0x0f
+    let bg2 = m.vic.regs[0x22] & 0x0f
+    let bg3 = m.vic.regs[0x23] & 0x0f
+    let bg4 = m.vic.regs[0x24] & 0x0f
+    for x in 0..w {
+        if x < 92 || x >= 412 {
+            m.vic.frame[base_y + x] = border
+        } else {
+            let cell_x = (x - 92) / 8
+            let bit = 7 - ((x - 92) % 8)
+            let screen_addr = screen_base + cell_y * 40 + cell_x
+            let code = vic_read(mut m, screen_addr)
+            let ink = m.color[cell_y * 40 + cell_x] & 0x0f
+            let pixel: u8 = bg
+            if bitmap {
+                let byte = vic_read(mut m, char_base + (code.to_u64() * 8 + cell_line))
+                if (byte.to_u64() >> bit) & 1 != 0 { pixel = ink }
+            } else if multicolor {
+                let byte = vic_read(mut m, char_base + (code.to_u64() * 8 + cell_line))
+                let pair = ((byte.to_u64() >> (bit * 2)) & 3)
+                pixel = match pair { 0 => bg, 1 => ink, 2 => bg2, _ => bg3 }
+            } else {
+                let byte = vic_read(mut m, char_base + (code.to_u64() * 8 + cell_line))
+                pixel = if (byte.to_u64() >> bit) & 1 != 0 { ink } else { bg }
+            }
+            let _ = bg4
+            m.vic.frame[base_y + x] = pixel
+        }
+    }
+    // Sprites over the line
+    render_sprites(mut m, y)
+}
+
+priv fn render_sprites(mut m: Machine, y: u64) {
+    let enabled = m.vic.regs[0x15]
+    let y_expand = m.vic.regs[0x17]
+    let x_expand = m.vic.regs[0x1d]
+    let multi = m.vic.regs[0x1c]
+    let priority = m.vic.regs[0x1b]
+    let screen_base = (m.vic.regs[0x18] >> 4).to_u64() * 1024
+    for n in 0..8 {
+        if (enabled.to_u64() >> n) & 1 == 0 { continue }
+        let sx = m.vic.regs[n * 2].to_u64() + (if (m.vic.regs[0x10].to_u64() >> n) & 1 != 0 { 256 } else { 0 })
+        let sy = m.vic.regs[n * 2 + 1].to_u64()
+        let height = if (y_expand.to_u64() >> n) & 1 != 0 { 42 } else { 21 }
+        if y < sy || y >= sy + height { continue }
+        let line = y - sy
+        let data_line = if (y_expand.to_u64() >> n) & 1 != 0 { line / 2 } else { line }
+        let ptr = vic_read(mut m, screen_base + 0x3ff + n)
+        let data_base = ((ptr & 0xfe).to_u64() * 64)
+        let width: u64 = if (x_expand.to_u64() >> n) & 1 != 0 { 48 } else { 24 }
+        let is_multi = (multi.to_u64() >> n) & 1 != 0
+        let color1 = m.vic.regs[0x25 + n] & 0x0f
+        let color2 = m.vic.regs[0x2d] & 0x0f
+        let color3 = m.vic.regs[0x2e] & 0x0f
+        for dx in 0..width {
+            let x = sx + dx
+            if x >= m.vic.model.frame_width { break }
+            let byte_idx = data_line / 8
+            let bit = 7 - ((data_line % 8))
+            let _ = bit
+            let src_x = if (x_expand.to_u64() >> n) & 1 != 0 { dx / 2 } else { dx }
+            let byte = vic_read(mut m, data_base + byte_idx * 3 + (src_x / 8))
+            let pixel: u8 = 0
+            let transparent = if is_multi {
+                let pair = ((byte.to_u64() >> (7 - (src_x % 8) * 2)) & 3)
+                match pair { 0 => true, 1 => { pixel = color1; false }, 2 => { pixel = color2; false }, _ => { pixel = color3; false } }
+            } else {
+                if (byte.to_u64() >> (7 - (src_x % 8))) & 1 != 0 { pixel = color1; false } else { true }
+            }
+            if transparent { continue }
+            if (priority.to_u64() >> n) & 1 == 0 {
+                // Behind text: only draw over border/background (heuristic: border color)
+                if m.vic.frame[y * m.vic.model.frame_width + x] != (m.vic.regs[0x20] & 0x0f) && m.vic.frame[y * m.vic.model.frame_width + x] != (m.vic.regs[0x21] & 0x0f) { continue }
+            }
+            m.vic.frame[y * m.vic.model.frame_width + x] = pixel
+        }
+    }
+}
+
+pub fn Vic.tick(mut m: Machine, cycles: u64) {
+    m.vic.raster_cycle = m.vic.raster_cycle + cycles
+    while m.vic.raster_cycle >= m.vic.model.cycles_per_line {
+        m.vic.raster_cycle = m.vic.raster_cycle - m.vic.model.cycles_per_line
+        render_text_line(mut m, m.vic.raster_y)
+        m.vic.raster_y = m.vic.raster_y + 1
+        if m.vic.raster_y >= m.vic.model.screen_lines { m.vic.raster_y = 0 }
+        // Raster IRQ: line compare uses $D011 bit 8 + $D012
+        let irq_line = ((m.vic.regs[0x11] & 0x80).to_u64() << 8) | m.vic.regs[0x12].to_u64()
+        if (m.vic.regs[0x19] & 1) != 0 && m.vic.raster_y == irq_line {
+            m.vic.irq_pending = m.vic.irq_pending | 1
+        }
+    }
+}

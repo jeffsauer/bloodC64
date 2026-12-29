@@ -1,0 +1,308 @@
+namespace bloodC64
+
+// GUI: pkg/ui window painting the VIC framebuffer, keyboard input
+// into the C64 keyboard matrix, tick loop running one frame per
+// frame_ns (derived from the model, as VICE vsync does). Replaces
+// VICE's SDL/GTK frontends (src/arch/sdl, src/arch/gtk3ui).
+
+@derive(Eq)
+pub enum GuiMsg {
+    Tick
+    Text { text: str }
+    Key { key: ui.KeyIn }
+    Paste
+    Copy
+    Focus
+}
+
+// `draw` receives GuiState by view (read-only), so the machine and
+// its next-frame deadline live behind shared mutexes: `gui_draw`
+// advances the machine itself, which is what keeps the screen
+// updating without waiting for a mouse-focus `.On` event.
+pub struct GuiState {
+    pub machine: std.sync.Shared<std.sync.Mutex<Machine>>
+    pub next_frame: std.sync.Shared<std.sync.Mutex<u64>>
+    pub frame_ns: u64
+    pub host_handle: u64 = 0
+}
+
+pub fn GuiState.new(move machine: Machine) -> GuiState {
+    let frame_ns = (machine.model.cycles_per_frame * 1000000000) / machine.model.cpu_freq
+    GuiState {
+        machine: std.sync.Shared.new_mutex<Machine>(machine),
+        next_frame: std.sync.Shared.new_mutex<u64>(0),
+        frame_ns,
+    }
+}
+
+// VICE 6569r5 palette (src/vicii/vicii-color.c, TOBIAS_COLORS):
+// YUV (luma, hue, chroma, sign) converted to RGB with the CRT
+// renderer's formulas R = Y + V, G = Y - (0.1953*U + 0.5078*V),
+// B = Y + U, where U = sign * chroma * cos(hue),
+// V = sign * chroma * sin(hue). The previous table used
+// saturated guesses (e.g. light blue #0055FF instead of
+// periwinkle #716DAD), which is why the border and background
+// looked unlike a real C64.
+pub fn vic_palette(index: u8) -> ui.Color {
+    match index {
+        0 => ui.Color.srgb(0, 0, 0, 1.0)
+        1 => ui.Color.srgb(255, 255, 255, 1.0)
+        2 => ui.Color.srgb(133, 51, 73, 1.0)
+        3 => ui.Color.srgb(110, 189, 168, 1.0)
+        4 => ui.Color.srgb(138, 63, 125, 1.0)
+        5 => ui.Color.srgb(80, 157, 102, 1.0)
+        6 => ui.Color.srgb(56, 52, 116, 1.0)
+        7 => ui.Color.srgb(199, 203, 141, 1.0)
+        8 => ui.Color.srgb(136, 77, 58, 1.0)
+        9 => ui.Color.srgb(91, 54, 15, 1.0)
+        10 => ui.Color.srgb(183, 101, 122, 1.0)
+        11 => ui.Color.srgb(78, 78, 78, 1.0)
+        12 => ui.Color.srgb(118, 118, 118, 1.0)
+        13 => ui.Color.srgb(147, 224, 169, 1.0)
+        14 => ui.Color.srgb(113, 109, 173, 1.0)
+        _ => ui.Color.srgb(163, 163, 163, 1.0)
+    }
+}
+
+// A paste is BASIC source when its first non-blank character is a
+// digit (a line number). Single keystrokes and RUN etc. are typed.
+priv fn is_basic_paste(text: str) -> bool {
+    for c: u32 in text.chars() {
+        if c == 32 || c == 10 || c == 13 { continue }
+        return c >= 48 && c <= 57
+    }
+    false
+}
+
+// Route text arriving from typing or a paste: numbered (multi-line)
+// BASIC source is tokenized and loaded as a .prg; anything else is
+// typed through the keyboard matrix. Returns true when a .prg was
+// loaded, so the caller can auto-LIST for visual confirmation.
+priv fn handle_pasted_text(s: GuiState, text: str) -> bool {
+    std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m =>
+        if text.len() > 1 && is_basic_paste(text) {
+            try { Machine.paste_basic(mut m, text)? } catch { std.Malformed { .. } => return false }
+            true
+        } else {
+            if text.len() > 0 { Machine.queue_text(mut m, text) }
+            false
+        }
+    }
+}
+
+priv fn queue_list(s: GuiState) {
+    std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "LIST\n") }
+}
+
+priv fn gui_paint(s: GuiState, mut v: ui.View<GuiMsg>) {
+    std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => gui_paint_locked(mut m, mut v) }
+}
+
+priv fn gui_paint_locked(mut m: Machine, mut v: ui.View<GuiMsg>) {
+    let frame = m.vic.frame
+    let w = m.model.frame_width
+    let h = m.model.screen_lines
+    let vw = v.width()
+    let vh = v.height()
+    let box_w = if vw < vh * (4.0 / 3.0) { vw } else { vh * (4.0 / 3.0) }
+    let scale_x = box_w / w.to_f32()
+    let scale_y = (box_w * 0.75) / h.to_f32()
+    let ox = (vw - box_w) / 2.0
+    let oy = (vh - box_w * 0.75) / 2.0
+    let tris = Vec.new<ui.engine.TriInst>()
+    for y in 0..h {
+        let x: u64 = 0
+        while x < w {
+            let idx = frame[y * w + x] & 0x0f
+            let ink = vic_palette(idx)
+            let run_start = x
+            while x < w && (frame[y * w + x] & 0x0f) == idx {
+                x = x + 1
+            }
+            let x0 = ox + run_start.to_f32() * scale_x
+            let x1 = ox + x.to_f32() * scale_x
+            let y0 = oy + y.to_f32() * scale_y
+            let y1 = oy + (y.to_f32() + 1.0) * scale_y
+            tris.push(ui.engine.tri_solid(x0, y0, x1, y0, x0, y1, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+            tris.push(ui.engine.tri_solid(x1, y0, x1, y1, x0, y1, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+        }
+    }
+    v.tris(tris)
+}
+
+// Ctrl+C: the visible screen text (25 rows of screen RAM at $0400,
+// PETSCII -> ASCII, trailing spaces trimmed, blank rows skipped).
+priv fn screen_text(mut m: Machine) -> str {
+    let out = Vec.new<u8>()
+    for row in 0..25 {
+        let last: u64 = 0
+        for col in 0..40 {
+            if m.ram[1024 + row * 40 + col] != 32 { last = col + 1 }
+        }
+        if last == 0 { continue }
+        if !out.is_empty() { out.push(10u8) }
+        for col in 0..last {
+            out.push(petscii_to_ascii(m.ram[1024 + row * 40 + col]))
+        }
+    }
+    std.text.from_utf8_lossy(out[0u64..out.len()])
+}
+
+priv fn petscii_to_ascii(c: u8) -> u8 {
+    if c >= 0x01 && c <= 0x1a { return c + 64u8 }
+    if c >= 0xc1 && c <= 0xda { return c - 96u8 }
+    match c {
+        0x00 => 64u8
+        0x1b => 91u8
+        0x1c => 92u8
+        0x1d => 93u8
+        0x1e => 94u8
+        0x1f => 95u8
+        _ => c
+    }
+}
+
+priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { std.sys.Clock } {
+    // Advance the machine from draw, not from the .Tick chain: the
+    // chain only starts on an .On event (mouse focus), so without
+    // this the screen stays black until the window is clicked.
+    let now = std.sys.Clock.wall().ns.to_u64()
+    let due = std.sync.Shared.with_mutex<u64, bool>(s.next_frame) { mut t =>
+        // Accumulate the deadline (t += frame_ns) instead of
+        // resetting it to now + frame_ns: with the Tick chain
+        // firing every 16 ms and frame_ns = 19.96 ms, resetting
+        // dropped the accumulated debt and advanced a frame only
+        // every 32 ms (half speed, cursor blinked 2x too slow).
+        if t == 0 { t = now + s.frame_ns; true }
+        else if now >= t { t = t + s.frame_ns; true }
+        else { false }
+    }
+    if due {
+        std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+            try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => () }
+        }
+    }
+    v.stack("root", ui.Box {}) { mut v =>
+        v.col("screen", ui.Box { w: .Fill, h: .Fill }, |mut v| { gui_paint(s, mut v) })
+        v.on_input { move event =>
+            match event.kind {
+                .Text { text } => .Send(.Text { text: text.clone() })
+                // Ctrl/Cmd+V (or middle-click on X11) is a paste chord,
+                // not a character: read the system clipboard in `on`.
+                .Key { key: .Char { ch }, .. } if (ch == 118 || ch == 86) && (event.mods.ctrl || event.mods.cmd) => .Send(.Paste)
+                .Key { key: .Char { ch }, .. } if (ch == 99 || ch == 67) && (event.mods.ctrl || event.mods.cmd) => .Send(.Copy)
+                .Key { key, .. } => .Send(.Key { key })
+                .Down { button: .Middle, .. } => .Send(.Paste)
+                .Move => .Send(.Focus)
+                .Down { .. } => .Send(.Focus)
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { std.sys.Clock, ui.WindowHost } {
+    match msg {
+        .Tick => {
+            // Frames advance in gui_draw; Tick only keeps the
+            // event loop pumping.
+            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
+        }
+        .Text { text } => {
+            if handle_pasted_text(s, text) { queue_list(s) }
+            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
+        }
+        .Paste => {
+            if ui.engine.host_clipboard_read(s.host_handle) is .Some(text) && text.len() > 0 {
+                if handle_pasted_text(s, text) { queue_list(s) }
+            }
+            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
+        }
+        .Copy => {
+            let text = std.sync.Shared.with_mutex<Machine, str>(s.machine) { mut m => screen_text(mut m) }
+            let _ = ui.engine.host_clipboard_write(s.host_handle, text)
+            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
+        }
+        .Key { key } => {
+            match key {
+                .Enter => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\n") }
+                .Space => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, " ") }
+                .Backspace => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\x08") }
+                .Delete => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\x7f") }
+                .Tab => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\t") }
+                .Escape => {
+                    let (row, col) = KeyMap.map_runstop()
+                    std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+                        for _ in 0..5 { m.queue.push((row * 8 + col, true)) }
+                        m.queue.push((row * 8 + col, false))
+                    }
+                }
+                _ => ()
+            }
+            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
+        }
+        .Focus => {
+            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
+        }
+    }
+    cmds
+}
+
+pub fn gui_main(move machine: Machine) -> u8 needs { ui.WindowHost, std.sys.Clock } fails { std.NotFound } {
+    let state = GuiState.new(machine)
+    for _ in 0..20 {
+        std.sync.Shared.with_mutex<Machine, ()>(state.machine) { mut m =>
+            try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => () }
+        }
+    }
+    // Open the window by hand (not `ui.app.run`) so `on` can read the
+    // system clipboard via `sh.host_handle()`.
+    let sh = ui.Window.open(640.0, 480.0, "bloodC64", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        std.sync.Shared.release_mutex(move state.machine)
+        std.sync.Shared.release_mutex(move state.next_frame)
+        return 2u8
+    }
+    defer sh.close()
+    state.host_handle = ui.Window.host_handle(sh)
+    let scene = ui.Scene.new<GuiMsg>(640.0, 480.0)
+    // RunDriver loop by hand (as `ui.Window.run_with` does): the
+    // state holds linear `Shared` handles, so `run_with`/`run_app`
+    // (which require `Discard` on the state) cannot take it.
+    let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
+    // Seed the .Tick chain: `gui_on` re-pushes `Cmds.after` on every
+    // .Tick, but the first one must come from somewhere, or the
+    // driver blocks in poll_window until a mouse-focus event.
+    // `later` timers are in scene time (`w.now_ns`, 0 until the
+    // first host EV_TICK rebases them), not wall-clock time.
+    scene.later.push(ui.engine.Later<GuiMsg> { due_ns: 16000000, msg: .Tick })
+    let done = false
+    defer { if !done { drv.abort(mut scene) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                gui_draw(state, mut scene.draft)
+                let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
+                drv = move next_d
+                pump = move next_p
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut scene)
+                let sink2 = gui_on(mut state, move msg, move sink)
+                ui.dispatch_commit(mut scene, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+    std.sync.Shared.release_mutex(move state.machine)
+    std.sync.Shared.release_mutex(move state.next_frame)
+    0u8
+}

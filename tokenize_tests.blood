@@ -1,0 +1,45 @@
+namespace bloodC64
+
+test "tokenize print line" {
+    let prg = BasicTokenize.to_prg("10 PRINT \"HI\"")
+    assert prg[0] == 0x01
+    assert prg[1] == 0x08
+    assert prg[2] == 0x0d
+    assert prg[3] == 0x08
+    assert prg[4] == 0x0a
+    assert prg[5] == 0x00
+    assert prg[6] == 0x20
+    assert prg[7] == 0x99
+    assert prg[8] == 0x20
+    assert prg[9] == 0x22
+    assert prg[10] == 0x48
+    assert prg[11] == 0x49
+    assert prg[12] == 0x22
+    assert prg[15] == 0x00
+    assert prg[15] == 0x00
+    assert prg[15] == 0x00
+}
+
+test "tokenize operators and lowercase petscii" {
+    let prg = BasicTokenize.to_prg("20 X=1+2")
+    assert prg[6] == 0x20
+    assert prg[7] == 0x58
+    assert prg[8] == 0xb2
+    assert prg[9] == 0x31
+    assert prg[10] == 0xaa
+    assert prg[11] == 0x32
+    let prg2 = BasicTokenize.to_prg("10 PRINT \"Hi\"")
+    assert prg2[10] == 0x48
+    assert prg2[11] == 0xc9
+}
+
+test "tokenize for loop and rem" {
+    let prg = BasicTokenize.to_prg("30 FOR I=1 TO 10\n40 REM print X")
+    // FOR token, REM token, then verbatim petscii
+    assert prg[7] == 0x81
+    let rem_at: u64 = 0
+    for i in 0..prg.len() { if prg[i] == 0x8f { rem_at = i; break } }
+    assert rem_at > 0
+    assert prg[rem_at + 1] == 0x20
+    assert prg[rem_at + 2] == 0xd0
+}

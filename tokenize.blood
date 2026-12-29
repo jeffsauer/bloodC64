@@ -1,0 +1,160 @@
+namespace bloodC64
+
+// BASIC V2 tokenizer (VICE src/basic.c / BASIC ROM $A09E token table).
+// Converts ASCII source lines into a .prg binary: 2-byte load address
+// $0801, then per line: link pointer (LE), line number (LE), tokenized
+// bytes, $00; final $0000. ASCII -> PETSCII: lowercase letters become
+// $C1-$DA (shifted), uppercase $41-$5A, all other punctuation/digits
+// keep their ASCII (=PETSCII) value. Keywords become tokens $80-$CF;
+// operators + - * / ^ > = < become $AA-$AE / $B1-$B3; quoted strings,
+// numbers and REM/DATA tails are stored verbatim as PETSCII.
+
+priv fn petscii(c: u32) -> u8 {
+    if c >= 97 && c <= 122 { (c + 96).to_u8() } else { c.to_u8() }
+}
+priv fn is_letter(c: u32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+priv fn is_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+priv fn upper(c: u32) -> u32 { if c >= 97 && c <= 122 { c - 32 } else { c } }
+
+priv fn match_at(chars: Vec<u32>, i: u64, kw: str) -> bool {
+    let j: u64 = 0
+    for kc in kw.chars() {
+        if i + j >= chars.len() { return false }
+        if upper(chars[i + j]) != upper(kc) { return false }
+        j = j + 1
+    }
+    true
+}
+
+// Longest keywords first; PRINT#/INPUT# before PRINT/INPUT, TAB(/SPC(
+// include the paren, GO after GOTO/GOSUB.
+priv fn match_keyword(chars: Vec<u32>, i: u64) -> Option<(u8, u64)> {
+    let kws: [(str, u8)] = [
+        ("PRINT#", 0x98), ("INPUT#", 0x84), ("RESTORE", 0x8c), ("RETURN", 0x8e),
+        ("VERIFY", 0x95), ("GOSUB", 0x8d), ("GOTO", 0x89), ("MID$", 0xca),
+        ("LEFT$", 0xc8), ("RIGHT$", 0xc9), ("STR$", 0xc4), ("CHR$", 0xc7),
+        ("PRINT", 0x99), ("INPUT", 0x85), ("TAB(", 0xa3), ("SPC(", 0xa6),
+        ("DATA", 0x83), ("REM", 0x8f), ("LIST", 0x9b), ("LOAD", 0x93),
+        ("SAVE", 0x94), ("POKE", 0x97), ("OPEN", 0x9f), ("CLOSE", 0xa0),
+        ("STEP", 0xa9), ("THEN", 0xa7), ("NEXT", 0x82), ("DEF", 0x96),
+        ("FOR", 0x81), ("END", 0x80), ("IF", 0x84), ("TO", 0xa4),
+        ("FN", 0xa5), ("GO", 0xcb), ("SYS", 0x9e), ("GET", 0xa1),
+        ("NEW", 0xa2), ("DIM", 0x86), ("READ", 0x87), ("LET", 0x88),
+        ("RUN", 0x8a), ("ON", 0x91), ("AND", 0xaf), ("OR", 0xb0),
+        ("NOT", 0xa8), ("SGN", 0xb4), ("INT", 0xb5), ("ABS", 0xb6),
+        ("USR", 0xb7), ("FRE", 0xb8), ("POS", 0xb9), ("SQR", 0xba),
+        ("RND", 0xbb), ("LOG", 0xbc), ("EXP", 0xbd), ("COS", 0xbe),
+        ("SIN", 0xbf), ("TAN", 0xc0), ("ATN", 0xc1), ("PEEK", 0xc2),
+        ("LEN", 0xc3), ("VAL", 0xc5), ("ASC", 0xc6), ("STOP", 0x90),
+        ("WAIT", 0x92), ("CLR", 0x9c), ("CMD", 0x9d), ("CONT", 0x9a),
+    ]
+    for (kw, tok) in kws {
+        let kw_len = kw.len()
+        if match_at(chars, i, kw) {
+            // Word boundary: a letter after the keyword means it is a
+            // variable (TOTAL, not TO+...), except FN (FNA) and
+            // keywords ending in ( # or $.
+            let allow_letter = kw == "FN" || kw.ends_with("(") || kw.ends_with("#") || kw.ends_with("$")
+            if !allow_letter && i + kw_len < chars.len() && is_letter(chars[i + kw_len]) {
+                continue
+            }
+            return .Some((tok, kw_len))
+        }
+    }
+    .None
+}
+
+priv fn tokenize_line(chars: Vec<u32>, start: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = start
+    let in_rem: bool = false
+    while i < chars.len() {
+        let c = chars[i]
+        if in_rem {
+            out.push(petscii(c)); i = i + 1; continue
+        }
+        if c == 34 {
+            // Quoted string: verbatim until closing quote.
+            out.push(34u8)
+            i = i + 1
+            while i < chars.len() && chars[i] != 34 {
+                out.push(petscii(chars[i])); i = i + 1
+            }
+            if i < chars.len() { out.push(34u8); i = i + 1 }
+            continue
+        }
+        if is_digit(c) || (c == 46 && i + 1 < chars.len() && is_digit(chars[i + 1])) {
+            // Number: digits, dot, E exponent with optional sign.
+            while i < chars.len() && (is_digit(chars[i]) || chars[i] == 46) {
+                out.push(petscii(chars[i])); i = i + 1
+            }
+            if i < chars.len() && (chars[i] == 69 || chars[i] == 101) && i + 1 < chars.len() && (is_digit(chars[i + 1]) || chars[i + 1] == 43 || chars[i + 1] == 45) {
+                out.push(petscii(chars[i])); i = i + 1
+                if i < chars.len() && (chars[i] == 43 || chars[i] == 45) { out.push(petscii(chars[i])); i = i + 1 }
+                while i < chars.len() && is_digit(chars[i]) { out.push(petscii(chars[i])); i = i + 1 }
+            }
+            continue
+        }
+        if match_keyword(chars, i) is .Some((tok, len)) {
+            out.push(tok)
+            if tok == 0x8f || tok == 0x83 { in_rem = true }
+            i = i + len
+            continue
+        }
+        match c {
+            43 => out.push(0xaa),
+            45 => out.push(0xab),
+            42 => out.push(0xac),
+            47 => out.push(0xad),
+            94 => out.push(0xae),
+            62 => out.push(0xb1),
+            61 => out.push(0xb2),
+            60 => out.push(0xb3),
+            _ => out.push(petscii(c))
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn BasicTokenize.to_prg(text: str) -> Vec<u8> {
+    // Split into lines of char codes.
+    let lines = Vec.new<Vec<u32>>()
+    let cur = Vec.new<u32>()
+    for c: u32 in text.chars() {
+        if c == 10 || c == 13 {
+            if cur.len() > 0 { lines.push(cur); cur = Vec.new<u32>() }
+        } else {
+            cur.push(c)
+        }
+    }
+    if cur.len() > 0 { lines.push(cur) }
+    // Tokenize numbered lines.
+    let encoded = Vec.new<(u64, Vec<u8>)>()
+    for line in lines {
+        let i: u64 = 0
+        while i < line.len() && line[i] == 32 { i = i + 1 }
+        let num: u64 = 0
+        let digits: u64 = 0
+        while i < line.len() && is_digit(line[i]) {
+            num = num * 10 + (line[i] - 48).to_u64(); i = i + 1; digits = digits + 1
+        }
+        if digits == 0 { continue }
+        let body = tokenize_line(line, i)
+        if body.len() > 0 { encoded.push((num, body)) }
+    }
+    let prg = Vec.new<u8>()
+    prg.push(0x01u8); prg.push(0x08u8)
+    let addr: u64 = 0x0801
+    for (num, body) in encoded {
+        let line_len = 4 + body.len() + 1
+        let link = addr + line_len
+        prg.push((link & 0xff).to_u8()); prg.push(((link >> 8) & 0xff).to_u8())
+        prg.push((num & 0xff).to_u8()); prg.push(((num >> 8) & 0xff).to_u8())
+        for b in body { prg.push(b) }
+        prg.push(0u8)
+        addr = link
+    }
+    prg.push(0u8); prg.push(0u8)
+    prg
+}

@@ -1,0 +1,65 @@
+namespace bloodC64
+
+test "prg and p00 load addresses" {
+    assert prg_load_addr([0x01, 0x08])? == 0x0801
+    let p00 = Vec.filled<u8>(32, 0)
+    p00[16] = 0x01
+    p00[17] = 0x08
+    assert p00_load_addr(p00)? == 0x0801
+}
+
+test "tap header and crt type" {
+    let tap = tap_parse([0x10, 0x02, 0x63, 0x64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x02, 0x00, 0xaa, 0xbb])?
+    assert tap == [0xaa, 0xbb]
+    let crt = Vec.filled<u8>(32, 0)
+    crt[0] = 0x43; crt[1] = 0x41; crt[2] = 0x52; crt[3] = 0x54
+    crt[0x18] = 0x10
+    assert crt_type(crt)? == 0x10
+}
+
+test "d64 sectors per track" {
+    assert d64_sectors_per_track(1) == 21
+    assert d64_sectors_per_track(18) == 18
+    assert d64_sectors_per_track(25) == 19
+    assert d64_sectors_per_track(31) == 17
+    assert d64_image_size() == 174848
+    assert d64_sector_offset(1, 0)? == 510
+    assert d64_sector_offset(1, 1)? == 1020
+}
+
+test "detect kind" {
+    assert detect_kind("game.prg") == .Prg
+    assert detect_kind("disk.d64") == .D64
+    assert detect_kind("tape.tap") == .Tap
+    assert detect_kind("cart.crt") == .Crt
+}
+
+test "sid voice write and sample" {
+    let sid = Sid.new(false)
+    Sid.write(mut sid, 0xd400, 0x40)
+    Sid.write(mut sid, 0xd401, 0x00)
+    Sid.write(mut sid, 0xd404, 0xf0)
+    Sid.write(mut sid, 0xd405, 0x00)
+    Sid.write(mut sid, 0xd406, 0x11)
+    Sid.write(mut sid, 0xd418, 0x0f)
+    assert sid.voices[0].freq == 0x40
+    assert sid.voices[0].ctrl == 0x11
+    let _ = Sid.sample(mut sid)
+}
+
+test "cia timer underflow sets irq" {
+    let cia = Cia.new()
+    Cia.write(mut cia, 0xdc0e, 0x21)
+    Cia.write(mut cia, 0xdc02, 1)
+    Cia.write(mut cia, 0xdc03, 0)
+    Cia.write(mut cia, 0xdc0d, 1)
+    Cia.clock(mut cia)
+    Cia.clock(mut cia)
+    assert Cia.irq_active(cia)
+}
+
+test "keymap letters" {
+    assert KeyMap.map_char(65) == .Some((1, 2))
+    assert KeyMap.map_char(32) == .Some((7, 4))
+    assert KeyMap.map_char(27) == .Some((7, 7))
+}

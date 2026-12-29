@@ -1,0 +1,179 @@
+namespace bloodC64
+
+// MOS 6581/8580 SID (VICE src/sid/sid.c, engine reSID in src/lib/libresidfp).
+// Register map is identical; the oscillator/envelope model here is the
+// simple cycle-accurate core, not reSID's analog filter: phase is a
+// 16-bit accumulator, envelope rates use the standard ADSR rate table
+// (index = rate nibble, period in CPU cycles per 256 envelope steps).
+
+@derive(Copy)
+pub struct Voice {
+    pub freq: u16
+    pub pw: u16
+    pub ctrl: u8
+    pub adsr: [u8; 4]
+    pub phase: u32
+    pub env: u16
+    pub env_rate_cnt: u16
+    pub env_state: u8 // 0 idle, 1 attack, 2 decay, 3 sustain, 4 release
+    pub noise: u16
+}
+
+pub fn Voice.new() -> Voice { Voice { freq: 0, pw: 0, ctrl: 0, adsr: [0, 0, 0, 0], phase: 0, env: 0, env_rate_cnt: 0, env_state: 0, noise: 0x8000 } }
+
+@derive(Copy)
+pub struct Sid {
+    pub voices: [Voice; 3]
+    pub regs: [u8; 32]
+    pub filter_state: i64
+    pub model_8580: bool
+    pub sample_accum: u64
+}
+
+pub fn Sid.new(model_8580: bool) -> Sid {
+    Sid { voices: [Voice.new(), Voice.new(), Voice.new()], regs: [0; 32], filter_state: 0, model_8580, sample_accum: 0 }
+}
+
+pub fn Sid.reset(mut sid: Sid) {
+    sid.regs = [0; 32]
+    sid.voices = [Voice.new(), Voice.new(), Voice.new()]
+    sid.filter_state = 0
+}
+
+pub fn Sid.read(sid: Sid, addr: u16) -> u8 {
+    // Only $D41C/$D41D are readable in a real SID (paddle / pot); VICE
+    // returns the last written value for other registers via fakesid.
+    match addr & 0x1f {
+        0x1c => 0
+        0x1d => 0
+        _ => sid.regs[(addr & 0x1f).to_u64()]
+    }
+}
+
+pub fn Sid.write(mut sid: Sid, addr: u16, v: u8) {
+    let reg = (addr & 0x1f).to_u64()
+    sid.regs[reg] = v
+    let voice = reg / 7
+    if reg < 21 {
+        let local = reg % 7
+        match local {
+            0 => { sid.voices[voice].freq = (sid.voices[voice].freq & 0xff00) | v.to_u64().to_u16() }
+            1 => { sid.voices[voice].freq = (sid.voices[voice].freq & 0xff) | ((v.to_u64() << 8).to_u16()) }
+            2 => { sid.voices[voice].pw = (sid.voices[voice].pw & 0xff00) | v.to_u64().to_u16() }
+            3 => { sid.voices[voice].pw = (sid.voices[voice].pw & 0xff) | ((v.to_u64() << 8).to_u16()) }
+            4 => { sid.voices[voice].adsr[0] = v }
+            5 => { sid.voices[voice].adsr[1] = v; sid.voices[voice].adsr[2] = v }
+            6 => {
+                let was_gate = (sid.voices[voice].ctrl & 1) != 0
+                sid.voices[voice].ctrl = v
+                if (v & 1) != 0 && !was_gate {
+                    sid.voices[voice].env_state = 1
+                    sid.voices[voice].env_rate_cnt = 0
+                } else if (v & 1) == 0 && was_gate {
+                    sid.voices[voice].env_state = 4
+                    sid.voices[voice].env_rate_cnt = 0
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn env_rate(v: u8) -> u16 {
+    // Rate table (periods per step, scaled): attack/decay/release nibbles.
+    match v {
+        0 => 4096
+        1 => 4096
+        2 => 3413
+        3 => 2731
+        4 => 2048
+        5 => 1707
+        6 => 1365
+        7 => 1024
+        8 => 853
+        9 => 683
+        10 => 512
+        11 => 427
+        12 => 341
+        13 => 256
+        14 => 171
+        _ => 86
+    }
+}
+
+priv fn voice_clock(mut voice: Voice) {
+    voice.phase = (voice.phase + voice.freq.to_u32()) & 0xffff
+    // Envelope: advance one step when the rate counter wraps.
+    match voice.env_state {
+        1 => {
+            voice.env_rate_cnt = voice.env_rate_cnt + 1
+            if voice.env_rate_cnt >= env_rate(voice.adsr[0] >> 4) {
+                voice.env_rate_cnt = 0
+                if voice.env < 4095 { voice.env = voice.env + 16 }
+                if voice.env >= 4095 { voice.env_state = 2 }
+            }
+        }
+        2 => {
+            voice.env_rate_cnt = voice.env_rate_cnt + 1
+            if voice.env_rate_cnt >= env_rate(voice.adsr[1]) {
+                voice.env_rate_cnt = 0
+                let sustain = (voice.adsr[2].to_u64() << 4).to_u16()
+                if voice.env > sustain { voice.env = voice.env - 16 }
+                if voice.env <= sustain { voice.env = sustain; voice.env_state = 3 }
+            }
+        }
+        4 => {
+            voice.env_rate_cnt = voice.env_rate_cnt + 1
+            if voice.env_rate_cnt >= env_rate(voice.adsr[3]) {
+                voice.env_rate_cnt = 0
+                if voice.env > 16 { voice.env = voice.env - 16 } else { voice.env = 0; voice.env_state = 0 }
+            }
+        }
+        _ => ()
+    }
+    // Noise LFSR (17-bit, taps 16,14,13,11)
+    if voice.phase < voice.freq.to_u32() {
+        let bit = ((voice.noise >> 16) ^ (voice.noise >> 14) ^ (voice.noise >> 13) ^ (voice.noise >> 11)) & 1
+        voice.noise = (((voice.noise.to_u32() << 1) & 0x1ffff).to_u16() | bit)
+    }
+}
+
+priv fn voice_output(voice: Voice) -> i64 {
+    let wave = voice.ctrl >> 4
+    let out: i64 = 0
+    if (wave & 8) != 0 {
+        // Noise
+        out = if (voice.noise & 1) != 0 { 4095 } else { 0 }
+    } else if (wave & 4) != 0 {
+        // Pulse
+        out = if voice.phase.to_u64() < voice.pw.to_u64() { 4095 } else { 0 }
+    } else if (wave & 2) != 0 {
+        // Sawtooth
+        out = (voice.phase >> 8).to_i64()
+    } else if (wave & 1) != 0 {
+        // Triangle: phase folded
+        let p = (voice.phase >> 8).to_u64()
+        out = if p < 128 { (p * 32).to_i64() } else { ((255 - p) * 32).to_i64() }
+    }
+    if (voice.ctrl & 8) != 0 { out = 0 } // test bit
+    (out * voice.env.to_i64()) / 4095
+}
+
+pub fn Sid.clock(mut sid: Sid) {
+    for i in 0..3 { voice_clock(mut sid.voices[i]) }
+}
+
+pub fn Sid.sample(mut sid: Sid) -> i16 {
+    let sum: i64 = 0
+    for i in 0..3 { sum = sum + voice_output(sid.voices[i]) }
+    let cutoff = (sid.regs[0x15].to_u64() | (sid.regs[0x16].to_u64() << 8))
+    let value = sum
+    if (sid.regs[0x18] & 8) != 0 {
+        // Low-pass: one-pole, coefficient from cutoff.
+        let coeff = (cutoff + 1).to_i64() / 64
+        sid.filter_state = sid.filter_state + ((value - sid.filter_state) * coeff) / 64
+        value = sid.filter_state
+    }
+    let volume = (sid.regs[0x18] & 0x0f).to_i64()
+    (((value - 2048) * volume) / 15).to_i16()
+}
