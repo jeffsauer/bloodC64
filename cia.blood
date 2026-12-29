@@ -69,23 +69,23 @@ pub fn Cia.clock(mut cia: Cia) {
         cia.irq_pending = cia.irq_pending | 0x01
         if (cia.cra & 8) != 0 { cia.cra = cia.cra & 0xf7 }
     }
-    // Timer B: started by CRB bit 0, one-shot bit 3; input = CPU clock
-    // when bit 3 is clear, Timer A underflow when bit 3 is set. Bit 5
-    // clear: prescaler 256, like timer A.
+    // Timer B: started by CRB bit 0, one-shot bit 1 (0x02); input =
+    // CPU clock when bit 3 is clear, Timer A underflow when bit 3 is
+    // set. Bit 5 clear: prescaler 256, like timer A.
     let b_started = (cia.crb & 1) != 0
     let b_input = if (cia.crb & 8) != 0 { under_a } else { true }
     if b_started && b_input {
-        let (nb, under_b) = if (cia.crb & 0x20) == 0 {
+        let (nb, under_b) = if (cia.crb & 0x20) == 0 && (cia.crb & 8) == 0 {
             cia.presc_b = if cia.presc_b == 255 { 0 } else { cia.presc_b + 1 }
-            if cia.presc_b == 0 { timer_tick(mut cia, cia.timer_b, cia.latch_b, true, (cia.crb & 8) != 0, false) }
+            if cia.presc_b == 0 { timer_tick(mut cia, cia.timer_b, cia.latch_b, true, (cia.crb & 2) != 0, false) }
             else { (cia.timer_b, false) }
         } else {
-            timer_tick(mut cia, cia.timer_b, cia.latch_b, true, (cia.crb & 8) != 0, false)
+            timer_tick(mut cia, cia.timer_b, cia.latch_b, true, (cia.crb & 2) != 0, false)
         }
         cia.timer_b = nb
         if under_b {
             cia.irq_pending = cia.irq_pending | 0x02
-            if (cia.crb & 8) != 0 { cia.crb = cia.crb & 0xf7 }
+            if (cia.crb & 2) != 0 { cia.crb = cia.crb & 0xfd }
         }
     }
     // TOD: 60 Hz divider (VICE ciacore: 60 Hz, PAL/NTSC difference ignored here).

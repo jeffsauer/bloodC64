@@ -147,7 +147,7 @@ priv fn branch(mut cpu: Cpu, mut m: Machine, cond: bool) -> u64 {
     let target_u16 = (target & 0xffff).to_u16()
     let crossed = (cpu.pc & 0xff00) != (target_u16 & 0xff00)
     cpu.pc = target_u16
-    if crossed { 3 } else { 2 }
+    if crossed { 4 } else { 3 }
 }
 
 pub fn Cpu.step(mut cpu: Cpu, mut m: Machine) -> u64 {
@@ -160,7 +160,7 @@ pub fn Cpu.step(mut cpu: Cpu, mut m: Machine) -> u64 {
         0xEA => { cycles = 2 }
         0xA9 | 0xA5 | 0xB5 | 0xAD | 0xBD | 0xB9 | 0xA1 | 0xB1 => {
             let (addr, crossed) = match op { 0xA9 => addr_imm(mut cpu, mut m), 0xA5 => addr_zp(mut cpu, mut m), 0xB5 => addr_zpx(mut cpu, mut m), 0xAD => addr_abs(mut cpu, mut m), 0xBD => addr_abx(mut cpu, mut m), 0xB9 => addr_aby(mut cpu, mut m), 0xA1 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            cpu.a = Machine.read(mut m, addr); set_nz(mut cpu, cpu.a); cycles = if op == 0xA9 { 2 } else if op == 0xA5 || op == 0xB5 { 3 } else if op == 0xA1 { 6 } else if crossed { 5 } else { 4 }
+            cpu.a = Machine.read(mut m, addr); set_nz(mut cpu, cpu.a); cycles = if op == 0xA9 { 2 } else if op == 0xA5 || op == 0xB5 { 3 } else if op == 0xA1 { 6 } else if op == 0xB1 { if crossed { 6 } else { 5 } } else if crossed { 5 } else { 4 }
         }
         0x85 | 0x95 | 0x8D | 0x9D | 0x99 | 0x81 | 0x91 => {
             let (addr, _) = match op { 0x85 => addr_zp(mut cpu, mut m), 0x95 => addr_zpx(mut cpu, mut m), 0x8D => addr_abs(mut cpu, mut m), 0x9D => addr_abx(mut cpu, mut m), 0x99 => addr_aby(mut cpu, mut m), 0x81 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
@@ -179,27 +179,27 @@ pub fn Cpu.step(mut cpu: Cpu, mut m: Machine) -> u64 {
         }
         0x69 | 0x65 | 0x75 | 0x6D | 0x7D | 0x79 | 0x61 | 0x71 => {
             let (addr, crossed) = match op { 0x69 => addr_imm(mut cpu, mut m), 0x65 => addr_zp(mut cpu, mut m), 0x75 => addr_zpx(mut cpu, mut m), 0x6D => addr_abs(mut cpu, mut m), 0x7D => addr_abx(mut cpu, mut m), 0x79 => addr_aby(mut cpu, mut m), 0x61 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            op_adc(mut cpu, mut m, addr); cycles = if op == 0x69 { 2 } else if op == 0x65 || op == 0x75 { 3 } else if op == 0x61 { 6 } else if crossed { 5 } else { 4 }
+            op_adc(mut cpu, mut m, addr); cycles = if op == 0x69 { 2 } else if op == 0x65 || op == 0x75 { 3 } else if op == 0x61 { 6 } else if op == 0x71 { if crossed { 6 } else { 5 } } else if crossed { 5 } else { 4 }
         }
         0xE9 | 0xE5 | 0xF5 | 0xED | 0xFD | 0xF9 | 0xE1 | 0xF1 => {
             let (addr, crossed) = match op { 0xE9 => addr_imm(mut cpu, mut m), 0xE5 => addr_zp(mut cpu, mut m), 0xF5 => addr_zpx(mut cpu, mut m), 0xED => addr_abs(mut cpu, mut m), 0xFD => addr_abx(mut cpu, mut m), 0xF9 => addr_aby(mut cpu, mut m), 0xE1 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            op_sbc(mut cpu, mut m, addr); cycles = if op == 0xE9 { 2 } else if op == 0xE5 || op == 0xF5 { 3 } else if op == 0xE1 { 6 } else if crossed { 5 } else { 4 }
+            op_sbc(mut cpu, mut m, addr); cycles = if op == 0xE9 { 2 } else if op == 0xE5 || op == 0xF5 { 3 } else if op == 0xE1 { 6 } else if op == 0xF1 { if crossed { 6 } else { 5 } } else if crossed { 5 } else { 4 }
         }
         0x29 | 0x25 | 0x35 | 0x2D | 0x3D | 0x39 | 0x21 | 0x31 => {
             let (addr, crossed) = match op { 0x29 => addr_imm(mut cpu, mut m), 0x25 => addr_zp(mut cpu, mut m), 0x35 => addr_zpx(mut cpu, mut m), 0x2D => addr_abs(mut cpu, mut m), 0x3D => addr_abx(mut cpu, mut m), 0x39 => addr_aby(mut cpu, mut m), 0x21 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            cpu.a = cpu.a & Machine.read(mut m, addr); set_nz(mut cpu, cpu.a); cycles = if op == 0x29 { 2 } else if op == 0x25 || op == 0x35 { 3 } else if op == 0x21 { 6 } else if crossed { 5 } else { 4 }
+            cpu.a = cpu.a & Machine.read(mut m, addr); set_nz(mut cpu, cpu.a); cycles = if op == 0x29 { 2 } else if op == 0x25 || op == 0x35 { 3 } else if op == 0x21 { 6 } else if op == 0x31 { if crossed { 6 } else { 5 } } else if crossed { 5 } else { 4 }
         }
         0x09 | 0x05 | 0x15 | 0x0D | 0x1D | 0x19 | 0x01 | 0x11 => {
             let (addr, crossed) = match op { 0x09 => addr_imm(mut cpu, mut m), 0x05 => addr_zp(mut cpu, mut m), 0x15 => addr_zpx(mut cpu, mut m), 0x0D => addr_abs(mut cpu, mut m), 0x1D => addr_abx(mut cpu, mut m), 0x19 => addr_aby(mut cpu, mut m), 0x01 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            cpu.a = cpu.a | Machine.read(mut m, addr); set_nz(mut cpu, cpu.a); cycles = if op == 0x09 { 2 } else if op == 0x05 || op == 0x15 { 3 } else if op == 0x01 { 6 } else if crossed { 5 } else { 4 }
+            cpu.a = cpu.a | Machine.read(mut m, addr); set_nz(mut cpu, cpu.a); cycles = if op == 0x09 { 2 } else if op == 0x05 || op == 0x15 { 3 } else if op == 0x01 { 6 } else if op == 0x11 { if crossed { 6 } else { 5 } } else if crossed { 5 } else { 4 }
         }
         0x49 | 0x45 | 0x55 | 0x4D | 0x5D | 0x59 | 0x41 | 0x51 => {
             let (addr, crossed) = match op { 0x49 => addr_imm(mut cpu, mut m), 0x45 => addr_zp(mut cpu, mut m), 0x55 => addr_zpx(mut cpu, mut m), 0x4D => addr_abs(mut cpu, mut m), 0x5D => addr_abx(mut cpu, mut m), 0x59 => addr_aby(mut cpu, mut m), 0x41 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            cpu.a = cpu.a ^ Machine.read(mut m, addr); set_nz(mut cpu, cpu.a); cycles = if op == 0x49 { 2 } else if op == 0x45 || op == 0x55 { 3 } else if op == 0x41 { 6 } else if crossed { 5 } else { 4 }
+            cpu.a = cpu.a ^ Machine.read(mut m, addr); set_nz(mut cpu, cpu.a); cycles = if op == 0x49 { 2 } else if op == 0x45 || op == 0x55 { 3 } else if op == 0x41 { 6 } else if op == 0x51 { if crossed { 6 } else { 5 } } else if crossed { 5 } else { 4 }
         }
         0xC9 | 0xC5 | 0xD5 | 0xCD | 0xDD | 0xD9 | 0xC1 | 0xD1 => {
             let (addr, crossed) = match op { 0xC9 => addr_imm(mut cpu, mut m), 0xC5 => addr_zp(mut cpu, mut m), 0xD5 => addr_zpx(mut cpu, mut m), 0xCD => addr_abs(mut cpu, mut m), 0xDD => addr_abx(mut cpu, mut m), 0xD9 => addr_aby(mut cpu, mut m), 0xC1 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            op_cmp(mut cpu, mut m, addr, cpu.a); cycles = if op == 0xC9 { 2 } else if op == 0xC5 || op == 0xD5 { 3 } else if op == 0xC1 { 6 } else if crossed { 5 } else { 4 }
+            op_cmp(mut cpu, mut m, addr, cpu.a); cycles = if op == 0xC9 { 2 } else if op == 0xC5 || op == 0xD5 { 3 } else if op == 0xC1 { 6 } else if op == 0xD1 { if crossed { 6 } else { 5 } } else if crossed { 5 } else { 4 }
         }
         0xE0 | 0xE4 | 0xEC => {
             let (addr, _) = match op { 0xE0 => addr_imm(mut cpu, mut m), 0xE4 => addr_zp(mut cpu, mut m), _ => addr_abs(mut cpu, mut m) }
@@ -210,7 +210,7 @@ pub fn Cpu.step(mut cpu: Cpu, mut m: Machine) -> u64 {
             let v = Machine.read(mut m, addr)
             Cpu.set_flag(mut cpu, 0x80, (v & 0x80) != 0)
             Cpu.set_flag(mut cpu, 0x40, (v & 0x40) != 0)
-            cycles = if op == 0x24 { 3 } else { 4 }
+            cycles = if op == 0x24 { 3 } else if op == 0x89 { 2 } else { 4 }
         }
         0xC0 | 0xC4 | 0xCC => {
             let (addr, _) = match op { 0xC0 => addr_imm(mut cpu, mut m), 0xC4 => addr_zp(mut cpu, mut m), _ => addr_abs(mut cpu, mut m) }
@@ -274,11 +274,11 @@ pub fn Cpu.step(mut cpu: Cpu, mut m: Machine) -> u64 {
         0xB0 => { cycles = branch(mut cpu, mut m, Cpu.get_flag(cpu, 1)) }
         0xD0 => { cycles = branch(mut cpu, mut m, !Cpu.get_flag(cpu, 2)) }
         0xF0 => { cycles = branch(mut cpu, mut m, Cpu.get_flag(cpu, 2)) }
-        0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xB2 | 0xD2 | 0xF2 | 0xFF | 0xFB | 0xDB | 0xEB => { cpu.jam = true; cycles = 2 }
+        0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xB2 | 0xD2 | 0xF2 | 0xFB | 0xDB | 0xEB => { cpu.jam = true; cycles = 2 }
         0xAB => { let v = fetch8(mut cpu, mut m); cpu.a = cpu.a | cpu.x | v; set_nz(mut cpu, cpu.a); cycles = 2 }
         0xA7 | 0xB7 | 0xAF | 0xBF | 0xA3 | 0xB3 => {
             let (addr, crossed) = match op { 0xA7 => addr_zp(mut cpu, mut m), 0xB7 => addr_zpy(mut cpu, mut m), 0xAF => addr_abs(mut cpu, mut m), 0xBF => addr_aby(mut cpu, mut m), 0xA3 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            cpu.x = Machine.read(mut m, addr); cpu.a = cpu.x; set_nz(mut cpu, cpu.a); cycles = if op == 0xA7 || op == 0xB7 || op == 0xA3 { 3 } else if crossed { 5 } else { 4 }
+            cpu.x = Machine.read(mut m, addr); cpu.a = cpu.x; set_nz(mut cpu, cpu.a); cycles = if op == 0xA7 || op == 0xB7 { 3 } else if op == 0xA3 { 6 } else if op == 0xB3 { if crossed { 6 } else { 5 } } else if crossed { 5 } else { 4 }
         }
         0x87 | 0x97 | 0x8F => {
             let (addr, _) = match op { 0x87 => addr_zp(mut cpu, mut m), 0x97 => addr_zpy(mut cpu, mut m), _ => addr_abs(mut cpu, mut m) }
@@ -310,7 +310,7 @@ pub fn Cpu.step(mut cpu: Cpu, mut m: Machine) -> u64 {
         }
         0x0B | 0x2B => { let v = fetch8(mut cpu, mut m); cpu.a = cpu.a & v; Cpu.set_flag(mut cpu, 1, (cpu.a & 0x80) != 0); set_nz(mut cpu, cpu.a); cycles = 2 }
         0x4B => { let v = fetch8(mut cpu, mut m); cpu.a = cpu.a & v; Cpu.set_flag(mut cpu, 1, (cpu.a & 1) != 0); cpu.a = cpu.a >> 1; set_nz(mut cpu, cpu.a); cycles = 2 }
-        0x6B => { let v = fetch8(mut cpu, mut m); let sum = cpu.a.to_u64() & v.to_u64(); Cpu.set_flag(mut cpu, 0x40, ((sum & 0x80) != 0) == ((sum & 0x40) != 0)); cpu.a = (sum >> 1).to_u8() | (if Cpu.get_flag(cpu, 1) { 0x80 } else { 0 }); set_nz(mut cpu, cpu.a); cycles = 2 }
+        0x6B => { let v = fetch8(mut cpu, mut m); let sum = cpu.a.to_u64() & v.to_u64(); Cpu.set_flag(mut cpu, 0x40, ((sum & 0x80) != 0) == ((sum & 0x40) != 0)); Cpu.set_flag(mut cpu, 1, (sum & 0x40) != 0); cpu.a = (sum >> 1).to_u8() | (if (sum & 0x40) != 0 { 0x80 } else { 0 }); set_nz(mut cpu, cpu.a); cycles = 2 }
         0xCB => { let v = fetch8(mut cpu, mut m); let diff = (cpu.x.to_u64() + 256 - v.to_u64()) & 0xff; Cpu.set_flag(mut cpu, 1, cpu.x >= v); cpu.x = diff.to_u8(); set_nz(mut cpu, cpu.x); cycles = 2 }
         _ => {
             // Remaining unofficial opcodes: SKB/SKB-family NOPs, NOP variants.

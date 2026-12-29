@@ -284,7 +284,7 @@ priv fn voice_clock(mut voice: Voice) {
                     }
                 }
             } else {
-                let fb = (((voice.lfsr.to_u64() << 14) ^ (voice.lfsr.to_u64() << 13)) & 0x4000).to_u16()
+                let fb = ((((voice.lfsr.to_u64() << 14) ^ (voice.lfsr.to_u64() << 13)) & 0x4000) << 1).to_u16()
                 voice.lfsr = (voice.lfsr >> 1) | fb
             }
         }

@@ -1,0 +1,51 @@
+namespace bloodC64.debug
+
+// Debug: branch and IZY cycle counts, and run_frame throughput.
+test "cycles_branch" {
+    provide { std.sys.Host } {
+        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new())
+        // BEQ +2 at $0200 (taken, same page): 3 cycles. BEQ +0xFE at $02FE
+        // (taken, page cross): 4 cycles.
+        bloodC64.Machine.inject(mut m, 0x0200, 0xd0)
+        bloodC64.Machine.inject(mut m, 0x0201, 0x02)
+        bloodC64.Machine.inject(mut m, 0x02fe, 0xd0)
+        bloodC64.Machine.inject(mut m, 0x02ff, 0xfe)
+        let cpu = m.cpu
+        cpu.pc = 0x0200
+        let c1 = bloodC64.Cpu.step(mut cpu, mut m)
+        cpu.pc = 0x02fe
+        let c2 = bloodC64.Cpu.step(mut cpu, mut m)
+        std.sys.write_text("/tmp/opencode/cyc_branch.txt", "branch_same=${c1} branch_cross=${c2}\n")?
+    }
+}
+
+test "cycles_izy" {
+    provide { std.sys.Host } {
+        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new())
+        // LDA ($10),Y at $0200, Y=0 (no cross): 5 cycles. Y=1 with ptr
+        // $02FF -> $0300 (cross): 6 cycles.
+        bloodC64.Machine.inject(mut m, 0x0200, 0xb1)
+        bloodC64.Machine.inject(mut m, 0x0201, 0x10)
+        bloodC64.Machine.inject(mut m, 0x0010, 0xff)
+        bloodC64.Machine.inject(mut m, 0x0011, 0x02)
+        let cpu = m.cpu
+        cpu.pc = 0x0200
+        cpu.y = 0
+        let c1 = bloodC64.Cpu.step(mut cpu, mut m)
+        cpu.pc = 0x0200
+        cpu.y = 1
+        let c2 = bloodC64.Cpu.step(mut cpu, mut m)
+        std.sys.write_text("/tmp/opencode/cyc_izy.txt", "izy_nocross=${c1} izy_cross=${c2}\n")?
+    }
+}
+
+test "speed" {
+    provide { std.sys.Host } {
+        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new())
+        let t0 = std.sys.Clock.wall().ns
+        for _ in 0..300 { bloodC64.Machine.run_frame(mut m)? }
+        let t1 = std.sys.Clock.wall().ns
+        let ms = (t1 - t0) / 1000000
+        std.sys.write_text("/tmp/opencode/speed.txt", "300_frames_ms=${ms} cycles=${m.cycles}\n")?
+    }
+}
