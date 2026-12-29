@@ -390,13 +390,54 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         if console {
             std.sys.Stdio.write_out("*** VICE Version 3.11 ***\n\nThis is the condensed log, for the full log use --verbose or --debug.\n\n")?
             if limit == 0 { limit = 19656 }
+            // Stream SID samples live: pw-cat reads raw PCM16 from a
+            // FIFO while the machine runs (Process.run has null stdin,
+            // so a pipe can't be fed from Blood; a FIFO can).
+            let cmd: std.sys.Command = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --rate 44100 --format s16le --channels 1 -p sid.fifo >/dev/null 2>&1 &")
+            let _ = std.sys.Process.run_status(cmd)?
+            let fifo = std.sys.Fs.open("sid.fifo", std.sys.OpenHow.WriteOnly)?
+            defer std.sys.close_quiet(move fifo)
+            // WAV header (data size 0xFFFFFFFE: stream until EOF).
+            let hdr: Vec<u8> = Vec.new()
+            for b in [82u8, 73, 70, 70] { hdr.push(b) }
+            for b in [0xfeu8, 0xff, 0xff, 0xff] { hdr.push(b) }
+            for b in [87u8, 65, 86, 69, 102, 109, 116, 32] { hdr.push(b) }
+            for b in [16u8, 0, 0, 0, 1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x58, 0x02, 0, 0, 2, 0, 16, 0] { hdr.push(b) }
+            for b in [100u8, 97, 116, 97] { hdr.push(b) }
+            for b in [0xfeu8, 0xff, 0xff, 0xff] { hdr.push(b) }
+            std.sys.Fs.write_all(fifo, hdr)?
+            let all: Vec<i16> = Vec.new()
             while m.cycles < limit {
                 Machine.step(mut m)?
+                if m.sid_samples.len() >= 4410 {
+                    let chunk = Machine.take_samples(mut m)
+                    for s in chunk { all.push(s) }
+                    let raw: Vec<u8> = Vec.new()
+                    for s in chunk {
+                        raw.push((s & 0xff).to_u8())
+                        raw.push(((s >> 8) & 0xff).to_u8())
+                    }
+                    std.sys.Fs.write_all(fifo, raw)?
+                }
             }
-            // Dump SID samples as sid.wav (play with `pw-play sid.wav`).
-            let samples = Machine.take_samples(mut m)
-            if samples.len() > 0 {
-                let wav = audio.encode_wav_pcm16(samples, 44100u32, 1u16)?
+            let tail = Machine.take_samples(mut m)
+            for s in tail { all.push(s) }
+            if tail.len() > 0 {
+                let raw: Vec<u8> = Vec.new()
+                for s in tail {
+                    raw.push((s & 0xff).to_u8())
+                    raw.push(((s >> 8) & 0xff).to_u8())
+                }
+                // Reopen O_RDWR (doesn't block on a FIFO) for the tail;
+                // the loop's fd was consumed by write_all.
+                let fifo2 = std.sys.Fs.open("sid.fifo", std.sys.OpenHow.ReadWrite)?
+                defer std.sys.close_quiet(move fifo2)
+                std.sys.Fs.write_all(fifo2, raw)?
+            }
+            if all.len() > 0 {
+                let wav = audio.encode_wav_pcm16(all, 44100u32, 1u16)?
                 std.sys.Fs.write("sid.wav", wav)?
             }
             0

@@ -43,7 +43,8 @@ test "sid voice write and sample" {
     Sid.write(mut sid, 0xd406, 0x11)
     Sid.write(mut sid, 0xd418, 0x0f)
     assert sid.voices[0].freq == 0x40
-    assert sid.voices[0].ctrl == 0x11
+    assert sid.voices[0].ctrl == 0xf0
+    assert sid.voices[0].adsr[1] == 0x11
     let _ = Sid.sample(mut sid)
 }
 

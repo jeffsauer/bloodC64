@@ -217,10 +217,11 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
         Sid.clock(mut m.sid)
         Vic.tick(mut m, 1)
         m.cycles = m.cycles + 1
-        // SID sampling at sound_rate
-        m.sid_accum = m.sid_accum + 1
-        if m.sid_accum >= m.model.cpu_freq / m.sound_rate {
-            m.sid_accum = 0
+        // SID sampling at sound_rate (fractional accumulator: exact
+        // 44100 Hz, not cpu_freq/22 = 44811 Hz).
+        m.sid_accum = m.sid_accum + m.sound_rate
+        if m.sid_accum >= m.model.cpu_freq {
+            m.sid_accum = m.sid_accum - m.model.cpu_freq
             m.sid_samples.push(Sid.sample(mut m.sid))
         }
     }

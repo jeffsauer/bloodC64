@@ -61,9 +61,8 @@ pub fn Sid.write(mut sid: Sid, addr: u16, v: u8) {
             1 => { sid.voices[voice].freq = (sid.voices[voice].freq & 0xff) | ((v.to_u64() << 8).to_u16()) }
             2 => { sid.voices[voice].pw = (sid.voices[voice].pw & 0xff00) | v.to_u64().to_u16() }
             3 => { sid.voices[voice].pw = (sid.voices[voice].pw & 0xff) | ((v.to_u64() << 8).to_u16()) }
-            4 => { sid.voices[voice].adsr[0] = v }
-            5 => { sid.voices[voice].adsr[1] = v; sid.voices[voice].adsr[2] = v }
-            6 => {
+            4 => {
+                // $D404 = ctrl (gate bit 0, waveform bits 4-7).
                 let was_gate = (sid.voices[voice].ctrl & 1) != 0
                 sid.voices[voice].ctrl = v
                 if (v & 1) != 0 && !was_gate {
@@ -74,6 +73,8 @@ pub fn Sid.write(mut sid: Sid, addr: u16, v: u8) {
                     sid.voices[voice].env_rate_cnt = 0
                 }
             }
+            5 => { sid.voices[voice].adsr[0] = v } // $D405 = attack (hi) / decay (lo)
+            6 => { sid.voices[voice].adsr[1] = v } // $D406 = sustain (hi) / release (lo)
             _ => ()
         }
     }
@@ -115,16 +116,16 @@ priv fn voice_clock(mut voice: Voice) {
         }
         2 => {
             voice.env_rate_cnt = voice.env_rate_cnt + 1
-            if voice.env_rate_cnt >= env_rate(voice.adsr[1]) {
+            if voice.env_rate_cnt >= env_rate(voice.adsr[0] & 0x0f) {
                 voice.env_rate_cnt = 0
-                let sustain = (voice.adsr[2].to_u64() << 4).to_u16()
+                let sustain = ((voice.adsr[1].to_u64() >> 4) * 256).to_u16()
                 if voice.env > sustain { voice.env = voice.env - 16 }
                 if voice.env <= sustain { voice.env = sustain; voice.env_state = 3 }
             }
         }
         4 => {
             voice.env_rate_cnt = voice.env_rate_cnt + 1
-            if voice.env_rate_cnt >= env_rate(voice.adsr[3]) {
+            if voice.env_rate_cnt >= env_rate(voice.adsr[1] & 0x0f) {
                 voice.env_rate_cnt = 0
                 if voice.env > 16 { voice.env = voice.env - 16 } else { voice.env = 0; voice.env_state = 0 }
             }
@@ -145,11 +146,11 @@ priv fn voice_output(voice: Voice) -> i64 {
         // Noise
         out = if (voice.noise & 1) != 0 { 4095 } else { 0 }
     } else if (wave & 4) != 0 {
-        // Pulse
-        out = if voice.phase.to_u64() < voice.pw.to_u64() { 4095 } else { 0 }
+        // Pulse: compare the top 12 bits of the phase counter to PW.
+        out = if (voice.phase >> 4).to_u64() < voice.pw.to_u64() { 4095 } else { 0 }
     } else if (wave & 2) != 0 {
-        // Sawtooth
-        out = (voice.phase >> 8).to_i64()
+        // Sawtooth: full 0..4095 range (phase>>4), like pulse.
+        out = (voice.phase >> 4).to_i64()
     } else if (wave & 1) != 0 {
         // Triangle: phase folded
         let p = (voice.phase >> 8).to_u64()
@@ -168,10 +169,10 @@ pub fn Sid.sample(mut sid: Sid) -> i16 {
     for i in 0..3 { sum = sum + voice_output(sid.voices[i]) }
     let cutoff = (sid.regs[0x15].to_u64() | (sid.regs[0x16].to_u64() << 8))
     let value = sum
-    if (sid.regs[0x18] & 8) != 0 {
-        // Low-pass: one-pole, coefficient from cutoff.
-        let coeff = (cutoff + 1).to_i64() / 64
-        sid.filter_state = sid.filter_state + ((value - sid.filter_state) * coeff) / 64
+    if (sid.regs[0x18] & 16) != 0 {
+        // Low-pass (D418 bit 4): one-pole, alpha = (cutoff+1)/2048.
+        // D418 bit 3 is volume MSB, not filter-enable.
+        sid.filter_state = sid.filter_state + ((value - sid.filter_state) * (cutoff + 1).to_i64()) / 2048
         value = sid.filter_state
     }
     let volume = (sid.regs[0x18] & 0x0f).to_i64()
