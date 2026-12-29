@@ -9,17 +9,18 @@ namespace bloodC64
 @derive(Copy)
 pub struct Voice {
     pub freq: u16
-    pub pw: u16
+    pub pw: u16 // 12-bit only (PW_HI low nibble)
     pub ctrl: u8
     pub adsr: [u8; 4]
-    pub phase: u32
-    pub env: u16
-    pub env_rate_cnt: u16
+    pub phase: u32 // 24-bit accumulator (reSID: Fout = Fn*Fclk/2^24)
+    pub env: u16 // 8-bit envelope level 0..255
+    pub lfsr: u16 // 15-bit envelope-rate LFSR (reSID adsrtable)
+    pub exp_cnt: u16 // exponential-decay counter (decay/release)
     pub env_state: u8 // 0 idle, 1 attack, 2 decay, 3 sustain, 4 release
-    pub noise: u32 // 17-bit LFSR: needs 32 bits, shifting a u16 by 16 traps
+    pub noise: u32 // 23-bit noise shift register
 }
 
-pub fn Voice.new() -> Voice { Voice { freq: 0, pw: 0, ctrl: 0, adsr: [0, 0, 0, 0], phase: 0, env: 0, env_rate_cnt: 0, env_state: 0, noise: 0x8000 } }
+pub fn Voice.new() -> Voice { Voice { freq: 0, pw: 0, ctrl: 0, adsr: [0, 0, 0, 0], phase: 0x555555, env: 0xaa, lfsr: 0x7fff, exp_cnt: 0, env_state: 4, noise: 0x7fffff } }
 
 @derive(Copy)
 pub struct Sid {
@@ -60,17 +61,17 @@ pub fn Sid.write(mut sid: Sid, addr: u16, v: u8) {
             0 => { sid.voices[voice].freq = (sid.voices[voice].freq & 0xff00) | v.to_u64().to_u16() }
             1 => { sid.voices[voice].freq = (sid.voices[voice].freq & 0xff) | ((v.to_u64() << 8).to_u16()) }
             2 => { sid.voices[voice].pw = (sid.voices[voice].pw & 0xff00) | v.to_u64().to_u16() }
-            3 => { sid.voices[voice].pw = (sid.voices[voice].pw & 0xff) | ((v.to_u64() << 8).to_u16()) }
+            3 => { sid.voices[voice].pw = (sid.voices[voice].pw & 0xff) | (((v & 0x0f).to_u64() << 8).to_u16()) }
             4 => {
                 // $D404 = ctrl (gate bit 0, waveform bits 4-7).
                 let was_gate = (sid.voices[voice].ctrl & 1) != 0
                 sid.voices[voice].ctrl = v
                 if (v & 1) != 0 && !was_gate {
                     sid.voices[voice].env_state = 1
-                    sid.voices[voice].env_rate_cnt = 0
+                    sid.voices[voice].exp_cnt = 0
                 } else if (v & 1) == 0 && was_gate {
                     sid.voices[voice].env_state = 4
-                    sid.voices[voice].env_rate_cnt = 0
+                    sid.voices[voice].exp_cnt = 0
                 }
             }
             5 => { sid.voices[voice].adsr[0] = v } // $D405 = attack (hi) / decay (lo)
@@ -80,84 +81,104 @@ pub fn Sid.write(mut sid: Sid, addr: u16, v: u8) {
     }
 }
 
-priv fn env_rate(v: u8) -> u16 {
-    // Rate table (periods per step, scaled): attack/decay/release nibbles.
+// reSID adsrtable: 15-bit LFSR comparison values for rate nibbles 0..15.
+priv fn adsr_rate(v: u8) -> u16 {
     match v {
-        0 => 4096
-        1 => 4096
-        2 => 3413
-        3 => 2731
-        4 => 2048
-        5 => 1707
-        6 => 1365
-        7 => 1024
-        8 => 853
-        9 => 683
-        10 => 512
-        11 => 427
-        12 => 341
-        13 => 256
-        14 => 171
-        _ => 86
+        0 => 0x007f
+        1 => 0x3000
+        2 => 0x1e00
+        3 => 0x0660
+        4 => 0x0182
+        5 => 0x5573
+        6 => 0x000e
+        7 => 0x3805
+        8 => 0x2424
+        9 => 0x2220
+        10 => 0x090c
+        11 => 0x0ecd
+        12 => 0x010e
+        13 => 0x23f7
+        14 => 0x5237
+        _ => 0x64a8
     }
 }
 
+// Exponential-decay period for decay/release: 1,2,4,8,16,30 at
+// envelope values 255,93,54,26,14,6 (reSID EnvelopeGenerator).
+priv fn exp_period(env: u16) -> u16 {
+    if env > 93 { 1 } else if env > 54 { 2 } else if env > 26 { 4 } else if env > 14 { 8 } else if env > 6 { 16 } else { 30 }
+}
+
 priv fn voice_clock(mut voice: Voice) {
-    voice.phase = (voice.phase + voice.freq.to_u32()) & 0xffff
-    // Envelope: advance one step when the rate counter wraps.
-    match voice.env_state {
-        1 => {
-            voice.env_rate_cnt = voice.env_rate_cnt + 1
-            if voice.env_rate_cnt >= env_rate(voice.adsr[0] >> 4) {
-                voice.env_rate_cnt = 0
-                if voice.env < 4095 { voice.env = voice.env + 16 }
-                if voice.env >= 4095 { voice.env_state = 2 }
-            }
-        }
-        2 => {
-            voice.env_rate_cnt = voice.env_rate_cnt + 1
-            if voice.env_rate_cnt >= env_rate(voice.adsr[0] & 0x0f) {
-                voice.env_rate_cnt = 0
-                let sustain = ((voice.adsr[1].to_u64() >> 4) * 256).to_u16()
-                if voice.env > sustain { voice.env = voice.env - 16 }
-                if voice.env <= sustain { voice.env = sustain; voice.env_state = 3 }
-            }
-        }
-        4 => {
-            voice.env_rate_cnt = voice.env_rate_cnt + 1
-            if voice.env_rate_cnt >= env_rate(voice.adsr[1] & 0x0f) {
-                voice.env_rate_cnt = 0
-                if voice.env > 16 { voice.env = voice.env - 16 } else { voice.env = 0; voice.env_state = 0 }
-            }
-        }
-        _ => ()
+    // 24-bit accumulator: FREQ added to lower 16 bits, carry into upper 8.
+    let old = voice.phase
+    voice.phase = (voice.phase + voice.freq.to_u32()) & 0xffffff
+    // Noise shift register: clocked by bit 19 rising (reSID shift_pipeline).
+    if (old & 0x080000) == 0 && (voice.phase & 0x080000) != 0 {
+        let bit = ((voice.noise >> 22) & 1) ^ ((voice.noise >> 17) & 1)
+        voice.noise = (voice.noise >> 1) | (bit << 22)
     }
-    // Noise LFSR (17-bit, taps 16,14,13,11)
-    if voice.phase < voice.freq.to_u32() {
-        let bit = ((voice.noise >> 16) ^ (voice.noise >> 14) ^ (voice.noise >> 13) ^ (voice.noise >> 11)) & 1
-        voice.noise = ((voice.noise << 1) & 0x1ffff) | bit
+    // Envelope: 15-bit LFSR rate prescaler, then step (attack linear,
+    // decay/release exponential).
+    let rate = match voice.env_state {
+        1 => adsr_rate(voice.adsr[0] >> 4)
+        2 => adsr_rate(voice.adsr[0] & 0x0f)
+        4 => adsr_rate(voice.adsr[1] & 0x0f)
+        _ => 0
+    }
+    if rate != 0 {
+        if voice.lfsr == rate {
+            voice.lfsr = 0x7fff
+            match voice.env_state {
+                1 => {
+                    if voice.env < 255 { voice.env = voice.env + 1 }
+                    if voice.env == 255 { voice.env_state = 2; voice.exp_cnt = 0 }
+                }
+                2 => {
+                    voice.exp_cnt = voice.exp_cnt + 1
+                    if voice.exp_cnt >= exp_period(voice.env) {
+                        voice.exp_cnt = 0
+                        let sustain = ((voice.adsr[1].to_u64() >> 4) * 17).to_u16()
+                        if voice.env > sustain { voice.env = voice.env - 1 }
+                        if voice.env <= sustain { voice.env = sustain; voice.env_state = 3 }
+                    }
+                }
+                4 => {
+                    voice.exp_cnt = voice.exp_cnt + 1
+                    if voice.exp_cnt >= exp_period(voice.env) {
+                        voice.exp_cnt = 0
+                        if voice.env > 0 { voice.env = voice.env - 1 } else { voice.env_state = 0 }
+                    }
+                }
+                _ => ()
+            }
+        } else {
+            let fb = (((voice.lfsr.to_u64() << 14) ^ (voice.lfsr.to_u64() << 13)) & 0x4000).to_u16()
+            voice.lfsr = (voice.lfsr >> 1) | fb
+        }
     }
 }
 
 priv fn voice_output(voice: Voice) -> i64 {
     let wave = voice.ctrl >> 4
+    let idx = voice.phase >> 12 // upper 12 bits of the 24-bit accumulator
     let out: i64 = 0
     if (wave & 8) != 0 {
-        // Noise
-        out = if (voice.noise & 1) != 0 { 4095 } else { 0 }
+        // Noise: bit 11 of the 12-bit output = shift-register bit 2.
+        out = if ((voice.noise >> 2) & 1) != 0 { 4095 } else { 0 }
     } else if (wave & 4) != 0 {
-        // Pulse: compare the top 12 bits of the phase counter to PW.
-        out = if (voice.phase >> 4).to_u64() < voice.pw.to_u64() { 4095 } else { 0 }
+        // Pulse: high when (acc>>12) >= PW (reSID pulse_output).
+        out = if idx.to_u64() >= voice.pw.to_u64() { 4095 } else { 0 }
     } else if (wave & 2) != 0 {
-        // Sawtooth: full 0..4095 range (phase>>4), like pulse.
-        out = (voice.phase >> 4).to_i64()
+        // Sawtooth: identical to the upper 12 bits.
+        out = idx.to_i64()
     } else if (wave & 1) != 0 {
-        // Triangle: phase folded
-        let p = (voice.phase >> 8).to_u64()
-        out = if p < 128 { (p * 32).to_i64() } else { ((255 - p) * 32).to_i64() }
+        // Triangle: MSB folds the lower 11 bits, left-shifted (triXor).
+        out = if idx < 2048 { (idx * 2).to_i64() } else { (((4095 - idx) * 2).to_i64()) }
     }
     if (voice.ctrl & 8) != 0 { out = 0 } // test bit
-    (out * voice.env.to_i64()) / 4095
+    // Voice output: (waveform - 2048) * env/255, DC-centred.
+    ((out - 2048) * voice.env.to_i64()) / 255
 }
 
 pub fn Sid.clock(mut sid: Sid) {
@@ -165,16 +186,28 @@ pub fn Sid.clock(mut sid: Sid) {
 }
 
 pub fn Sid.sample(mut sid: Sid) -> i16 {
-    let sum: i64 = 0
-    for i in 0..3 { sum = sum + voice_output(sid.voices[i]) }
-    let cutoff = (sid.regs[0x15].to_u64() | (sid.regs[0x16].to_u64() << 8))
-    let value = sum
-    if (sid.regs[0x18] & 16) != 0 {
-        // Low-pass (D418 bit 4): one-pole, alpha = (cutoff+1)/2048.
-        // D418 bit 3 is volume MSB, not filter-enable.
-        sid.filter_state = sid.filter_state + ((value - sid.filter_state) * (cutoff + 1).to_i64()) / 2048
-        value = sid.filter_state
+    // D417: bits 0-2 route voices through the filter, bit 3 = external.
+    // D418: bits 4-6 = low/band/high-pass modes, bit 7 mutes voice 3
+    // when unrouted, bits 0-3 = volume.
+    let filt = sid.regs[0x17]
+    let modes = sid.regs[0x18] & 0x70
+    let direct: i64 = 0
+    let routed: i64 = 0
+    for i in 0..3 {
+        let v = voice_output(sid.voices[i])
+        if (filt & (1u64 << i).to_u8()) != 0 { routed = routed + v }
+        else if i == 2 && (sid.regs[0x18] & 0x80) != 0 { () }
+        else { direct = direct + v }
     }
+    let value = direct
+    if modes != 0 {
+        // One-pole low-pass on the routed sum (approximation of the
+        // reSID two-integrator filter; cutoff from D415/D416).
+        let cutoff = (sid.regs[0x15].to_u64() | (sid.regs[0x16].to_u64() << 8))
+        sid.filter_state = sid.filter_state + ((routed - sid.filter_state) * (cutoff + 1).to_i64()) / 2048
+        value = value + sid.filter_state
+    }
+    // Modes off: Vfilt = 0, so routed voices are lost (reSID).
     let volume = (sid.regs[0x18] & 0x0f).to_i64()
-    (((value - 2048) * volume) / 15).to_i16()
+    ((value * volume * 2) / 15).to_i16()
 }
