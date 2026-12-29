@@ -487,6 +487,22 @@ light-blue border, blue display, `**** COMMODORE 64 BASIC V2 ****`,
   t = t + frame_ns. Live: cursor block toggled between shots
   2 s apart. 20/20 tests, check ok, build ok, console exit 0.
 
+## SID sound (2026-12-28)
+
+- Crash: `voice_clock` line 136 shifted `noise` (u16) by 16 ->
+  `shift_out_of_bounds`. Noise is a 17-bit LFSR: widened to u32.
+- `Cia.clock` timer B also needs the 256 prescaler (CRB bit 5).
+- `autostart` loaded the PRG before cold start; `$A644` resets
+  `$2D/$2E` to start+2, making the program look empty. Now the
+  load is deferred (`pending_prg` at 3M cycles) and `RUN` is
+  queued at 3.1M cycles (`queue_delay`).
+- Console mode dumps SID samples to `sid.wav` (pkg/audio
+  `encode_wav_pcm16`, 44100 Hz mono).
+- Baseline: VICE `x64sc -console -sounddev dummy -soundrecdev wav
+  -soundrecarg vice-sound.wav` (1000 frames) gives peak 4280 /
+  RMS 1633; bloodC64 gives peak 2048 / RMS 1819 over the same
+  1000 frames. 20/20 tests, check ok, build ok, console exit 0.
+
 ## Palette (2026-12-28)
 
 - The GUI palette was saturated guesses: light blue (14) was
