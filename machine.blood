@@ -288,7 +288,11 @@ pub fn Machine.queue_text(mut m: Machine, text: str) {
             // Shifted chars need LSHIFT (row 1, col 7) held while the
             // key is down, or KERNAL's $028D shift accumulator picks
             // the unshifted table ($EB81 instead of $EBC2).
-            let shifted = c == 33 || c == 34 || c == 35 || c == 36 || c == 37 || c == 38 || c == 40 || c == 41 || c == 42 || c == 43 || c == 58 || c == 60 || c == 62 || c == 63 || c == 64 || c == 94 || c == 95 || c == 126
+            // 42 ('*') and 43 ('+') are deshift keys (VKM flag 144):
+            // unshifted (6,1)/(5,0) give $2A/$2B, but shifted they give
+            // $C0/$DB, and BASIC's CHRGOT masks $DB to $5B, missing the
+            // '+' check (CMP #$2B), so PRINT 2+3 would print 23.
+            let shifted = c == 33 || c == 34 || c == 35 || c == 36 || c == 37 || c == 38 || c == 40 || c == 41 || c == 58 || c == 60 || c == 62 || c == 63 || c == 64 || c == 94 || c == 95 || c == 126
             if shifted { m.queue.push((15u64, true)) }
             // Hold the key for 5 drain windows (100k cycles): the
             // keyboard scan runs on the CIA timer-A IRQ every

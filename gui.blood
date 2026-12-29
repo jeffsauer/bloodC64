@@ -167,19 +167,25 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { std.sys.Clock, std
     // chain only starts on an .On event (mouse focus), so without
     // this the screen stays black until the window is clicked.
     let now = std.sys.Clock.wall().ns.to_u64()
-    let due = std.sync.Shared.with_mutex<u64, bool>(s.next_frame) { mut t =>
-        // Accumulate the deadline (t += frame_ns) instead of
-        // resetting it to now + frame_ns: with the Tick chain
-        // firing every 16 ms and frame_ns = 19.96 ms, resetting
-        // dropped the accumulated debt and advanced a frame only
-        // every 32 ms (half speed, cursor blinked 2x too slow).
-        if t == 0 { t = now + s.frame_ns; true }
-        else if now >= t { t = t + s.frame_ns; true }
-        else { false }
+    // Advance one frame per elapsed frame_ns, catching up debt when
+    // draws run slower than frame_ns (20 ms): advancing only one
+    // frame per draw leaves the machine permanently behind
+    // wall-clock on a slow machine, so keys drain 5x slower and
+    // the cursor blinks 2x too slow. Capped to avoid a spiral of
+    // death after a long stall.
+    let frames = std.sync.Shared.with_mutex<u64, u64>(s.next_frame) { mut t =>
+        if t == 0 { t = now + s.frame_ns; 0 }
+        else {
+            let n: u64 = 0
+            while now >= t && n < 8 { t = t + s.frame_ns; n = n + 1 }
+            n
+        }
     }
-    if due {
+    if frames > 0 {
         std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
-            try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
+            for _ in 0..frames {
+                try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
+            }
             // Drain SID samples to the FIFO so pw-cat plays them live.
             let chunk = Machine.take_samples(mut m)
             if chunk.len() > 0 {
