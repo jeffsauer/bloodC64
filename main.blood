@@ -62,7 +62,7 @@ Available command-line options:
 -core
 	Use the core CPU (6510) instead of the optimized core.
 -tokenize <Name>
-	Tokenize BASIC source <name>.txt into <name>.prg at $0801
+	Tokenize BASIC source <name>.bas into <name>.prg at $0801
 -autostart <Name>
 	Attach and autostart tape/disk image <name>
 -autoload <Name>
@@ -358,7 +358,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         if tokenize_path != "" {
             let src = std.sys.Fs.read_text(tokenize_path)?
             let prg = BasicTokenize.to_prg(src)
-            let out_path = if tokenize_path.ends_with(".txt") { "${tokenize_path[0..tokenize_path.len() - 4]}.prg" } else { "${tokenize_path}.prg" }
+            let out_path = if tokenize_path.ends_with(".txt") || tokenize_path.ends_with(".bas") { "${tokenize_path[0..tokenize_path.len() - 4]}.prg" } else { "${tokenize_path}.prg" }
             std.sys.Fs.write(out_path, prg)?
             return 0
         }

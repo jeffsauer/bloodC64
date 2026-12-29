@@ -326,7 +326,8 @@ pub fn gui_main(move machine: Machine) -> u8 needs { ui.WindowHost, std.sys.Cloc
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut scene)
                 let sink2 = gui_on(mut state, move msg, move sink)
-                ui.dispatch_commit(mut scene, move sink2)
+                ui.dispatch_enqueue(mut scene, move sink2)
+                ui.start_refresh_draft(mut scene)
                 pump = .Draw
             }
         }
