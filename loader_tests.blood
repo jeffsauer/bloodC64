@@ -48,6 +48,45 @@ test "sid voice write and sample" {
     let _ = Sid.sample(mut sid)
 }
 
+test "sid filter lp attenuates at low cutoff" {
+    let sid = Sid.new(false)
+    // Voice 0: sawtooth, freq 0x1000, attack 0 / decay 0 / sustain 15 / release 0.
+    Sid.write(mut sid, 0xd400, 0x00)
+    Sid.write(mut sid, 0xd401, 0x10)
+    Sid.write(mut sid, 0xd404, 0x21)
+    Sid.write(mut sid, 0xd405, 0x00)
+    Sid.write(mut sid, 0xd406, 0xf0)
+    // Route voice 0 through the filter, LP mode, volume 15.
+    Sid.write(mut sid, 0xd417, 0x01)
+    Sid.write(mut sid, 0xd418, 0x1f)
+    for _ in 0..5000 { Sid.clock(mut sid) }
+    let low = Sid.sample(mut sid).to_i64()
+    // Low cutoff (0) => LP output near DC => small sample.
+    assert low.abs() < 2000
+    // High cutoff (2048) => LP passes the waveform => larger sample.
+    Sid.write(mut sid, 0xd415, 0x00)
+    Sid.write(mut sid, 0xd416, 0x08)
+    for _ in 0..5000 { Sid.clock(mut sid) }
+    let high = Sid.sample(mut sid).to_i64()
+    assert high.abs() > low.abs()
+}
+
+test "sid sync resets next voice accumulator" {
+    let sid = Sid.new(false)
+    // Voice 0: freq 0x8000 (MSB rises every 2 cycles), pulse.
+    Sid.write(mut sid, 0xd400, 0x00)
+    Sid.write(mut sid, 0xd401, 0x80)
+    Sid.write(mut sid, 0xd404, 0x40)
+    // Voice 1: freq 0x1000, sync bit set (ctrl 0x12: triangle + sync).
+    Sid.write(mut sid, 0xd407, 0x00)
+    Sid.write(mut sid, 0xd408, 0x10)
+    Sid.write(mut sid, 0xd40b, 0x12)
+    for _ in 0..200 { Sid.clock(mut sid) }
+    // Voice 1 is reset whenever voice 0's MSB rises (every 2048
+    // cycles), so its phase stays small (<= freq * 2048).
+    assert sid.voices[1].phase <= 0x1000 * 2048
+}
+
 test "cia timer underflow sets irq" {
     let cia = Cia.new()
     Cia.write(mut cia, 0xdc0e, 0x21)

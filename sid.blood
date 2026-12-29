@@ -1,10 +1,30 @@
 namespace bloodC64
 
-// MOS 6581/8580 SID (VICE src/sid/sid.c, engine reSID in src/lib/libresidfp).
-// Register map is identical; the oscillator/envelope model here is the
-// simple cycle-accurate core, not reSID's analog filter: phase is a
-// 16-bit accumulator, envelope rates use the standard ADSR rate table
-// (index = rate nibble, period in CPU cycles per 256 envelope steps).
+// MOS 6581/8580 SID (VICE src/sid/sid.c, engine reSIDfp in
+// src/lib/libresidfp). Modelled on reSIDfp's SID::clockDigital /
+// Filter::clock / WaveformGenerator / EnvelopeGenerator:
+//
+// - Oscillator: 24-bit accumulator, FREQ added to the lower 16 bits
+//   each cycle; waveforms read the upper 12 bits (Fout = Fn*Fclk/2^24).
+//   Waveform output uses the reSID wave tables (0xfff / triXor /
+//   saw / saw&(saw<<1)) masked by pulse/noise masks, with the
+//   combined-waveform pulldown table computed on the fly.
+// - Envelope: 8-bit level, 15-bit LFSR rate prescaler (adsrtable),
+//   exponential decay periods 1/2/4/8/16/30, and the 3-cycle
+//   state_pipeline plus envelope/exponential pipelines.
+// - Filter: two-integrator biquad clocked per CPU cycle (HP then
+//   BP integrator, resonance feedback from the LP integrator),
+//   LP/BP/HP modes from D418, voice routing from D417.
+// - Sync: a voice's MSB rising edge resets the next voice's
+//   accumulator when that voice has the sync bit set.
+// - Ring modulation: the ring_msb_mask substitutes the prev voice's
+//   MSB into the accumulator before the >>12 index.
+//
+// Remaining simplifications (documented): the analog integrator
+// tables of reSIDfp are replaced by the digital biquad above; the
+// 8580 tri/saw half-cycle output delay (OSC3 only) and the 6581
+// msb_pulldown are omitted; the pulldown uses the AVERAGE config
+// only (no WEAK/STRONG).
 
 @derive(Copy)
 pub struct Voice {
@@ -16,29 +36,39 @@ pub struct Voice {
     pub env: u16 // 8-bit envelope level 0..255
     pub lfsr: u16 // 15-bit envelope-rate LFSR (reSID adsrtable)
     pub exp_cnt: u16 // exponential-decay counter (decay/release)
+    pub env_pipe: u16 // envelope_pipeline: delay before the counter steps
+    pub exp_pipe: u16 // exponential_pipeline: delay before the exp counter resets
+    pub state_pipe: u16 // state_pipeline: 3-cycle delay before a state change
+    pub next_env_state: u8 // pending env_state, applied when state_pipe hits 0
     pub env_state: u8 // 0 idle, 1 attack, 2 decay, 3 sustain, 4 release
     pub noise: u32 // 23-bit noise shift register
+    pub pulse_out: u32 // 0xfff/0, updated one cycle after use (reSID pulse pipeline)
+    pub msb_rising: bool // accumulator bit 23 rose this cycle
 }
 
-pub fn Voice.new() -> Voice { Voice { freq: 0, pw: 0, ctrl: 0, adsr: [0, 0, 0, 0], phase: 0x555555, env: 0xaa, lfsr: 0x7fff, exp_cnt: 0, env_state: 4, noise: 0x7fffff } }
+pub fn Voice.new() -> Voice { Voice { freq: 0, pw: 0, ctrl: 0, adsr: [0, 0, 0, 0], phase: 0x555555, env: 0xaa, lfsr: 0x7fff, exp_cnt: 0, env_pipe: 0, exp_pipe: 0, state_pipe: 0, next_env_state: 0, env_state: 4, noise: 0x7fffff, pulse_out: 0, msb_rising: false } }
 
 @derive(Copy)
 pub struct Sid {
     pub voices: [Voice; 3]
     pub regs: [u8; 32]
-    pub filter_state: i64
+    pub vhp: i64 // HP integrator output (filter input minus BP)
+    pub vbp: i64 // BP integrator output
+    pub vlp: i64 // LP integrator output
     pub model_8580: bool
     pub sample_accum: u64
 }
 
 pub fn Sid.new(model_8580: bool) -> Sid {
-    Sid { voices: [Voice.new(), Voice.new(), Voice.new()], regs: [0; 32], filter_state: 0, model_8580, sample_accum: 0 }
+    Sid { voices: [Voice.new(), Voice.new(), Voice.new()], regs: [0; 32], vhp: 0, vbp: 0, vlp: 0, model_8580, sample_accum: 0 }
 }
 
 pub fn Sid.reset(mut sid: Sid) {
     sid.regs = [0; 32]
     sid.voices = [Voice.new(), Voice.new(), Voice.new()]
-    sid.filter_state = 0
+    sid.vhp = 0
+    sid.vbp = 0
+    sid.vlp = 0
 }
 
 pub fn Sid.read(sid: Sid, addr: u16) -> u8 {
@@ -113,76 +143,190 @@ priv fn voice_clock(mut voice: Voice) {
     // 24-bit accumulator: FREQ added to lower 16 bits, carry into upper 8.
     let old = voice.phase
     voice.phase = (voice.phase + voice.freq.to_u32()) & 0xffffff
+    voice.msb_rising = (old & 0x800000) == 0 && (voice.phase & 0x800000) != 0
     // Noise shift register: clocked by bit 19 rising (reSID shift_pipeline).
     if (old & 0x080000) == 0 && (voice.phase & 0x080000) != 0 {
         let bit = ((voice.noise >> 22) & 1) ^ ((voice.noise >> 17) & 1)
         voice.noise = (voice.noise >> 1) | (bit << 22)
     }
-    // Envelope: 15-bit LFSR rate prescaler, then step (attack linear,
-    // decay/release exponential).
-    let rate = match voice.env_state {
-        1 => adsr_rate(voice.adsr[0] >> 4)
-        2 => adsr_rate(voice.adsr[0] & 0x0f)
-        4 => adsr_rate(voice.adsr[1] & 0x0f)
-        _ => 0
+    // Envelope: state_pipeline (3 cycles) applies a pending state
+    // change; envelope_pipeline / exponential_pipeline delay the
+    // counter steps, as in reSID EnvelopeGenerator::clock().
+    if voice.state_pipe != 0 {
+        voice.state_pipe = voice.state_pipe - 1
+        if voice.state_pipe == 0 { voice.env_state = voice.next_env_state }
     }
-    if rate != 0 {
-        if voice.lfsr == rate {
-            voice.lfsr = 0x7fff
+    if voice.env_pipe != 0 {
+        voice.env_pipe = voice.env_pipe - 1
+        if voice.env_pipe == 0 {
             match voice.env_state {
                 1 => {
                     if voice.env < 255 { voice.env = voice.env + 1 }
-                    if voice.env == 255 { voice.env_state = 2; voice.exp_cnt = 0 }
+                    if voice.env == 255 { voice.next_env_state = 2; voice.state_pipe = 3 }
                 }
                 2 => {
-                    voice.exp_cnt = voice.exp_cnt + 1
-                    if voice.exp_cnt >= exp_period(voice.env) {
-                        voice.exp_cnt = 0
-                        let sustain = ((voice.adsr[1].to_u64() >> 4) * 17).to_u16()
-                        if voice.env > sustain { voice.env = voice.env - 1 }
-                        if voice.env <= sustain { voice.env = sustain; voice.env_state = 3 }
-                    }
+                    if voice.env > 0 { voice.env = voice.env - 1 }
+                    let sustain = ((voice.adsr[1].to_u64() >> 4) * 17).to_u16()
+                    if voice.env <= sustain { voice.next_env_state = 3; voice.state_pipe = 3 }
                 }
                 4 => {
-                    voice.exp_cnt = voice.exp_cnt + 1
-                    if voice.exp_cnt >= exp_period(voice.env) {
-                        voice.exp_cnt = 0
-                        if voice.env > 0 { voice.env = voice.env - 1 } else { voice.env_state = 0 }
-                    }
+                    if voice.env > 0 { voice.env = voice.env - 1 } else { voice.next_env_state = 0; voice.state_pipe = 3 }
                 }
                 _ => ()
             }
-        } else {
-            let fb = (((voice.lfsr.to_u64() << 14) ^ (voice.lfsr.to_u64() << 13)) & 0x4000).to_u16()
-            voice.lfsr = (voice.lfsr >> 1) | fb
+        }
+    } else if voice.exp_pipe != 0 {
+        voice.exp_pipe = voice.exp_pipe - 1
+        if voice.exp_pipe == 0 {
+            voice.exp_cnt = 0
+            let sustain = ((voice.adsr[1].to_u64() >> 4) * 17).to_u16()
+            if (voice.env_state == 2 && voice.env != sustain) || voice.env_state == 4 {
+                voice.env_pipe = 1
+            }
+        }
+    } else {
+        let rate = match voice.env_state {
+            1 => adsr_rate(voice.adsr[0] >> 4)
+            2 => adsr_rate(voice.adsr[0] & 0x0f)
+            4 => adsr_rate(voice.adsr[1] & 0x0f)
+            _ => 0
+        }
+        if rate != 0 {
+            if voice.lfsr == rate {
+                voice.lfsr = 0x7fff
+                if voice.env_state == 1 {
+                    voice.exp_cnt = 0
+                    voice.env_pipe = 2
+                } else {
+                    voice.exp_cnt = voice.exp_cnt + 1
+                    let period = exp_period(voice.env)
+                    if voice.exp_cnt >= period {
+                        voice.exp_pipe = if period != 1 { 2 } else { 1 }
+                    }
+                }
+            } else {
+                let fb = (((voice.lfsr.to_u64() << 14) ^ (voice.lfsr.to_u64() << 13)) & 0x4000).to_u16()
+                voice.lfsr = (voice.lfsr >> 1) | fb
+            }
         }
     }
 }
 
-priv fn voice_output(voice: Voice) -> i64 {
-    let wave = voice.ctrl >> 4
-    let idx = voice.phase >> 12 // upper 12 bits of the 24-bit accumulator
-    let out: i64 = 0
-    if (wave & 8) != 0 {
-        // Noise: bit 11 of the 12-bit output = shift-register bit 2.
-        out = if ((voice.noise >> 2) & 1) != 0 { 4095 } else { 0 }
-    } else if (wave & 4) != 0 {
-        // Pulse: high when (acc>>12) >= PW (reSID pulse_output).
-        out = if idx.to_u64() >= voice.pw.to_u64() { 4095 } else { 0 }
-    } else if (wave & 2) != 0 {
-        // Sawtooth: identical to the upper 12 bits.
-        out = idx.to_i64()
-    } else if (wave & 1) != 0 {
-        // Triangle: MSB folds the lower 11 bits, left-shifted (triXor).
-        out = if idx < 2048 { (idx * 2).to_i64() } else { (((4095 - idx) * 2).to_i64()) }
+// reSID wave tables (WaveformCalculator): index by waveform & 3.
+priv fn wave_base(w: u8, ix: u32) -> u32 {
+    match w & 3 {
+        0 => 0xfff
+        1 => if (ix & 0x800) == 0 { ix << 1 } else { (ix ^ 0xfff) << 1 } // triXor
+        2 => ix // sawtooth
+        _ => ix & (ix << 1) // saw & (saw << 1)
     }
+}
+
+// Noise mask: shift-register bits 2,4,8,11,13,17,20,22 -> output
+// bits 11..4 (reSID set_noise_output).
+priv fn noise_mask(noise: u32) -> u32 {
+    ((noise & (1 << 2)) << 9) | ((noise & (1 << 4)) << 6) | ((noise & (1 << 8)) << 1)
+        | ((noise & (1 << 11)) >> 3) | ((noise & (1 << 13)) >> 6) | ((noise & (1 << 17)) >> 11)
+        | ((noise & (1 << 20)) >> 15) | ((noise & (1 << 22)) >> 18)
+}
+
+priv fn dist_val(kind: u8, i: u64, d: f64) -> f64 {
+    if kind == 0 { d.pow(-(i.to_f64())) } else if kind == 1 { 1.0 / (1.0 + i.to_f64() * d) } else { 1.0 / (1.0 + (i.to_f64() * i.to_f64()) * d) }
+}
+
+// Combined-waveform pulldown (reSID WaveformCalculator::calculatePulldown,
+// AVERAGE config only). Distance functions: 0 exponential, 1 linear,
+// 2 quadratic. Returns the 12-bit output for a 12-bit input.
+priv fn pulldown(input: u32, cfg: (u8, f64, f64, f64, f64, f64)) -> u32 {
+    // cfg: (distKind, threshold, topbit, pulsestrength, distance1, distance2)
+    let kind = cfg.0
+    let threshold = cfg.1
+    let topbit = cfg.2
+    let pulsestrength = cfg.3
+    let bit: [f64; 12] = [0.0; 12]
+    for i in 0..12 { if (input & (1u32 << i.to_u32())) != 0 { bit[i] = 1.0 } }
+    bit[11] = bit[11] * topbit
+    let value: u32 = 0
+    for i in 0..12 {
+        let avg: f64 = 0.0
+        let n: f64 = 0.0
+        for cb in 0..12 {
+            if cb == i { continue }
+            let weight = if cb > i { dist_val(kind, (cb - i), cfg.5) } else { dist_val(kind, (i - cb), cfg.4) }
+            avg += (1.0 - bit[cb]) * weight
+            n += weight
+        }
+        let pd = (avg - pulsestrength) / n
+        let bv = if bit[i] > 0.0 { 1.0 - pd } else { 0.0 }
+        if bv > threshold { value = value | (1u32 << i.to_u32()) }
+    }
+    value
+}
+
+// Pulldown config per waveform & 7 (setPulldown): 3=TS, 4=NP (noise only),
+// 5=PT, 6=PS, 7=PTS. None => 0. (model_8580 ? 8580 config : 6581 config)
+priv fn pulldown_cfg(wave: u8, is_8580: bool) -> (u8, f64, f64, f64, f64, f64) {
+    // (distKind, threshold, topbit, pulsestrength, distance1, distance2)
+    match wave & 7 {
+        3 => if is_8580 { (0, 0.853578329, 1.09615636, 0.0, 1.8819375, 6.80794907) } else { (0, 0.79111582, 1.06053483, 0.0, 1.97922957, 2.67848182) }
+        4 => if is_8580 { (0, 0.95, 1.0, 1.15, 1.0, 1.45) } else { (0, 0.96, 1.0, 2.5, 1.1, 1.2) }
+        5 => if is_8580 { (0, 0.929835618, 1.0, 1.12836814, 1.10453653, 1.48065746) } else { (1, 0.941692829, 1.0, 1.80072665, 0.033124879, 0.232303441) }
+        6 => if is_8580 { (2, 0.911938608, 0.996440411, 1.2278074, 0.000117214302, 0.18948476) } else { (1, 1.09394681, 1.42332006, 3.44251633, 0.0797301158, 0.102444135) }
+        7 => if is_8580 { (0, 0.938004673, 1.04827631, 1.21178246, 0.915959001, 1.42698038) } else { (1, 1.53609717, 0.0391017497, 1.67601228, 1.44580793, 1.42448807) }
+        _ => (0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn voice_output(mut voice: Voice, prev_phase: u32, is_8580: bool) -> (i64, Voice) {
+    let wave = voice.ctrl >> 4
+    if wave == 0 { return (0, voice) } // floating DAC input
+    // Ring modulation: substitute the prev voice's MSB (bit 23).
+    let ring_mask = ((((~voice.ctrl >> 5) & (voice.ctrl >> 2) & 1).to_u64() << 23).to_u32())
+    let ix = ((voice.phase ^ (~prev_phase & ring_mask)) >> 12) & 0xfff
+    let no_pulse = if (wave & 4) != 0 { 0 } else { 0xfff }
+    let no_noise = if (wave & 8) != 0 { 0 } else { 0xfff }
+    let out = wave_base(wave, ix) & (no_pulse | voice.pulse_out) & (no_noise | noise_mask(voice.noise))
+    // Pulse level is delayed one cycle: push the new compare result.
+    if (voice.ctrl & 8) != 0 { voice.pulse_out = 0xfff } else { voice.pulse_out = if ix >= voice.pw.to_u32() { 0xfff } else { 0 } }
+    // Combined-waveform pulldown (only for waveforms 3,5,6,7 and 4+noise).
+    let w7 = wave & 7
+    let use_pd = w7 == 3 || w7 == 5 || w7 == 6 || w7 == 7 || (w7 == 4 && (wave & 8) != 0)
+    if use_pd { out = pulldown(out, pulldown_cfg(wave, is_8580)) }
     if (voice.ctrl & 8) != 0 { out = 0 } // test bit
     // Voice output: (waveform - 2048) * env/255, DC-centred.
-    ((out - 2048) * voice.env.to_i64()) / 255
+    (((out.to_i64() - 2048) * voice.env.to_i64()) / 255, voice)
 }
 
 pub fn Sid.clock(mut sid: Sid) {
     for i in 0..3 { voice_clock(mut sid.voices[i]) }
+    // Sync: if a voice's MSB rose and the next voice has sync set,
+    // reset the next voice's accumulator (reSID synchronize()).
+    for i in 0..3 {
+        if sid.voices[i].msb_rising {
+            let next = (i + 1) % 3
+            let prev = (i + 2) % 3
+            if (sid.voices[next].ctrl & 2) != 0 && !((sid.voices[i].ctrl & 2) != 0 && sid.voices[prev].msb_rising) {
+                sid.voices[next].phase = 0
+            }
+        }
+    }
+    // Filter: two-integrator biquad clocked per CPU cycle. HP
+    // integrator takes the routed sum minus BP plus resonance
+    // feedback from LP; BP and LP integrate with alpha = (cutoff+1)/45760
+    // (the sample-rate alpha (cutoff+1)/2048 divided by ~22.35 cycles
+    // per audio sample).
+    let cutoff = (sid.regs[0x15].to_u64() | (sid.regs[0x16].to_u64() << 8)).to_i64()
+    let res = (sid.regs[0x17] >> 4).to_i64()
+    let filt = sid.regs[0x17]
+    let vsum: i64 = 0
+    for i in 0..3 {
+        let (v, nv) = voice_output(mut sid.voices[i], sid.voices[(i + 2) % 3].phase, sid.model_8580)
+        sid.voices[i] = nv
+        if (filt & (1u64 << i).to_u8()) != 0 { vsum = vsum + v }
+    }
+    sid.vhp = vsum - sid.vbp + ((res * sid.vlp) >> 4)
+    sid.vbp = sid.vbp + (((sid.vhp - sid.vbp) * (cutoff + 1)) / 45760)
+    sid.vlp = sid.vlp + (((sid.vbp - sid.vlp) * (cutoff + 1)) / 45760)
 }
 
 pub fn Sid.sample(mut sid: Sid) -> i16 {
@@ -192,20 +336,18 @@ pub fn Sid.sample(mut sid: Sid) -> i16 {
     let filt = sid.regs[0x17]
     let modes = sid.regs[0x18] & 0x70
     let direct: i64 = 0
-    let routed: i64 = 0
     for i in 0..3 {
-        let v = voice_output(sid.voices[i])
-        if (filt & (1u64 << i).to_u8()) != 0 { routed = routed + v }
+        let (v, nv) = voice_output(mut sid.voices[i], sid.voices[(i + 2) % 3].phase, sid.model_8580)
+        sid.voices[i] = nv
+        if (filt & (1u64 << i).to_u8()) != 0 { () } // routed: handled by filter clock
         else if i == 2 && (sid.regs[0x18] & 0x80) != 0 { () }
         else { direct = direct + v }
     }
     let value = direct
     if modes != 0 {
-        // One-pole low-pass on the routed sum (approximation of the
-        // reSID two-integrator filter; cutoff from D415/D416).
-        let cutoff = (sid.regs[0x15].to_u64() | (sid.regs[0x16].to_u64() << 8))
-        sid.filter_state = sid.filter_state + ((routed - sid.filter_state) * (cutoff + 1).to_i64()) / 2048
-        value = value + sid.filter_state
+        if (modes & 0x10) != 0 { value = value + sid.vlp }
+        if (modes & 0x20) != 0 { value = value + sid.vbp }
+        if (modes & 0x40) != 0 { value = value + sid.vhp }
     }
     // Modes off: Vfilt = 0, so routed voices are lost (reSID).
     let volume = (sid.regs[0x18] & 0x0f).to_i64()
