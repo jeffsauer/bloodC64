@@ -10,6 +10,15 @@ namespace bloodC64
 // numbers and REM/DATA tails are stored verbatim as PETSCII.
 
 priv fn petscii(c: u32) -> u8 {
+    // Code letters are always stored unshifted ($41-$5A): pasted source
+    // may use either ASCII case, and BASIC compares variable names
+    // case-insensitively on the unshifted forms.
+    if c >= 97 && c <= 122 { (c - 32).to_u8() } else { c.to_u8() }
+}
+
+priv fn petscii_str(c: u32) -> u8 {
+    // Quoted strings / REM / DATA tails keep case as typed:
+    // lowercase becomes shifted PETSCII $C1-$DA.
     if c >= 97 && c <= 122 { (c + 96).to_u8() } else { c.to_u8() }
 }
 priv fn is_letter(c: u32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
@@ -37,7 +46,7 @@ priv fn match_keyword(chars: Vec<u32>, i: u64) -> Option<(u8, u64)> {
         ("DATA", 0x83), ("REM", 0x8f), ("LIST", 0x9b), ("LOAD", 0x93),
         ("SAVE", 0x94), ("POKE", 0x97), ("OPEN", 0x9f), ("CLOSE", 0xa0),
         ("STEP", 0xa9), ("THEN", 0xa7), ("NEXT", 0x82), ("DEF", 0x96),
-        ("FOR", 0x81), ("END", 0x80), ("IF", 0x84), ("TO", 0xa4),
+        ("FOR", 0x81), ("END", 0x80), ("IF", 0x8b), ("TO", 0xa4),
         ("FN", 0xa5), ("GO", 0xcb), ("SYS", 0x9e), ("GET", 0xa1),
         ("NEW", 0xa2), ("DIM", 0x86), ("READ", 0x87), ("LET", 0x88),
         ("RUN", 0x8a), ("ON", 0x91), ("AND", 0xaf), ("OR", 0xb0),
@@ -71,14 +80,14 @@ priv fn tokenize_line(chars: Vec<u32>, start: u64) -> Vec<u8> {
     while i < chars.len() {
         let c = chars[i]
         if in_rem {
-            out.push(petscii(c)); i = i + 1; continue
+            out.push(petscii_str(c)); i = i + 1; continue
         }
         if c == 34 {
             // Quoted string: verbatim until closing quote.
             out.push(34u8)
             i = i + 1
             while i < chars.len() && chars[i] != 34 {
-                out.push(petscii(chars[i])); i = i + 1
+                out.push(petscii_str(chars[i])); i = i + 1
             }
             if i < chars.len() { out.push(34u8); i = i + 1 }
             continue
