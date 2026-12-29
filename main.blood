@@ -61,6 +61,8 @@ Available command-line options:
 	Set random seed (for debugging)
 -core
 	Use the core CPU (6510) instead of the optimized core.
+-tokenize <Name>
+	Tokenize BASIC source <name>.txt into <name>.prg at $0801
 -autostart <Name>
 	Attach and autostart tape/disk image <name>
 -autoload <Name>
@@ -266,6 +268,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         let chargen_path: str = "res/rom/chargen.bin"
         let sid_8580: bool = false
         let dump_path: str = ""
+        let tokenize_path: str = ""
         let i: u64 = 0
         while i < args.len() {
             let arg = args[i].clone()
@@ -335,6 +338,11 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                     i = i + 1
                     dump_path = args[i]
                 }
+                "-tokenize" => {
+                    if !need_arg(args, i) { return 1 }
+                    i = i + 1
+                    tokenize_path = args[i]
+                }
                 "--" => ()
                 _ => {
                     if arg.starts_with("-") || arg.starts_with("+") {
@@ -346,6 +354,13 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 }
             }
             i = i + 1
+        }
+        if tokenize_path != "" {
+            let src = std.sys.Fs.read_text(tokenize_path)?
+            let prg = BasicTokenize.to_prg(src)
+            let out_path = if tokenize_path.ends_with(".txt") { "${tokenize_path[0..tokenize_path.len() - 4]}.prg" } else { "${tokenize_path}.prg" }
+            std.sys.Fs.write(out_path, prg)?
+            return 0
         }
         let _ = sid_8580
         let basic = load_if_exists(basic_path)?
