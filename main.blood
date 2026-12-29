@@ -235,7 +235,7 @@ priv fn load_if_exists(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sy
     if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { Vec.new<u8>() }
 }
 
-pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.NotFound, audio.Error } {
     provide { std.sys.Host } {
     provide { ui.WindowHost } {
         let args = std.os.args()
@@ -377,6 +377,12 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             if limit == 0 { limit = 19656 }
             while m.cycles < limit {
                 Machine.step(mut m)?
+            }
+            // Dump SID samples as sid.wav (play with `pw-play sid.wav`).
+            let samples = Machine.take_samples(mut m)
+            if samples.len() > 0 {
+                let wav = audio.encode_wav_pcm16(samples, 44100u32, 1u16)?
+                std.sys.Fs.write("sid.wav", wav)?
             }
             0
         } else {

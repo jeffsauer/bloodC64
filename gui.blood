@@ -179,7 +179,7 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { std.sys.Clock } {
     }
     if due {
         std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
-            try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => () }
+            try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
         }
     }
     v.stack("root", ui.Box {}) { mut v =>
@@ -258,7 +258,7 @@ pub fn gui_main(move machine: Machine) -> u8 needs { ui.WindowHost, std.sys.Cloc
     let state = GuiState.new(machine)
     for _ in 0..20 {
         std.sync.Shared.with_mutex<Machine, ()>(state.machine) { mut m =>
-            try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => () }
+            try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
         }
     }
     // Open the window by hand (not `ui.app.run`) so `on` can read the

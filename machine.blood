@@ -27,6 +27,9 @@ pub struct Machine {
     pub nmi_line: bool
     pub keyboard: [bool; 64]
     pub queue: Vec<(u64, bool)>
+    pub queue_delay: u64 // cycles before queued keys start draining
+    pub pending_prg: Vec<u8> // autostart PRG, applied once cycles pass pending_delay
+    pub pending_delay: u64
     pub tape: Vec<u8>
     pub tape_pos: u64
     pub tape_state: TapeState
@@ -48,7 +51,7 @@ pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>,
         ram, color, basic, kernal, chargen,
         vic, sid: Sid.new(model_for(standard).sid_model == "8580"), cia1: Cia.new(), cia2: Cia.new(),
         model: model_for(standard), cpu: Cpu.new(), cycles: 0, irq_line: false, nmi_line: false,
-        keyboard: [false; 64], queue: Vec.new(), tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
+        keyboard: [false; 64], queue: Vec.new(), queue_delay: 0, pending_prg: Vec.new(), pending_delay: 0, tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
         drive: Vec.new(), drive_name: "", joy1: 0x1f, sid_samples: Vec.new(), sid_accum: 0, sound_rate: 44100, warp: false
     }
     Machine.reset(mut m)
@@ -178,7 +181,7 @@ pub fn Machine.queue_key(mut m: Machine, row: u64, col: u64, pressed: bool) {
 // Drain on boundary crossing: steps advance 2-7 cycles, so an exact
 // multiple of 20000 is often skipped by the step-boundary check.
 pub fn Machine.drain_keys(mut m: Machine, prev: u64) fails { std.NotFound } {
-    if m.cycles / 20000 > prev / 20000 && m.queue.len() > 0 {
+    if m.cycles > m.queue_delay && m.cycles / 20000 > prev / 20000 && m.queue.len() > 0 {
         let (idx, pressed) = m.queue[0]
         m.queue.remove(0)?
         m.keyboard[idx] = pressed
@@ -187,7 +190,7 @@ pub fn Machine.drain_keys(mut m: Machine, prev: u64) fails { std.NotFound } {
 
 pub fn Machine.set_joy1(mut m: Machine, v: u8) { m.joy1 = v & 0x1f }
 
-pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound } {
+pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed } {
     let prev = m.cycles
     let cpu = m.cpu
     let cycles = Cpu.step(mut cpu, mut m)
@@ -222,15 +225,26 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound } {
         }
     }
     Machine.drain_keys(mut m, prev)?
+    if m.pending_prg.len() > 0 && m.cycles >= m.pending_delay {
+        Machine.load_prg(mut m, m.pending_prg.clone())?
+        m.pending_prg.clear()
+    }
     cycles
 }
 
-pub fn Machine.run_frame(mut m: Machine) fails { std.NotFound } {
+pub fn Machine.run_frame(mut m: Machine) fails { std.NotFound, std.Malformed } {
     let start = m.cycles
     while m.cycles - start < m.model.cycles_per_frame {
         Machine.step(mut m)?
     }
+    // sid_samples accumulate across frames (at sound_rate) so the
+    // caller can take/dump them; use Machine.take_samples.
+}
+
+pub fn Machine.take_samples(mut m: Machine) -> Vec<i16> {
+    let s = m.sid_samples.clone()
     m.sid_samples.clear()
+    s
 }
 
 // Load a PRG (2-byte LE load address + data) into RAM and set BASIC
@@ -257,8 +271,13 @@ pub fn Machine.paste_basic(mut m: Machine, text: str) fails { std.Malformed } {
 }
 
 pub fn Machine.autostart(mut m: Machine, data: [u8]) fails { std.Malformed } {
-    Machine.load_prg(mut m, data)?
-    // VICE -autostart (AUTOSTART_MODE_RUN) types "RUN\r" after injection.
+    // Defer the load until cold start is done: $A644 resets $2D/$2E
+    // (BASIC end pointer) to start+2, so loading now would make the
+    // program look empty. Machine.step applies pending_prg at
+    // pending_delay, and RUN is typed after that.
+    for b in data { m.pending_prg.push(b) }
+    m.pending_delay = 3000000
+    m.queue_delay = 3100000
     Machine.queue_text(mut m, "RUN\r")
 }
 

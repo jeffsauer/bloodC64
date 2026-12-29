@@ -16,7 +16,7 @@ pub struct Voice {
     pub env: u16
     pub env_rate_cnt: u16
     pub env_state: u8 // 0 idle, 1 attack, 2 decay, 3 sustain, 4 release
-    pub noise: u16
+    pub noise: u32 // 17-bit LFSR: needs 32 bits, shifting a u16 by 16 traps
 }
 
 pub fn Voice.new() -> Voice { Voice { freq: 0, pw: 0, ctrl: 0, adsr: [0, 0, 0, 0], phase: 0, env: 0, env_rate_cnt: 0, env_state: 0, noise: 0x8000 } }
@@ -134,7 +134,7 @@ priv fn voice_clock(mut voice: Voice) {
     // Noise LFSR (17-bit, taps 16,14,13,11)
     if voice.phase < voice.freq.to_u32() {
         let bit = ((voice.noise >> 16) ^ (voice.noise >> 14) ^ (voice.noise >> 13) ^ (voice.noise >> 11)) & 1
-        voice.noise = (((voice.noise.to_u32() << 1) & 0x1ffff).to_u16() | bit)
+        voice.noise = ((voice.noise << 1) & 0x1ffff) | bit
     }
 }
 

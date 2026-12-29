@@ -23,8 +23,9 @@ pub struct Cia {
     pub irq_mask: u8
     pub irq_pending: u8
     pub base_cycles: u64
-    // Timer A prescaler divider (CRA bit 5 clear: count phi2/256).
+    // Timer A/B prescaler dividers (CRA/CRB bit 5 clear: count phi2/256).
     pub presc_a: u8 = 0
+    pub presc_b: u8 = 0
 }
 
 pub fn Cia.new() -> Cia {
@@ -68,12 +69,19 @@ pub fn Cia.clock(mut cia: Cia) {
         cia.irq_pending = cia.irq_pending | 0x01
         if (cia.cra & 8) != 0 { cia.cra = cia.cra & 0xf7 }
     }
-    // Timer B: started by CRB bit 0, one-shot bit 1; input = CPU clock when
-    // bit 3 is clear, Timer A underflow when bit 3 is set.
+    // Timer B: started by CRB bit 0, one-shot bit 3; input = CPU clock
+    // when bit 3 is clear, Timer A underflow when bit 3 is set. Bit 5
+    // clear: prescaler 256, like timer A.
     let b_started = (cia.crb & 1) != 0
     let b_input = if (cia.crb & 8) != 0 { under_a } else { true }
     if b_started && b_input {
-        let (nb, under_b) = timer_tick(mut cia, cia.timer_b, cia.latch_b, true, (cia.crb & 8) != 0, false)
+        let (nb, under_b) = if (cia.crb & 0x20) == 0 {
+            cia.presc_b = if cia.presc_b == 255 { 0 } else { cia.presc_b + 1 }
+            if cia.presc_b == 0 { timer_tick(mut cia, cia.timer_b, cia.latch_b, true, (cia.crb & 8) != 0, false) }
+            else { (cia.timer_b, false) }
+        } else {
+            timer_tick(mut cia, cia.timer_b, cia.latch_b, true, (cia.crb & 8) != 0, false)
+        }
         cia.timer_b = nb
         if under_b {
             cia.irq_pending = cia.irq_pending | 0x02
