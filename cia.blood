@@ -96,6 +96,7 @@ pub fn Cia.clock(mut cia: Cia) {
         // BCD-ish: just increment; alarm compare on exact value.
         cia.tod_base = v
         if v == cia.tod_alarm && (cia.irq_mask & 0x10) != 0 { cia.irq_pending = cia.irq_pending | 0x10 }
+        else { cia.irq_pending = cia.irq_pending & 0xef }
     }
 }
 
