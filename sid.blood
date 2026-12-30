@@ -638,6 +638,7 @@ priv fn state_change(mut v: Voice) -> Voice {
     v
 }
 
+@overflow(wrap)
 priv fn envelope_clock(mut v: Voice) -> Voice {
     // new_exponential_counter_period is applied at the top of the clock.
     if v.new_exponential_counter_period > 0 {
