@@ -284,7 +284,14 @@ priv fn voice_clock(mut voice: Voice) {
                     }
                 }
             } else {
-                let fb = ((((voice.lfsr.to_u64() << 14) ^ (voice.lfsr.to_u64() << 13)) & 0x4000) << 1).to_u16()
+                // reSIDfp EnvelopeGenerator LFSR: feedback is bit 14,
+                // XOR of bits 0 and 1 shifted up (((lfsr << 14) ^
+                // (lfsr << 13)) & 0x4000). The extra << 1 here put it
+                // in bit 15 instead, making the sequence cycle with
+                // period 30, so it never hit the rate and env never
+                // moved: constant DC output, only a click from the
+                // volume change.
+                let fb = (((voice.lfsr.to_u64() << 14) ^ (voice.lfsr.to_u64() << 13)) & 0x4000).to_u16()
                 voice.lfsr = (voice.lfsr >> 1) | fb
             }
         }
