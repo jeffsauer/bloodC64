@@ -1,0 +1,178 @@
+namespace bloodC64
+
+// Two-pass SINC resampler (VICE src/lib/libresidfp/src/resample/
+// SincResampler.h/.cpp, TwoPassSincResampler.h). The reference default
+// sampling method for x64sc is SINC resampling (SidResidSampling=2/3),
+// not ZeroOrderResampler (DECIMATE), which causes a ~22-sample boot
+// transient difference vs VICE.
+
+// 0th order modified Bessel function of the first kind (Kaiser window).
+pub fn BesselI0(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let u: f64 = 1.0
+    let n: f64 = 1.0
+    let halfx: f64 = x / 2.0
+    loop {
+        let temp = halfx / n
+        u = u * temp * temp
+        sum = sum + u
+        n = n + 1.0
+        if u < 1.0e-6 * sum { return sum }
+    }
+}
+
+// Kaiser-windowed sinc FIR resampler.
+pub struct SincResampler {
+    pub firTable: Vec<Vec<i16>> // firRES x firN
+    pub sampleIndex: i32
+    pub firRES: i32
+    pub firN: i32
+    pub cyclesPerSample: i32
+    pub sampleOffset: i32
+    pub outputValue: i32
+    pub sample: Vec<i32> // RINGSIZE*2
+}
+
+const RINGSIZE: i32 = 2048
+
+pub fn SincResampler.new(clockFrequency: f64, samplingFrequency: f64, highestAccurateFrequency: f64) -> SincResampler {
+    let cyclesPerSample: i32 = (clockFrequency / samplingFrequency * 1024.0).to_i32()
+    let dw: f64 = (1.0 - 2.0 * highestAccurateFrequency / samplingFrequency) * std.f64.PI * 2.0
+    // 16 bits -> -96dB stopband attenuation.
+    let A: f64 = 96.3295986125
+    let beta: f64 = 0.1102 * (A - 8.7)
+    let I0beta: f64 = BesselI0(beta)
+    let cyclesPerSampleD: f64 = clockFrequency / samplingFrequency
+    let inv_cyclesPerSampleD: f64 = samplingFrequency / clockFrequency
+    let N: i32 = ((A - 7.95) / (2.285 * dw) + 0.5).to_i32()
+    N = N + (N & 1)
+    let firN: i32 = (N.to_f64() * cyclesPerSampleD).to_i32() + 1
+    firN = firN | 1
+    let firRES: i32 = std.f64.ceil(std.f64.sqrt(1.234 * 65536.0) * inv_cyclesPerSampleD).to_i32()
+    let firTable: Vec<Vec<i16>> = Vec.new()
+    let wc: f64 = std.f64.PI
+    let scale: f64 = 32768.0 * wc * inv_cyclesPerSampleD / std.f64.PI
+    let tmp: i32 = firN / 2
+    let firN_2: f64 = tmp.to_f64()
+    for i in 0..firRES {
+        let jPhase: f64 = i.to_f64() / firRES.to_f64() + firN_2
+        let row: Vec<i16> = Vec.new()
+        for j in 0..firN {
+            let x: f64 = j.to_f64() - jPhase
+            let xt: f64 = x / firN_2
+            let kaiserXt: f64 = 0.0
+            if std.f64.abs(xt) < 1.0 {
+                kaiserXt = BesselI0(beta * std.f64.sqrt(1.0 - xt * xt)) / I0beta
+            }
+            let wt: f64 = wc * x * inv_cyclesPerSampleD
+            let sincWt: f64 = if std.f64.abs(wt) >= 1.0e-8 { std.f64.sin(wt) / wt } else { 1.0 }
+            row.push((scale * sincWt * kaiserXt).to_i16())
+        }
+        firTable.push(row)
+    }
+    SincResampler {
+        firTable,
+        sampleIndex: 0,
+        firRES: firRES,
+        firN: firN,
+        cyclesPerSample: cyclesPerSample,
+        sampleOffset: 0,
+        outputValue: 0,
+        sample: Vec.filled((RINGSIZE * 2).to_u64(), 0),
+    }
+}
+
+priv fn SincResampler.convolve(r: SincResampler, start: i32, row: Vec<i16>) -> i32 {
+    let out: i32 = 0
+    for i in 0..r.firN {
+        out = out + r.sample[(start + i).to_u64()] * row[i.to_u64()].to_i32()
+    }
+    (out + (1 << 14)) >> 15
+}
+
+priv fn SincResampler.fir(mut r: SincResampler, subcycle: i32) -> i32 {
+    let firTableFirst: i32 = (subcycle * r.firRES >> 10)
+    let firTableOffset: i32 = (subcycle * r.firRES) & 0x3ff
+    let sampleStart: i32 = r.sampleIndex - r.firN + RINGSIZE - 1
+    let v1: i32 = SincResampler.convolve(r, sampleStart, r.firTable[firTableFirst.to_u64()])
+    let nextTable: i32 = firTableFirst + 1
+    let start2: i32 = sampleStart
+    if nextTable == r.firRES {
+        nextTable = 0
+        start2 = start2 + 1
+    }
+    let v2: i32 = SincResampler.convolve(r, start2, r.firTable[nextTable.to_u64()])
+    v1 + (firTableOffset * (v2 - v1) >> 10)
+}
+
+pub fn SincResampler.input(mut r: SincResampler, input: i32) -> bool {
+    // sample[sampleIndex] = sample[sampleIndex + RINGSIZE] = input;
+    r.sample[r.sampleIndex.to_u64()] = input
+    r.sample[(r.sampleIndex + RINGSIZE).to_u64()] = input
+    r.sampleIndex = (r.sampleIndex + 1) & (RINGSIZE - 1)
+    let ready: bool = false
+    if r.sampleOffset < 1024 {
+        let subcycle: i32 = r.sampleOffset
+        r.outputValue = SincResampler.fir(mut r, subcycle)
+        r.sampleOffset = r.sampleOffset + r.cyclesPerSample
+        r.sampleOffset = r.sampleOffset - 1024
+        return true
+    }
+    r.sampleOffset = r.sampleOffset - 1024
+    ready
+}
+
+pub fn SincResampler.output(r: SincResampler) -> i32 {
+    r.outputValue
+}
+
+pub fn SincResampler.reset(mut r: SincResampler) {
+    for i in 0..r.sample.len() {
+        r.sample[i] = 0
+    }
+    r.sampleIndex = 0
+    r.sampleOffset = 0
+    r.outputValue = 0
+}
+
+// Compose a more efficient SINC from chaining two other SINCs.
+pub struct TwoPassSincResampler {
+    pub s1: SincResampler
+    pub s2: SincResampler
+}
+
+pub fn TwoPassSincResampler.create(clockFrequency: f64, samplingFrequency: f64) -> TwoPassSincResampler {
+    // Set the passband frequency slightly below half sampling frequency
+    //   pass_freq <= 0.9*sample_freq/2
+    //
+    // This constraint ensures that the FIR table is not overfilled.
+    // For higher sampling frequencies we're fine with 20KHz
+    let halfFreq: f64 = if samplingFrequency > 44000.0 { 20000.0 } else { samplingFrequency * 0.45 }
+    // Calculation according to Laurent Ganier.
+    // It evaluates to about 120 kHz at typical settings.
+    let intermediateFrequency: f64 = 2.0 * halfFreq
+        + std.f64.sqrt(2.0 * halfFreq * clockFrequency
+            * (samplingFrequency - 2.0 * halfFreq) / samplingFrequency)
+    TwoPassSincResampler {
+        s1: SincResampler.new(clockFrequency, intermediateFrequency, halfFreq),
+        s2: SincResampler.new(intermediateFrequency, samplingFrequency, halfFreq),
+    }
+}
+
+pub fn TwoPassSincResampler.input(mut r: TwoPassSincResampler, sample: i32) -> bool {
+    let s1_ok: bool = SincResampler.input(mut r.s1, sample)
+    if s1_ok {
+        SincResampler.input(mut r.s2, SincResampler.output(r.s1))
+    } else {
+        false
+    }
+}
+
+pub fn TwoPassSincResampler.output(r: TwoPassSincResampler) -> i32 {
+    SincResampler.output(r.s2)
+}
+
+pub fn TwoPassSincResampler.reset(mut r: TwoPassSincResampler) {
+    SincResampler.reset(mut r.s1)
+    SincResampler.reset(mut r.s2)
+}

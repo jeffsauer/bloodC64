@@ -225,11 +225,8 @@ pub struct Sid {
     pub ext_vhp: i32
     pub w0lp: i32
     pub w0hp: i32
-    // Resampler state
-    pub cycles_per_sample: i32
-    pub res_cached: i32
-    pub res_offset: i32
-    pub res_output: i32
+    // Resampler state (TwoPassSincResampler, VICE default SINC resampling)
+    pub resampler: TwoPassSincResampler
     // Noise state
     pub noise_w: u32
     pub noise_hp: i32
@@ -268,8 +265,7 @@ pub fn Sid.new(is_8580: bool, clock_freq: u64, sampling_freq: u64) -> Sid {
         model_8580: is_8580,
         strong_ps: false,
         ext_vlp: 0, ext_vhp: 0, w0lp: w0lp, w0hp: w0hp,
-        cycles_per_sample: (clock_freq.to_f64() / sampling_freq.to_f64() * 1024.0).to_i32(),
-        res_cached: 0, res_offset: 0, res_output: 0,
+        resampler: TwoPassSincResampler.create(clock_freq.to_f64(), sampling_freq.to_f64()),
         noise_w: 34653463u32, noise_hp: 0, noise_mask: NOISE_MASK, noise_middle: NOISE_MIDDLE,
         out_samples: Vec.new(),
         next_voice_sync: 0xffffffff,
@@ -315,9 +311,7 @@ pub fn Sid.reset(mut sid: Sid) {
     reset_all_filter_state(mut sid)
     sid.ext_vlp = 0
     sid.ext_vhp = 0
-    sid.res_cached = 0
-    sid.res_offset = 0
-    sid.res_output = 0
+    sid.resampler.reset()
     sid.noise_w = 34653463u32
     sid.noise_hp = 0
     sid.out_samples.clear()
@@ -1090,17 +1084,9 @@ priv fn external_filter_clock(mut sid: Sid, input: i32) -> i32 {
     ((sid.ext_vlp - sid.ext_vhp) >> 11)
 }
 
-// Resampler: ZeroOrderResampler (DECIMATE).
+// Resampler: TwoPassSincResampler (SINC resampling, VICE default).
 priv fn resampler_input(mut sid: Sid, sample: i32) -> bool {
-    let ready = false
-    if sid.res_offset < 1024 {
-        sid.res_output = sid.res_cached + ((sid.res_offset * (sample - sid.res_cached)) >> 10)
-        ready = true
-        sid.res_offset = sid.res_offset + sid.cycles_per_sample
-    }
-    sid.res_offset = sid.res_offset - 1024
-    sid.res_cached = sample
-    ready
+    TwoPassSincResampler.input(mut sid.resampler, sample)
 }
 
 // Noise injection (LCG).
@@ -1134,7 +1120,7 @@ priv fn clipper_half(x: i32, max: i32) -> i32 {
 
 // getOutput: scale + soft clip + noise.
 priv fn get_output(mut sid: Sid) -> i16 {
-    let out = (sid.scale_factor.to_i64() * sid.res_output.to_i64()) / 2
+    let out = (sid.scale_factor.to_i64() * sid.resampler.output().to_i64()) / 2
     let noise = noise_output(mut sid)
     soft_clip((out + noise.to_i64()).to_i32())
 }
