@@ -1,4 +1,31 @@
-# bloodC64 — Session notes (2026-12-28)
+# bloodC64 — Session notes (2026-12-29)
+
+## Current status (2026-12-29, end of session)
+
+Everything works: `blood check` ok, **26/26 tests**, `blood build
+--release --opt 2` ok. GUI boots to `READY.`, typing/paste/Ctrl+C/V work,
+SID audio plays live via `pw-cat`/`sid.fifo` (GUI and console). Recent
+fixes, all committed and pushed to `main`:
+
+- **SID envelope LFSR feedback** (`dec9641`): the extra `<< 1` put the
+  feedback in bit 15 instead of bit 14, making the LFSR cycle with period
+  30 so `env` stayed at 170 forever and every voice output was constant
+  DC (only a click when `$D418` set the volume). reSIDfp form:
+  `((lfsr << 14) ^ (lfsr << 13)) & 0x4000`.
+- **CIA TOD alarm latch** (`64e3bba`): CIA2's TOD alarm is 0 (KERNAL
+  never sets it) with mask 127. The TOD counter wraps at 8191 → 0 every
+  8192 increments (~137 s), setting interrupt flag bit 0x10. The IRQ
+  handler only reads `$DC0D` (CIA1) — there is no `LDA $DD0D` anywhere
+  in the KERNAL — so CIA2's flag never cleared, IRQ re-fired after every
+  `RTI`, and the CPU spun in the handler forever, freezing BASIC mid-`POKE`
+  and leaving the SID at the last (low) frequency playing continuously.
+  Fix: clear bit 0x10 when the TOD counter increments past the alarm.
+- **+ / * keys** (`00beeb4`): deshift keys per VKM; `queue_text` presses
+  (5,0)/(6,1) unshifted, not LSHIFT around them.
+- **Cycle accuracy** (`625107b`): branch 3/4, IZY 5/6, `BIT` imm 2,
+  JAM `0xFF` removed, ARR carry from bit 6, CRB one-shot bit, SID noise
+  LFSR feedback `<< 1`.
+- **`examples/sinewave.prg`** (`df00bbc`): tokenized from `sinewave.bas`.
 
 ## Current status (2026-12-28, end of session)
 
