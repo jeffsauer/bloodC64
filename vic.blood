@@ -126,42 +126,56 @@ priv fn render_sprites(mut m: Machine, y: u64) {
     let multi = m.vic.regs[0x1c]
     let priority = m.vic.regs[0x1b]
     let screen_base = (m.vic.regs[0x18] >> 4).to_u64() * 1024
+    let w = m.vic.model.frame_width
     for n in 0..8 {
         if (enabled.to_u64() >> n) & 1 == 0 { continue }
         let sx = m.vic.regs[n * 2].to_u64() + (if (m.vic.regs[0x10].to_u64() >> n) & 1 != 0 { 256 } else { 0 })
         let sy = m.vic.regs[n * 2 + 1].to_u64()
-        let height = if (y_expand.to_u64() >> n) & 1 != 0 { 42 } else { 21 }
+        let y_exp = (y_expand.to_u64() >> n) & 1 != 0
+        let x_exp = (x_expand.to_u64() >> n) & 1 != 0
+        let height = if y_exp { 42 } else { 21 }
         if y < sy || y >= sy + height { continue }
         let line = y - sy
-        let data_line = if (y_expand.to_u64() >> n) & 1 != 0 { line / 2 } else { line }
-        let ptr = vic_read(mut m, screen_base + 0x3ff + n)
-        let data_base = ((ptr & 0xfe).to_u64() * 64)
-        let width: u64 = if (x_expand.to_u64() >> n) & 1 != 0 { 48 } else { 24 }
+        let data_line = if y_exp { line / 2 } else { line }
+        if data_line >= 21 { continue }
+        let ptr = vic_read(mut m, screen_base + 0x3f8 + n)
+        let data_base = ptr.to_u64() * 64
         let is_multi = (multi.to_u64() >> n) & 1 != 0
-        let color1 = m.vic.regs[0x25 + n] & 0x0f
-        let color2 = m.vic.regs[0x2d] & 0x0f
-        let color3 = m.vic.regs[0x2e] & 0x0f
+        let width: u64 = if x_exp { 48 } else { 24 }
+        // colors: sprite's own color for hires; mc colors for multicolor
+        let hires_color = m.vic.regs[0x27 + n] & 0x0f
+        let mc_color1 = m.vic.regs[0x25] & 0x0f
+        let mc_color2 = m.vic.regs[0x27 + n] & 0x0f
+        let mc_color3 = m.vic.regs[0x26] & 0x0f
         for dx in 0..width {
             let x = sx + dx
-            if x >= m.vic.model.frame_width { break }
-            let byte_idx = data_line / 8
-            let bit = 7 - ((data_line % 8))
-            let _ = bit
-            let src_x = if (x_expand.to_u64() >> n) & 1 != 0 { dx / 2 } else { dx }
-            let byte = vic_read(mut m, data_base + byte_idx * 3 + (src_x / 8))
+            if x >= w { break }
             let pixel: u8 = 0
             let transparent = if is_multi {
-                let pair = ((byte.to_u64() >> (7 - (src_x % 8) * 2)) & 3)
-                match pair { 0 => true, 1 => { pixel = color1; false }, 2 => { pixel = color2; false }, _ => { pixel = color3; false } }
+                // 12 logical pixels, 2 screen px each (4 px each when x-expanded)
+                let logical = if x_exp { dx / 4 } else { dx / 2 }
+                let byte = vic_read(mut m, data_base + data_line * 3 + (logical / 4))
+                let pair = (byte.to_u64() >> (6 - (logical % 4) * 2)) & 3
+                match pair {
+                    0 => true,
+                    1 => { pixel = mc_color1; false },
+                    2 => { pixel = mc_color2; false },
+                    _ => { pixel = mc_color3; false },
+                }
             } else {
-                if (byte.to_u64() >> (7 - (src_x % 8))) & 1 != 0 { pixel = color1; false } else { true }
+                // 24 logical pixels (1 bit), 2 screen px each when x-expanded
+                let logical = if x_exp { dx / 2 } else { dx }
+                let byte = vic_read(mut m, data_base + data_line * 3 + (logical / 8))
+                if (byte.to_u64() >> (7 - (logical % 8))) & 1 != 0 { pixel = hires_color; false } else { true }
             }
             if transparent { continue }
+            let frame_idx = y * w + x
+            if frame_idx >= m.vic.frame.len() { continue }
             if (priority.to_u64() >> n) & 1 == 0 {
-                // Behind text: only draw over border/background (heuristic: border color)
-                if m.vic.frame[y * m.vic.model.frame_width + x] != (m.vic.regs[0x20] & 0x0f) && m.vic.frame[y * m.vic.model.frame_width + x] != (m.vic.regs[0x21] & 0x0f) { continue }
+                // Behind text: only draw over border/background (heuristic)
+                if m.vic.frame[frame_idx] != (m.vic.regs[0x20] & 0x0f) && m.vic.frame[frame_idx] != (m.vic.regs[0x21] & 0x0f) { continue }
             }
-            m.vic.frame[y * m.vic.model.frame_width + x] = pixel
+            m.vic.frame[frame_idx] = pixel
         }
     }
 }
