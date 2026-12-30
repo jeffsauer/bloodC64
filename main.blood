@@ -266,7 +266,8 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         let kernal_path: str = "res/rom/kernal.bin"
         let basic_path: str = "res/rom/basic.bin"
         let chargen_path: str = "res/rom/chargen.bin"
-        let sid_8580: bool = false
+        // x64sc defaults to the 8580 for C64SC (see SID_MODEL_DEFAULT in sid-resources.c)
+        let sid_8580: bool = true
         let dump_path: str = ""
         let tokenize_path: str = ""
         let i: u64 = 0
@@ -394,19 +395,12 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             // so a pipe can't be fed from Blood; a FIFO can).
             let cmd: std.sys.Command = std.sys.command("/bin/sh")
             std.sys.arg(mut cmd, "-c")
-            std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --rate 48000 --format s16le --channels 1 -p sid.fifo >/dev/null 2>&1 &")
+            std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --rate 48000 --channels 1 --format s16 --raw -p sid.fifo >/dev/null 2>&1 &")
             let _ = std.sys.Process.run_status(cmd)?
             let fifo = std.sys.Fs.open("sid.fifo", std.sys.OpenHow.WriteOnly)?
             defer std.sys.close_quiet(move fifo)
-            // WAV header (data size 0xFFFFFFFE: stream until EOF).
-            let hdr: Vec<u8> = Vec.new()
-            for b in [82u8, 73, 70, 70] { hdr.push(b) }
-            for b in [0xfeu8, 0xff, 0xff, 0xff] { hdr.push(b) }
-            for b in [87u8, 65, 86, 69, 102, 109, 116, 32] { hdr.push(b) }
-            for b in [16u8, 0, 0, 0, 1, 0, 1, 0, 0x80, 0xbb, 0, 0, 0x00, 0x77, 0x01, 0, 2, 0, 16, 0] { hdr.push(b) }
-            for b in [100u8, 97, 116, 97] { hdr.push(b) }
-            for b in [0xfeu8, 0xff, 0xff, 0xff] { hdr.push(b) }
-            std.sys.Fs.write_all(fifo, hdr)?
+            // pw-cat reads this FIFO as raw s16le PCM, so write only raw
+            // samples here — a WAV header would be played as audio.
             let all: Vec<i16> = Vec.new()
             while m.cycles < limit {
                 Machine.step(mut m)?
