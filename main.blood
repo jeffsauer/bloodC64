@@ -237,8 +237,23 @@ priv fn load_if_exists(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sy
     if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { Vec.new<u8>() }
 }
 
+// Bounded single-write to the pw-cat FIFO. The fd is non-blocking and
+// write_all would loop on EAGAIN (freezing the console run), so a
+// single raw write is used: a full pipe drops the chunk instead.
+priv fn stream_console(fifo: std.os.Fd, chunk: Vec<i16>) needs { std.os.Libc } {
+    if chunk.len() == 0 { return }
+    let raw: Vec<u8> = Vec.new()
+    for smp in chunk {
+        raw.push((smp & 0xff).to_u8())
+        raw.push(((smp >> 8) & 0xff).to_u8())
+    }
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fifo))
+    let _ = try { std.os.Libc.write(raw_fd, raw)? } catch { std.os.Errno { .. } => { return } }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.NotFound, audio.Error } {
     provide { std.sys.Host } {
+    provide { std.os.Libc } {
     provide { ui.WindowHost } {
         let args = std.os.args()
         // Early scan (src/main.c): -version/-help stop the command line.
@@ -397,37 +412,26 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             std.sys.arg(mut cmd, "-c")
             std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --rate 48000 --channels 1 --format s16 --raw -p sid.fifo >/dev/null 2>&1 &")
             let _ = std.sys.Process.run_status(cmd)?
-            let fifo = std.sys.Fs.open("sid.fifo", std.sys.OpenHow.WriteOnly)?
-            defer std.sys.close_quiet(move fifo)
+            // O_RDWR (doesn't block on a FIFO) + non-blocking, so a
+            // missing or stuck pw-cat can never freeze the console run.
             // pw-cat reads this FIFO as raw s16le PCM, so write only raw
             // samples here — a WAV header would be played as audio.
+            let fifo = std.sys.Fs.open("sid.fifo", std.sys.OpenHow.ReadWrite)?
+            defer std.sys.close_quiet(move fifo)
+            try { std.sys.Net.set_nonblocking(fifo, true)? } catch { std.sys.IoError { .. } => () }
             let all: Vec<i16> = Vec.new()
             while m.cycles < limit {
                 Machine.step(mut m)?
                 if m.sid_samples.len() >= 4800 {
                     let chunk = Machine.take_samples(mut m)
                     for s in chunk { all.push(s) }
-                    let raw: Vec<u8> = Vec.new()
-                    for s in chunk {
-                        raw.push((s & 0xff).to_u8())
-                        raw.push(((s >> 8) & 0xff).to_u8())
-                    }
-                    std.sys.Fs.write_all(fifo, raw)?
+                    stream_console(fifo, chunk)
                 }
             }
             let tail = Machine.take_samples(mut m)
             for s in tail { all.push(s) }
             if tail.len() > 0 {
-                let raw: Vec<u8> = Vec.new()
-                for s in tail {
-                    raw.push((s & 0xff).to_u8())
-                    raw.push(((s >> 8) & 0xff).to_u8())
-                }
-                // Reopen O_RDWR (doesn't block on a FIFO) for the tail;
-                // the loop's fd was consumed by write_all.
-                let fifo2 = std.sys.Fs.open("sid.fifo", std.sys.OpenHow.ReadWrite)?
-                defer std.sys.close_quiet(move fifo2)
-                std.sys.Fs.write_all(fifo2, raw)?
+                stream_console(fifo, tail)
             }
             if all.len() > 0 {
                 let wav = audio.encode_wav_pcm16(all, 48000u32, 1u16)?
@@ -437,6 +441,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         } else {
             gui_main(move m)?
         }
+    }
     }
     }
 }

@@ -162,7 +162,26 @@ priv fn petscii_to_ascii(c: u8) -> u8 {
     }
 }
 
-priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+// Stream SID samples to the pw-cat FIFO. The fd is non-blocking and
+// the write is a single bounded raw call: a full pipe or a dead
+// pw-cat drops the chunk instead of freezing the UI thread.
+// write_all would loop here on EAGAIN, which is exactly what froze
+// the screen, so a raw single write is used instead.
+priv fn stream_samples(chunk: Vec<i16>) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    if chunk.len() == 0 { return }
+    let raw: Vec<u8> = Vec.new()
+    for smp in chunk {
+        raw.push((smp & 0xff).to_u8())
+        raw.push(((smp >> 8) & 0xff).to_u8())
+    }
+    let fd = try { std.sys.Fs.open("sid.fifo", std.sys.OpenHow.ReadWrite)? } catch { std.sys.IoError { .. } => { return } }
+    defer std.sys.close_quiet(move fd)
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { std.sys.IoError { .. } => { return } }
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    let _ = try { std.os.Libc.write(raw_fd, raw)? } catch { std.os.Errno { .. } => { return } }
+}
+
+priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
     // Advance the machine from draw, not from the .Tick chain: the
     // chain only starts on an .On event (mouse focus), so without
     // this the screen stays black until the window is clicked.
@@ -186,18 +205,8 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { std.sys.Clock, std
             for _ in 0..frames {
                 try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
             }
-            // Drain SID samples to the FIFO so pw-cat plays them live.
-            let chunk = Machine.take_samples(mut m)
-            if chunk.len() > 0 {
-                let raw: Vec<u8> = Vec.new()
-                for smp in chunk {
-                    raw.push((smp & 0xff).to_u8())
-                    raw.push(((smp >> 8) & 0xff).to_u8())
-                }
-                let afd = std.sys.Fs.open("sid.fifo", std.sys.OpenHow.ReadWrite)?
-                defer std.sys.close_quiet(move afd)
-                std.sys.Fs.write_all(afd, raw)?
-            }
+            // Stream SID samples to pw-cat via a FIFO (same as console mode).
+            stream_samples(Machine.take_samples(mut m))
         }
     }
     v.stack("root", ui.Box {}) { mut v =>
@@ -272,17 +281,13 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
     cmds
 }
 
-pub fn gui_main(move machine: Machine) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+
+pub fn gui_main(move machine: Machine) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc } fails { std.NotFound, std.sys.IoError } {
     // Stream SID samples to pw-cat via a FIFO (same as console mode).
     let cmd: std.sys.Command = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --rate 48000 --channels 1 --format s16 --raw -p sid.fifo >/dev/null 2>&1 &")
     let _ = std.sys.Process.run_status(cmd)?
-    let fifo = std.sys.Fs.open("sid.fifo", std.sys.OpenHow.WriteOnly)?
-    defer std.sys.close_quiet(move fifo)
-    // pw-cat reads this FIFO as raw s16le PCM: write raw samples only.
-    // reopen O_RDWR (no block on a FIFO)
-    // for the per-frame writes in gui_draw.
     let state = GuiState.new(machine)
     for _ in 0..20 {
         std.sync.Shared.with_mutex<Machine, ()>(state.machine) { mut m =>
@@ -316,7 +321,7 @@ pub fn gui_main(move machine: Machine) -> u8 needs { ui.WindowHost, std.sys.Cloc
         match move pump {
             .Done => break
             .Draw => {
-                try { gui_draw(state, mut scene.draft)? } catch { std.sys.IoError { .. } => () }
+                gui_draw(state, mut scene.draft)
                 let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
                 drv = move next_d
                 pump = move next_p
