@@ -1,7 +1,7 @@
 namespace bloodC64
 
 test "cpu lda imm and sta" {
-    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
     Machine.inject(mut m, 0x0200, 0xa9)
     Machine.inject(mut m, 0x0201, 0x42)
     Machine.inject(mut m, 0x0202, 0x85)
@@ -21,7 +21,7 @@ test "cpu lda imm and sta" {
 }
 
 test "cpu adc carry" {
-    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
     Machine.inject(mut m, 0x0200, 0xa9)
     Machine.inject(mut m, 0x0201, 0xff)
     Machine.inject(mut m, 0x0202, 0x69)
@@ -39,7 +39,7 @@ test "cpu adc carry" {
 }
 
 test "cpu jmp and branch" {
-    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
     Machine.inject(mut m, 0x0200, 0x4c)
     Machine.inject(mut m, 0x0201, 0x00)
     Machine.inject(mut m, 0x0202, 0x03)
@@ -51,7 +51,7 @@ test "cpu jmp and branch" {
 }
 
 test "cpu inc dec and asl" {
-    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
     Machine.inject(mut m, 0x0200, 0xe6)
     Machine.inject(mut m, 0x0201, 0x20)
     Machine.inject(mut m, 0x0020, 0x7f)

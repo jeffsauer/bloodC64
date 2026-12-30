@@ -127,9 +127,20 @@ pub fn Dac.new(bits: u64) -> Dac {
 }
 
 pub fn Dac.getOutput(dac: Dac, input: u64) -> f64 {
+    Dac.getOutputSat(dac, input, false)
+}
+
+// Saturation mirrors Dac::getOutput in reSIDfp: for 6581 waveform DAC
+// outputs the value is cubic-saturated (GAIN 1.1, SAT 1.1).
+pub fn Dac.getOutputSat(dac: Dac, input: u64, saturate: bool) -> f64 {
     let dac_value: f64 = 0.0
     for i in 0..dac.dac.len() {
         if (input & (1u64 << i)) != 0 { dac_value += dac.dac[i] } else { dac_value += dac.dac[i] * dac.leakage }
+    }
+    if saturate {
+        let GAIN: f64 = 1.1
+        let SAT: f64 = 1.1
+        dac_value = GAIN * dac_value + (1.0 - GAIN) * SAT * dac_value * dac_value * dac_value
     }
     dac_value
 }

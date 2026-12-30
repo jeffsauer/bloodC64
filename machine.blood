@@ -37,22 +37,20 @@ pub struct Machine {
     pub drive_name: str
     pub joy1: u8
     pub sid_samples: Vec<i16>
-    pub sid_accum: u64
-    pub sound_rate: u64
     pub warp: bool
 }
 
-pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>, move chargen: Vec<u8>) -> Machine {
+pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>, move chargen: Vec<u8>, sid_8580: bool) -> Machine {
     let ram = Vec.filled<u8>(65536, 0)
     let color = Vec.filled<u8>(1024, 0x0e)
     let standard = model.standard
     let vic = Vic.new(move model)
     let m = Machine {
         ram, color, basic, kernal, chargen,
-        vic, sid: Sid.new(model_for(standard).sid_model == "8580"), cia1: Cia.new(), cia2: Cia.new(),
+        vic, sid: Sid.new(sid_8580, model_for(standard).cpu_freq, 48000u64), cia1: Cia.new(), cia2: Cia.new(),
         model: model_for(standard), cpu: Cpu.new(), cycles: 0, irq_line: false, nmi_line: false,
         keyboard: [false; 64], queue: Vec.new(), queue_delay: 0, pending_prg: Vec.new(), pending_delay: 0, tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
-        drive: Vec.new(), drive_name: "", joy1: 0x1f, sid_samples: Vec.new(), sid_accum: 0, sound_rate: 44100, warp: false
+        drive: Vec.new(), drive_name: "", joy1: 0x1f, sid_samples: Vec.new(), warp: false
     }
     Machine.reset(mut m)
     m
@@ -69,7 +67,6 @@ pub fn Machine.reset(mut m: Machine) {
     m.tape_pos = 0
     m.tape_state = .Stopped
     m.sid_samples.clear()
-    m.sid_accum = 0
     Cia.reset(mut m.cia1)
     Cia.reset(mut m.cia2)
     Sid.reset(mut m.sid)
@@ -217,13 +214,10 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
         Sid.clock(mut m.sid)
         Vic.tick(mut m, 1)
         m.cycles = m.cycles + 1
-        // SID sampling at sound_rate (fractional accumulator: exact
-        // 44100 Hz, not cpu_freq/22 = 44811 Hz).
-        m.sid_accum = m.sid_accum + m.sound_rate
-        if m.sid_accum >= m.model.cpu_freq {
-            m.sid_accum = m.sid_accum - m.model.cpu_freq
-            m.sid_samples.push(Sid.sample(mut m.sid))
-        }
+        // SID samples are produced by the resampler inside Sid.clock;
+        // drain them here.
+        let samples = Sid.take_samples(mut m.sid)
+        for s in samples { m.sid_samples.push(s) }
     }
     Machine.drain_keys(mut m, prev)?
     if m.pending_prg.len() > 0 && m.cycles >= m.pending_delay {
@@ -238,7 +232,7 @@ pub fn Machine.run_frame(mut m: Machine) fails { std.NotFound, std.Malformed } {
     while m.cycles - start < m.model.cycles_per_frame {
         Machine.step(mut m)?
     }
-    // sid_samples accumulate across frames (at sound_rate) so the
+    // sid_samples accumulate across frames (at 48000 Hz) so the
     // caller can take/dump them; use Machine.take_samples.
 }
 

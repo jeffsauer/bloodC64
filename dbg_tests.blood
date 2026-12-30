@@ -3,7 +3,7 @@ namespace bloodC64.debug
 // Debug: branch and IZY cycle counts, and run_frame throughput.
 test "cycles_branch" {
     provide { std.sys.Host } {
-        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new())
+        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new(), false)
         // BEQ +2 at $0200 (taken, same page): 3 cycles. BEQ +0xFE at $02FE
         // (taken, page cross): 4 cycles.
         bloodC64.Machine.inject(mut m, 0x0200, 0xd0)
@@ -21,7 +21,7 @@ test "cycles_branch" {
 
 test "cycles_izy" {
     provide { std.sys.Host } {
-        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new())
+        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new(), false)
         // LDA ($10),Y at $0200, Y=0 (no cross): 5 cycles. Y=1 with ptr
         // $02FF -> $0300 (cross): 6 cycles.
         bloodC64.Machine.inject(mut m, 0x0200, 0xb1)
@@ -41,7 +41,7 @@ test "cycles_izy" {
 
 test "speed" {
     provide { std.sys.Host } {
-        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new())
+        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new(), false)
         let t0 = std.sys.Clock.wall().ns
         for _ in 0..10 { bloodC64.Machine.run_frame(mut m)? }
         std.sys.write_text("/tmp/opencode/queue_mid.txt", "mid qlen=${m.queue.len()} k10=${m.keyboard[10]} cycles=${m.cycles} irq_pend=${m.cia1.irq_pending} timer_a=${m.cia1.timer_a}\n")?
@@ -57,7 +57,7 @@ test "queue_plus" {
         let basic = std.sys.Fs.read("res/rom/basic.bin")?
         let kernal = std.sys.Fs.read("res/rom/kernal.bin")?
         let chargen = std.sys.Fs.read("res/rom/chargen.bin")?
-        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), basic, kernal, chargen)
+        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), basic, kernal, chargen, false)
         for _ in 0..200 { bloodC64.Machine.run_frame(mut m)? }
         bloodC64.Machine.queue_text(mut m, "PRINT 2+3\nPRINT 2*3\nPRINT 5-2\n")
         for _ in 0..600 { bloodC64.Machine.run_frame(mut m)? }
@@ -73,7 +73,7 @@ test "queue_plus" {
 
 test "io_read_dc01" {
     provide { std.sys.Host } {
-        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new())
+        let m = bloodC64.Machine.new(bloodC64.model_for(.Pal), Vec.new(), Vec.new(), Vec.new(), false)
         bloodC64.Machine.write(mut m, 0x0001, 0x37)
         bloodC64.Machine.set_key(mut m, 1, 2, true)
         bloodC64.Machine.write(mut m, 0xdc02, 0xff)

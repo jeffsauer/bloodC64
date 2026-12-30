@@ -20,7 +20,7 @@ test "model names" {
 }
 
 test "pla bank switches" {
-    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
     Machine.inject(mut m, 0x0001, 0x37)
     assert Machine.read(mut m, 0x0001) == 0x37
     Machine.write(mut m, 0x0001, 0x36)
@@ -28,7 +28,7 @@ test "pla bank switches" {
 }
 
 test "load prg sets basic pointers" {
-    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
     Machine.load_prg(mut m, [0x01, 0x08, 0x00, 0x00, 0x0a, 0x00, 0x9e])?
     assert m.ram[0x0801] == 0
     assert m.ram[0x0803] == 0x0a
@@ -37,7 +37,7 @@ test "load prg sets basic pointers" {
 }
 
 test "vic border and display" {
-    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
     Vic.write(mut m.vic, 0xd020, 6)
     Vic.write(mut m.vic, 0xd011, 0x10)
     assert m.vic.regs[0x20] == 6

@@ -253,7 +253,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             }
         }
         if args.len() == 0 {
-            let m = Machine.new(model_for(.Pal), load_if_exists("res/rom/basic.bin")?, load_if_exists("res/rom/kernal.bin")?, load_if_exists("res/rom/chargen.bin")?)
+            let m = Machine.new(model_for(.Pal), load_if_exists("res/rom/basic.bin")?, load_if_exists("res/rom/kernal.bin")?, load_if_exists("res/rom/chargen.bin")?, false)
             return gui_main(move m)?
         }
         let model = model_for(.Pal)
@@ -362,13 +362,12 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             std.sys.Fs.write(out_path, prg)?
             return 0
         }
-        let _ = sid_8580
-        let basic = load_if_exists(basic_path)?
+                let basic = load_if_exists(basic_path)?
         let kernal = load_if_exists(kernal_path)?
         let chargen = load_if_exists(chargen_path)?
         let model_name = model.name.clone()
         let vic_model = model.vic_model.clone()
-        let m = Machine.new(model, basic, kernal, chargen)
+        let m = Machine.new(model, basic, kernal, chargen, sid_8580)
         if dump_path != "" {
             let dump = "MachineVideoStandard ${model_name}\nSidModel ${if sid_8580 { "8580" } else { "6581" }}\nVICModel ${vic_model}\n"
             std.sys.write_text(dump_path, dump)?
@@ -395,7 +394,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             // so a pipe can't be fed from Blood; a FIFO can).
             let cmd: std.sys.Command = std.sys.command("/bin/sh")
             std.sys.arg(mut cmd, "-c")
-            std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --rate 44100 --format s16le --channels 1 -p sid.fifo >/dev/null 2>&1 &")
+            std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --rate 48000 --format s16le --channels 1 -p sid.fifo >/dev/null 2>&1 &")
             let _ = std.sys.Process.run_status(cmd)?
             let fifo = std.sys.Fs.open("sid.fifo", std.sys.OpenHow.WriteOnly)?
             defer std.sys.close_quiet(move fifo)
@@ -404,14 +403,14 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             for b in [82u8, 73, 70, 70] { hdr.push(b) }
             for b in [0xfeu8, 0xff, 0xff, 0xff] { hdr.push(b) }
             for b in [87u8, 65, 86, 69, 102, 109, 116, 32] { hdr.push(b) }
-            for b in [16u8, 0, 0, 0, 1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x58, 0x02, 0, 0, 2, 0, 16, 0] { hdr.push(b) }
+            for b in [16u8, 0, 0, 0, 1, 0, 1, 0, 0x80, 0xbb, 0, 0, 0x00, 0x77, 0x01, 0, 2, 0, 16, 0] { hdr.push(b) }
             for b in [100u8, 97, 116, 97] { hdr.push(b) }
             for b in [0xfeu8, 0xff, 0xff, 0xff] { hdr.push(b) }
             std.sys.Fs.write_all(fifo, hdr)?
             let all: Vec<i16> = Vec.new()
             while m.cycles < limit {
                 Machine.step(mut m)?
-                if m.sid_samples.len() >= 4410 {
+                if m.sid_samples.len() >= 4800 {
                     let chunk = Machine.take_samples(mut m)
                     for s in chunk { all.push(s) }
                     let raw: Vec<u8> = Vec.new()
@@ -437,7 +436,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 std.sys.Fs.write_all(fifo2, raw)?
             }
             if all.len() > 0 {
-                let wav = audio.encode_wav_pcm16(all, 44100u32, 1u16)?
+                let wav = audio.encode_wav_pcm16(all, 48000u32, 1u16)?
                 std.sys.Fs.write("sid.wav", wav)?
             }
             0
