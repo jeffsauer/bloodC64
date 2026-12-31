@@ -1062,6 +1062,12 @@ priv fn filter_clock(mut sid: Sid) {
             vmix = vmix + norm_voice(sid.fmc, v, sid.voices[i].env_counter)
         }
     }
+    // reSIDfp Filter::clock: EXT-IN is mixed in unless it is routed
+    // through the filter. Its normalized DC offset is part of the
+    // mixer input; omitting it leaves the inverting mixer railed.
+    if !sid.filte {
+        vmix = vmix + norm_voice(sid.fmc, 0.0, 0)
+    }
     if sid.lp { vmix = vmix + sid.vlp }
     if sid.bp { vmix = vmix + sid.vbp }
     if sid.hp { vmix = vmix + sid.vhp }

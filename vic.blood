@@ -308,17 +308,9 @@ priv fn render_text_line(mut m: Machine, y: u64) {
     let in_visible = y >= 16 && y <= 254
     let ysmooth = m.vic.regs[0x11] & 7
 
-    // Merge next-line changes into the current line's change list.
-    // (VICE applies next_line changes at END of this line, so they apply
-    // to this line's render state starting from position 0.)
-    for c in m.vic.next_line_bg {
-        m.vic.bg_changes.push(BgChange { pixel_x: 0, kind: c.kind, value: c.value })
-    }
-    m.vic.next_line_bg.clear()
-    for c in m.vic.next_line_fg {
-        m.vic.fg_changes.push(FgChange { char_x: 0, kind: c.kind, value: c.value })
-    }
-    m.vic.next_line_fg.clear()
+    // Late writes (past the right edge) are queued in next_line_* and
+    // applied after this line is drawn, matching VICE raster-line.c,
+    // which applies changes->next_line after current_line++.
 
     // Sort this line's changes by position (insertion sort).
     let n_fg = m.vic.fg_changes.len()
@@ -523,6 +515,22 @@ priv fn render_text_line(mut m: Machine, y: u64) {
     m.vic.fg_changes.clear()
     m.vic.bg_changes.clear()
     m.vic.border_changes.clear()
+
+    // Apply writes that landed past the right edge of this line to the
+    // carried state, so they take effect from the start of the next line.
+    for c in m.vic.next_line_bg {
+        if c.kind == 0 { m.vic.render_idle_bg = c.value.to_u8() }
+        else if c.kind == 1 { m.vic.render_xsmooth_color = c.value.to_u8() }
+        else if c.kind == 2 { m.vic.render_bg_color = c.value.to_u8() }
+        else if c.kind == 3 { m.vic.render_border = c.value.to_u8() }
+    }
+    m.vic.next_line_bg.clear()
+    for c in m.vic.next_line_fg {
+        if c.kind == 0 { m.vic.render_mode = c.value.to_u8() }
+        else if c.kind == 1 { m.vic.render_screen_base = c.value }
+        else if c.kind == 2 { m.vic.render_char_base = c.value }
+    }
+    m.vic.next_line_fg.clear()
 
     // Sprites over the line
     render_sprites(mut m, y)

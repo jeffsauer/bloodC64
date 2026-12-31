@@ -35,32 +35,30 @@ pub fn GuiState.new(move machine: Machine) -> GuiState {
     }
 }
 
-// VICE 6569r5 palette (src/vicii/vicii-color.c, TOBIAS_COLORS):
-// YUV (luma, hue, chroma, sign) converted to RGB with the CRT
-// renderer's formulas R = Y + V, G = Y - (0.1953*U + 0.5078*V),
-// B = Y + U, where U = sign * chroma * cos(hue),
-// V = sign * chroma * sin(hue). The previous table used
-// saturated guesses (e.g. light blue #0055FF instead of
-// periwinkle #716DAD), which is why the border and background
-// looked unlike a real C64.
+// x64sc default palette, as written by -exitscreenshot.
+// Internal 6569r5 even-line colors (TOBIAS_COLORS), with the
+// default VICIIColorSaturation=1250 and VICIIColorContrast=1250.
+// Blue #2C3DEC and light blue #7385FF match the READY screen
+// captured from x64sc. The previous table used the simplified
+// YUV formulas without VICE's default saturation/contrast.
 pub fn vic_palette(index: u8) -> ui.Color {
     match index {
         0 => ui.Color.srgb(0, 0, 0, 1.0)
         1 => ui.Color.srgb(255, 255, 255, 1.0)
-        2 => ui.Color.srgb(133, 51, 73, 1.0)
-        3 => ui.Color.srgb(110, 189, 168, 1.0)
-        4 => ui.Color.srgb(138, 63, 125, 1.0)
-        5 => ui.Color.srgb(80, 157, 102, 1.0)
-        6 => ui.Color.srgb(56, 52, 116, 1.0)
-        7 => ui.Color.srgb(199, 203, 141, 1.0)
-        8 => ui.Color.srgb(136, 77, 58, 1.0)
-        9 => ui.Color.srgb(91, 54, 15, 1.0)
-        10 => ui.Color.srgb(183, 101, 122, 1.0)
-        11 => ui.Color.srgb(78, 78, 78, 1.0)
-        12 => ui.Color.srgb(118, 118, 118, 1.0)
-        13 => ui.Color.srgb(147, 224, 169, 1.0)
-        14 => ui.Color.srgb(113, 109, 173, 1.0)
-        _ => ui.Color.srgb(163, 163, 163, 1.0)
+        2 => ui.Color.srgb(211, 39, 105, 1.0)
+        3 => ui.Color.srgb(98, 255, 198, 1.0)
+        4 => ui.Color.srgb(208, 48, 226, 1.0)
+        5 => ui.Color.srgb(60, 229, 66, 1.0)
+        6 => ui.Color.srgb(44, 61, 236, 1.0)
+        7 => ui.Color.srgb(255, 255, 85, 1.0)
+        8 => ui.Color.srgb(220, 79, 41, 1.0)
+        9 => ui.Color.srgb(161, 56, 0, 1.0)
+        10 => ui.Color.srgb(255, 101, 168, 1.0)
+        11 => ui.Color.srgb(98, 98, 98, 1.0)
+        12 => ui.Color.srgb(148, 148, 148, 1.0)
+        13 => ui.Color.srgb(144, 255, 150, 1.0)
+        14 => ui.Color.srgb(115, 133, 255, 1.0)
+        _ => ui.Color.srgb(205, 205, 205, 1.0)
     }
 }
 
