@@ -1,0 +1,189 @@
+namespace bloodC64
+
+// VIC-II sprite collision tests (VICE viciisc/vicii-draw-cycle.c, vicii-mem.c, vicii-irq.c).
+
+priv fn vic_fresh() -> Machine {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.filled<u8>(4096, 0), false)
+    // Bank 0 ($0000-$3FFF), screen at $0400, char at $1000.
+    m.cia2.port_a = 0xff
+    m.cia2.ddra = 0x03
+    Vic.write(mut m.vic, 0xd011, 0x1b) // DEN=1, RSEL=1, yscroll=3
+    Vic.write(mut m.vic, 0xd016, 0x08) // CSEL=1, xscroll=0
+    Vic.write(mut m.vic, 0xd018, 0x18) // screen=$0400, char=$2000 (RAM, avoids chargen ROM)
+    m
+}
+
+// Put a solid 24x21 sprite pattern at $0340 (pointer 13) or custom ptr.
+priv fn fill_sprite(mut m: Machine, ptr: u64, b0: u8, b1: u8, b2: u8) {
+    let base = ptr * 64
+    for row in 0..21 {
+        m.ram[base + row * 3] = b0
+        m.ram[base + row * 3 + 1] = b1
+        m.ram[base + row * 3 + 2] = b2
+    }
+}
+
+priv fn run_one_frame(mut m: Machine) {
+    // Advance VIC across a full PAL frame (312 lines * 63 cycles = 19656).
+    for _ in 0..312 {
+        Vic.tick(mut m, 63)
+    }
+}
+
+test "sprite-sprite collision clears on read and ignores writes" {
+    let m = vic_fresh()
+    fill_sprite(mut m, 13, 0xff, 0x00, 0x00)
+    m.ram[0x07f8] = 13
+    m.ram[0x07f9] = 13
+    // Sprite 0 at (100, 100), sprite 1 at (104, 100) -> overlap.
+    Vic.write(mut m.vic, 0xd000, 100)
+    Vic.write(mut m.vic, 0xd001, 100)
+    Vic.write(mut m.vic, 0xd002, 104)
+    Vic.write(mut m.vic, 0xd003, 100)
+    Vic.write(mut m.vic, 0xd015, 0x03)
+    run_one_frame(mut m)
+    // Writes to $D01E are ignored.
+    Vic.write(mut m.vic, 0xd01e, 0x00)
+    assert Vic.read(mut m.vic, 0xd01e) == 0x03
+    // Cleared on read.
+    assert Vic.read(mut m.vic, 0xd01e) == 0x00
+    // Move sprite 1 away -> no collision.
+    Vic.write(mut m.vic, 0xd002, 160)
+    run_one_frame(mut m)
+    assert Vic.read(mut m.vic, 0xd01e) == 0x00
+}
+
+test "sprite-background collision and multicolor 01 is background" {
+    let m = vic_fresh()
+    fill_sprite(mut m, 13, 0x80, 0x00, 0x00) // single leftmost pixel
+    m.ram[0x07f8] = 13
+    // Put char 1 at top-left cell (0,0), pixel (92, 51) = sprite X=24, Y=51.
+    m.ram[0x0400] = 1
+    m.color[0] = 0x01 // hires white
+    for r in 0..8 { m.ram[0x2008 + r] = 0x80 } // leftmost pixel set
+    Vic.write(mut m.vic, 0xd000, 24)
+    Vic.write(mut m.vic, 0xd001, 51)
+    Vic.write(mut m.vic, 0xd015, 0x01)
+    // Even with background priority ($D01B), collision still triggers.
+    Vic.write(mut m.vic, 0xd01b, 0x01)
+    run_one_frame(mut m)
+    Vic.write(mut m.vic, 0xd01f, 0x00) // write ignored
+    assert Vic.read(mut m.vic, 0xd01f) == 0x01
+    assert Vic.read(mut m.vic, 0xd01f) == 0x00
+
+    // Multicolor text: %01 counts as background (no collision), %10 counts as foreground (collision).
+    Vic.write(mut m.vic, 0xd016, 0x18) // MCM=1, CSEL=1
+    m.color[0] = 0x09 // bit 3 set => multicolor cell
+    for r in 0..8 { m.ram[0x2008 + r] = 0x55 } // all %01 pairs
+    run_one_frame(mut m)
+    assert Vic.read(mut m.vic, 0xd01f) == 0x00
+
+    for r in 0..8 { m.ram[0x2008 + r] = 0xaa } // all %10 pairs
+    run_one_frame(mut m)
+    assert Vic.read(mut m.vic, 0xd01f) == 0x01
+}
+
+test "collision irq fires only on zero to nonzero transition" {
+    let m = vic_fresh()
+    fill_sprite(mut m, 13, 0xff, 0x00, 0x00)
+    m.ram[0x07f8] = 13
+    m.ram[0x07f9] = 13
+    m.ram[0x07fa] = 13
+    // Sprites 0 and 1 collide at (100, 100).
+    Vic.write(mut m.vic, 0xd000, 100)
+    Vic.write(mut m.vic, 0xd001, 100)
+    Vic.write(mut m.vic, 0xd002, 100)
+    Vic.write(mut m.vic, 0xd003, 100)
+    Vic.write(mut m.vic, 0xd015, 0x03)
+    Vic.write(mut m.vic, 0xd01a, 0x06) // enable MBC (bit 1) and MMC (bit 2)
+    run_one_frame(mut m)
+    // Bit 2 (0x04) set and bit 7 (IRQ asserted) set.
+    assert (Vic.read(mut m.vic, 0xd019) & 0x84) == 0x84
+    assert Vic.irq_active(m.vic)
+    // Acknowledge $D019 bit 2 WITHOUT reading $D01E.
+    Vic.write(mut m.vic, 0xd019, 0x04)
+    assert (Vic.read(mut m.vic, 0xd019) & 0x04) == 0
+    // Add sprite 2 overlapping too: $D01E is already nonzero, so bit 2 must NOT re-trigger.
+    Vic.write(mut m.vic, 0xd004, 100)
+    Vic.write(mut m.vic, 0xd005, 100)
+    Vic.write(mut m.vic, 0xd015, 0x07)
+    run_one_frame(mut m)
+    assert (Vic.read(mut m.vic, 0xd019) & 0x04) == 0
+    // Reading $D01E returns all 3 sprites and clears it; next frame re-triggers IRQ.
+    assert Vic.read(mut m.vic, 0xd01e) == 0x07
+    run_one_frame(mut m)
+    assert (Vic.read(mut m.vic, 0xd019) & 0x84) == 0x84
+
+    // Same for sprite-background IRQ (bit 1 = 0x02).
+    Vic.write(mut m.vic, 0xd015, 0x01)
+    let _ = Vic.read(mut m.vic, 0xd01e)
+    Vic.write(mut m.vic, 0xd019, 0x0f)
+    m.ram[0x0400] = 1
+    m.color[0] = 0x01
+    for r in 0..8 { m.ram[0x2008 + r] = 0xff }
+    Vic.write(mut m.vic, 0xd000, 24)
+    Vic.write(mut m.vic, 0xd001, 51)
+    run_one_frame(mut m)
+    assert (Vic.read(mut m.vic, 0xd019) & 0x82) == 0x82
+    Vic.write(mut m.vic, 0xd019, 0x02)
+    run_one_frame(mut m)
+    assert (Vic.read(mut m.vic, 0xd019) & 0x02) == 0
+    assert Vic.read(mut m.vic, 0xd01f) == 0x01
+    run_one_frame(mut m)
+    assert (Vic.read(mut m.vic, 0xd019) & 0x82) == 0x82
+}
+
+test "sprite collisions in border, multicolor, and expanded" {
+    let m = vic_fresh()
+    fill_sprite(mut m, 13, 0x80, 0x00, 0x00)
+    m.ram[0x07f8] = 13
+    m.ram[0x07f9] = 13
+    // Top border (y=20 < 51): sprite-sprite collision still detected.
+    Vic.write(mut m.vic, 0xd000, 100)
+    Vic.write(mut m.vic, 0xd001, 20)
+    Vic.write(mut m.vic, 0xd002, 100)
+    Vic.write(mut m.vic, 0xd003, 20)
+    Vic.write(mut m.vic, 0xd015, 0x03)
+    run_one_frame(mut m)
+    assert Vic.read(mut m.vic, 0xd01e) == 0x03
+
+    // Left border (x=10 < 24): sprite-sprite collision still detected.
+    Vic.write(mut m.vic, 0xd000, 10)
+    Vic.write(mut m.vic, 0xd001, 100)
+    Vic.write(mut m.vic, 0xd002, 10)
+    Vic.write(mut m.vic, 0xd003, 100)
+    run_one_frame(mut m)
+    assert Vic.read(mut m.vic, 0xd01e) == 0x03
+
+    // Multicolor sprite: pair %00 is transparent (no collision), %01 collides.
+    fill_sprite(mut m, 14, 0x40, 0x00, 0x00) // leftmost pair %01 (2 px wide)
+    fill_sprite(mut m, 15, 0x10, 0x00, 0x00) // second pair %01 (px 2..3)
+    m.ram[0x07f8] = 14
+    m.ram[0x07f9] = 15
+    Vic.write(mut m.vic, 0xd01c, 0x03) // both multicolor
+    Vic.write(mut m.vic, 0xd000, 100)
+    Vic.write(mut m.vic, 0xd001, 100)
+    Vic.write(mut m.vic, 0xd002, 100)
+    Vic.write(mut m.vic, 0xd003, 100)
+    run_one_frame(mut m)
+    assert Vic.read(mut m.vic, 0xd01e) == 0x00 // px 0..1 vs px 2..3: no overlap
+
+    // X-expand sprite 0: pair 0 now spans px 0..3 -> overlaps sprite 1 at px 2..3!
+    Vic.write(mut m.vic, 0xd01d, 0x01)
+    run_one_frame(mut m)
+    assert Vic.read(mut m.vic, 0xd01e) == 0x03
+
+    // Y-expand sprite 0: height becomes 42 (y=100..141); place sprite 1 at y=130.
+    Vic.write(mut m.vic, 0xd01d, 0x00)
+    Vic.write(mut m.vic, 0xd01c, 0x00)
+    m.ram[0x07f8] = 13
+    m.ram[0x07f9] = 13
+    Vic.write(mut m.vic, 0xd001, 100)
+    Vic.write(mut m.vic, 0xd003, 130)
+    run_one_frame(mut m)
+    assert Vic.read(mut m.vic, 0xd01e) == 0x00 // without Y-expand, sprite 0 ends at 120
+    Vic.write(mut m.vic, 0xd017, 0x01) // Y-expand sprite 0
+    run_one_frame(mut m)
+    assert Vic.read(mut m.vic, 0xd01e) == 0x03
+}
+

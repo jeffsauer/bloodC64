@@ -81,6 +81,10 @@ pub struct Vic {
     // the colors because foreground pixels can be the same color as the
     // background (e.g. black text used as a mask for sprites behind it).
     pub fg_mask: Vec<u8>
+    // Sprite collision registers (VICE viciisc/vicii-draw-cycle.c, vicii-mem.c):
+    // $D01E sprite-sprite, $D01F sprite-background. Clear on read.
+    pub sprite_sprite_collisions: u8
+    pub sprite_background_collisions: u8
 }
 
 pub fn Vic.new(move model: Model) -> Vic {
@@ -116,6 +120,8 @@ pub fn Vic.new(move model: Model) -> Vic {
         next_line_fg: Vec.new<FgChange>(),
         next_line_bg: Vec.new<BgChange>(),
         fg_mask: Vec.filled<u8>(model.frame_width * model.screen_lines, 0),
+        sprite_sprite_collisions: 0,
+        sprite_background_collisions: 0,
     }
 }
 
@@ -149,11 +155,13 @@ pub fn Vic.reset(mut vic: Vic) {
     vic.next_line_bg.clear()
     vic.fg_mask = Vec.filled<u8>(vic.model.frame_width * vic.model.screen_lines, 0)
     vic.frame = Vec.filled<u8>(vic.model.frame_width * vic.model.screen_lines, 0)
+    vic.sprite_sprite_collisions = 0
+    vic.sprite_background_collisions = 0
 }
 
-pub fn Vic.read(vic: Vic, addr: u16) -> u8 {
-    match addr & 0x1f {
-        0x11 => { // $D011: bit 0 = raster line bit 8, bit 4 display enable etc.
+pub fn Vic.read(mut vic: Vic, addr: u16) -> u8 {
+    match addr & 0x3f {
+        0x11 => { // $D011: bit 7 = raster line bit 8, bit 4 display enable etc.
             let base = vic.regs[0x11]
             if vic.raster_y >= 256 { base | 0x80 } else { base & 0x7f }
         }
@@ -161,6 +169,16 @@ pub fn Vic.read(vic: Vic, addr: u16) -> u8 {
         0x19 => { // $D019: flags, bit 7 set when the IRQ line is asserted, bits 4-6 read as 1
             let hi: u8 = if (vic.irq_pending & vic.regs[0x1a] & 0x0f) != 0 { 0x80 } else { 0 }
             (vic.irq_pending & 0x0f) | 0x70 | hi
+        }
+        0x1e => { // $D01E: sprite-sprite collision, clears on read
+            let v = vic.sprite_sprite_collisions
+            vic.sprite_sprite_collisions = 0
+            v
+        }
+        0x1f => { // $D01F: sprite-background collision, clears on read
+            let v = vic.sprite_background_collisions
+            vic.sprite_background_collisions = 0
+            v
         }
         _ => vic.regs[(addr & 0x3f).to_u64()]
     }
@@ -227,6 +245,10 @@ pub fn Vic.write(mut vic: Vic, addr: u16, v: u8) {
     if reg == 0x19 {
         // $D019: writing a 1 acknowledges (clears) that interrupt flag (VICE d019_store).
         vic.irq_pending = vic.irq_pending & ((v & 0x0f) ^ 0xff)
+        return
+    }
+    if reg == 0x1e || reg == 0x1f {
+        // $D01E/$D01F are read-only collision registers (VICE vicii-mem.c).
         return
     }
     if reg == 0x18 {
@@ -670,6 +692,8 @@ priv fn render_sprites(mut m: Machine, y: u64) {
     let screen_base = (m.vic.regs[0x18] >> 4).to_u64() * 1024
     let w = m.vic.model.frame_width
     let gfx_x = 92
+    let spr_mask: [u8; 520] = [0; 520]
+    let any_spr = false
     for n in 0..8 {
         if (enabled.to_u64() >> n) & 1 == 0 { continue }
         let sx = m.vic.regs[n * 2].to_u64() + (if (m.vic.regs[0x10].to_u64() >> n) & 1 != 0 { 256 } else { 0 })
@@ -739,17 +763,49 @@ priv fn render_sprites(mut m: Machine, y: u64) {
                 } else { false }
             }
             if !drawn { continue }
+            if x < 520 {
+                spr_mask[x] = spr_mask[x] | (1u64 << n).to_u8()
+                any_spr = true
+            }
             let frame_idx = y * w + x
             if frame_idx >= m.vic.frame.len() { continue }
             if in_background {
-                // Behind text/gfx: only draw where the frame holds a
-                // background/border color (text ink hides the sprite).
                 // Behind text/gfx: only draw where the graphics pixel is
                 // background (VICE vicii-sprites.c: background sprites
                 // are drawn only where gfx_msk is clear).
                 if frame_idx < m.vic.fg_mask.len() && m.vic.fg_mask[frame_idx] != 0 { continue }
             }
             m.vic.frame[frame_idx] = pixel
+        }
+    }
+    if any_spr {
+        let new_ss: u8 = 0
+        let new_sb: u8 = 0
+        let base_y = y * w
+        let fg_len = m.vic.fg_mask.len()
+        let lim = if w < 520 { w } else { 520 }
+        for x in 0..lim {
+            let mask = spr_mask[x]
+            if mask != 0 {
+                if (mask & (mask - 1)) != 0 {
+                    new_ss = new_ss | mask
+                }
+                if base_y + x < fg_len && m.vic.fg_mask[base_y + x] != 0 {
+                    new_sb = new_sb | mask
+                }
+            }
+        }
+        // VICE vicii-cycle.c: collision IRQs fire only when the collision
+        // register transitions from 0 to nonzero (bit 2 = MMC, bit 1 = MBC).
+        let old_ss = m.vic.sprite_sprite_collisions
+        let old_sb = m.vic.sprite_background_collisions
+        m.vic.sprite_sprite_collisions = old_ss | new_ss
+        m.vic.sprite_background_collisions = old_sb | new_sb
+        if old_ss == 0 && m.vic.sprite_sprite_collisions != 0 {
+            m.vic.irq_pending = m.vic.irq_pending | 0x04
+        }
+        if old_sb == 0 && m.vic.sprite_background_collisions != 0 {
+            m.vic.irq_pending = m.vic.irq_pending | 0x02
         }
     }
 }

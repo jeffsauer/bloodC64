@@ -249,7 +249,7 @@ pub fn Machine.cia1_pb(m: Machine) -> u8 {
 }
 
 priv fn io_read(mut m: Machine, addr: u16) -> u8 {
-    if addr >= 0xd000 && addr <= 0xd02f { Vic.read(m.vic, addr) }
+    if addr >= 0xd000 && addr <= 0xd02f { Vic.read(mut m.vic, addr) }
     else if addr >= 0xd400 && addr <= 0xd41f { Sid.read(mut m.sid, addr) }
     else if addr >= 0xd800 && addr <= 0xdbff { m.color[(addr - 0xd800).to_u64() & 0x3ff] }
     else if addr >= 0xdc00 && addr <= 0xdcff {
