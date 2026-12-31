@@ -73,48 +73,48 @@ priv fn replay(path: str, frames: u64) -> u64 needs { std.sys.Fs } fails { std.s
 test "replay MusicIrq" {
     provide { std.sys.Host } {
         let h = replay("testdata/MusicIrq.prg", 400)?
-        assert h == 628993254739758683
+        assert h == 705079403043281056
     }
 }
 test "replay Scroll" {
     provide { std.sys.Host } {
         let h = replay("testdata/Scroll.prg", 400)?
-        assert h == 12525784371029355637
+        assert h == 3870639476456666280
     }
 }
 test "replay SimpleSplits" {
     provide { std.sys.Host } {
         let h = replay("testdata/SimpleSplits.prg", 400)?
-        assert h == 9772651294399040145
+        assert h == 10966180431366624442
     }
 }
 test "replay SineAndGraphics" {
     provide { std.sys.Host } {
         let h = replay("testdata/SineAndGraphics.prg", 400)?
-        assert h == 11400899126212203143
+        assert h == 8747558014557865050
     }
 }
 test "replay KoalaShower" {
     provide { std.sys.Host } {
         let h = replay("testdata/KoalaShower.prg", 400)?
-        assert h == 12240975068317176045
+        assert h == 15622974828259296777
     }
 }
 test "replay FloydSteinberg" {
     provide { std.sys.Host } {
         let h = replay("testdata/FloydSteinberg.prg", 400)?
-        assert h == 15039479404212793726
+        assert h == 10877279435859598240
     }
 }
 test "replay Message" {
     provide { std.sys.Host } {
         let h = replay("testdata/Message.prg", 400)?
-        assert h == 13720245110792742816
+        assert h == 374277279284490151
     }
 }
 test "replay SID_Player" {
     provide { std.sys.Host } {
         let h = replay("testdata/SID_Player.prg", 400)?
-        assert h == 13355013002440287203
+        assert h == 11151470181322953794
     }
 }

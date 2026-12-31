@@ -252,7 +252,7 @@ test "RSEL 24/25 rows and open bottom border with $3FFF and sprite" {
     fill_sprite(mut m, 13, 0xff, 0x00, 0x00)
     m.ram[0x07f8] = 13
     Vic.write(mut m.vic, 0xd000, 100) // x = 92 + 100 - 24 = 168
-    Vic.write(mut m.vic, 0xd001, 255)
+    Vic.write(mut m.vic, 0xd001, 254)
     Vic.write(mut m.vic, 0xd027, 1)
     Vic.write(mut m.vic, 0xd015, 0x01)
     Vic.write(mut m.vic, 0xd011, 0x1b) // RSEL=1
@@ -321,7 +321,7 @@ test "ECM text and invalid modes (ECM+MCM, ECM+BMM)" {
     fill_sprite(mut m, 13, 0x80, 0x00, 0x00)
     m.ram[0x07f8] = 13
     Vic.write(mut m.vic, 0xd000, 24) // x = 92
-    Vic.write(mut m.vic, 0xd001, 51)
+    Vic.write(mut m.vic, 0xd001, 50)
     Vic.write(mut m.vic, 0xd015, 0x01)
     Vic.write(mut m.vic, 0xd011, 0x5b) // ECM=1, BMM=0, yscroll=3
     Vic.write(mut m.vic, 0xd016, 0x18) // MCM=1
@@ -361,4 +361,117 @@ test "CSEL 38-col side border and NTSC model geometry" {
     // Right side border starts at x=403; display ends at x=402.
     assert m.vic.frame[100 * w + 402] == 6
     assert m.vic.frame[100 * w + 403] == 2
+}
+
+
+test "badline BA cycle stealing (CPU stalls on read, writes continue)" {
+    let m = vic_fresh()
+    let cpl = m.vic.model.cycles_per_line
+    Vic.write(mut m.vic, 0xd011, 0x1b) // DEN=1, yscroll=3 -> badlines on y=51, 59, ...
+    // Advance to line 51, cycle 10 (just before BA goes low on cycle 12, raster_cycle=11).
+    Vic.tick(mut m, 51 * cpl + 10)
+    assert m.vic.raster_y == 51
+    assert m.vic.ba_low == false
+
+    // BA goes low on cycle 12 (raster_cycle=11 -> after 2 more ticks).
+    Vic.tick(mut m, 2)
+    assert m.vic.ba_low == true
+
+    // While BA is low, a CPU write continues without stalling during BA,
+    // whereas a CPU read stalls until BA goes high (after cycle 54).
+    m.in_cpu_step = true
+    m.step_bus_cycles = 0
+    let c_before_write = m.cycles
+    Machine.write(mut m, 0x0900, 0x42)
+    assert m.ram[0x0900] == 0x42
+    assert m.cycles - c_before_write == 1
+
+    let c_before_read = m.cycles
+    let val = Machine.read(mut m, 0x0900)
+    m.in_cpu_step = false
+    assert val == 0x42
+    assert m.cycles - c_before_read >= 40
+    assert m.vic.ba_low == false
+}
+
+test "sprite DMA BA cycle stealing" {
+    let m = vic_fresh()
+    let cpl = m.vic.model.cycles_per_line
+    Vic.write(mut m.vic, 0xd011, 0x1b)
+    Vic.write(mut m.vic, 0xd001, 100) // sprite 0 at y=100 (non-badline)
+    Vic.write(mut m.vic, 0xd015, 0x01)
+    Vic.tick(mut m, 100 * cpl)
+    let ba_count: u64 = 0
+    for _ in 0..cpl {
+        Vic.tick(mut m, 1)
+        if m.vic.ba_low { ba_count = ba_count + 1 }
+    }
+    // Sprite 0 DMA pulls BA low for 5 cycles (cyc 55..59 on PAL).
+    assert ba_count == 5
+}
+
+test "per-cycle mid-line border and sprite register writes" {
+    let m = vic_fresh()
+    let cpl = m.vic.model.cycles_per_line
+    let w = m.vic.model.frame_width
+    Vic.write(mut m.vic, 0xd011, 0x1b)
+    Vic.write(mut m.vic, 0xd016, 0x08)
+    Vic.write(mut m.vic, 0xd020, 2) // red border
+    Vic.tick(mut m, 20 * cpl + 10)
+    Vic.write(mut m.vic, 0xd020, 7) // yellow border mid-line
+    Vic.tick(mut m, cpl - 10)
+    assert m.vic.frame[20 * w + 20] == 2
+    assert m.vic.frame[20 * w + 200] == 7
+}
+
+test "raster IRQ exact cycle (line 0 cycle 2, lines 1+ cycle 1)" {
+    let m = vic_fresh()
+    let cpl = m.vic.model.cycles_per_line
+    Vic.write(mut m.vic, 0xd011, 0x1b)
+    Vic.write(mut m.vic, 0xd012, 50)
+    Vic.write(mut m.vic, 0xd01a, 0x01)
+    Vic.write(mut m.vic, 0xd019, 0x0f)
+
+    // Line 50: IRQ triggers on cycle 1 (raster_cycle == 0).
+    Vic.tick(mut m, 50 * cpl)
+    assert (Vic.read(mut m.vic, 0xd019) & 0x01) == 0
+    Vic.tick(mut m, 1)
+    assert (Vic.read(mut m.vic, 0xd019) & 0x01) == 1
+
+    // Line 0: IRQ triggers on cycle 2 (raster_cycle == 1), NOT cycle 1.
+    Vic.write(mut m.vic, 0xd012, 0)
+    Vic.write(mut m.vic, 0xd019, 0x0f)
+    let rem = (m.vic.model.screen_lines - m.vic.raster_y) * cpl - m.vic.raster_cycle
+    Vic.tick(mut m, rem)
+    assert m.vic.raster_y == 0 && m.vic.raster_cycle == 0
+    Vic.tick(mut m, 1)
+    assert (Vic.read(mut m.vic, 0xd019) & 0x01) == 0
+    Vic.tick(mut m, 1)
+    assert (Vic.read(mut m.vic, 0xd019) & 0x01) == 1
+}
+
+test "lightpen latch ($D013/$D014) and IRQ once per frame" {
+    let m = vic_fresh()
+    let cpl = m.vic.model.cycles_per_line
+    Vic.write(mut m.vic, 0xd01a, 0x08) // enable lightpen IRQ
+    Vic.tick(mut m, 100 * cpl + 20)
+    Vic.trigger_lightpen(mut m.vic)
+    assert Vic.read(mut m.vic, 0xd013) == 80  // 20 * 4
+    assert Vic.read(mut m.vic, 0xd014) == 100
+    assert (Vic.read(mut m.vic, 0xd019) & 0x88) == 0x88
+
+    // Second trigger in same frame is ignored.
+    Vic.write(mut m.vic, 0xd019, 0x08)
+    Vic.tick(mut m, 10 * cpl + 5)
+    Vic.trigger_lightpen(mut m.vic)
+    assert Vic.read(mut m.vic, 0xd014) == 100
+    assert (Vic.read(mut m.vic, 0xd019) & 0x08) == 0
+
+    // Next frame resets latch so lightpen can trigger again.
+    let rem = (m.vic.model.screen_lines - m.vic.raster_y) * cpl - m.vic.raster_cycle
+    Vic.tick(mut m, rem + 50 * cpl + 10)
+    Vic.trigger_lightpen(mut m.vic)
+    assert Vic.read(mut m.vic, 0xd013) == 40
+    assert Vic.read(mut m.vic, 0xd014) == 50
+    assert (Vic.read(mut m.vic, 0xd019) & 0x88) == 0x88
 }
