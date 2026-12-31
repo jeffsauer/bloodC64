@@ -1,6 +1,30 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: tetris after high-score prompt)
+
+`blood check` ok, **29/29 tests**. Committed and pushed as `0fe352a`.
+
+Sequence: title, space, RUN/STOP (ESC), then Y to reset high scores.
+bloodC64 showed a black screen with corrupted audio, then (after the first
+VIC fix) a corrupted bitmap. Now matches x64sc: multicolor bitmap in VIC
+bank 3 (`$DD00`=$C4, `$D011`=$BB, `$D016`=$F8, `$D018`=$39, screen
+`$CC00`, bitmap `$E000`), same music.
+
+- **Black screen** (`cia.blood`, `cpu.blood`, `machine.blood`): CIA
+  register map was wrong (timer latches belong at `$DC04-$DC07`) and had a
+  fake prescaler; CIA2 interrupts were delivered as IRQ instead of NMI;
+  BIT did not set Z; taking the IRQ cleared the VIC raster flag.
+- **Corrupted bitmap** (`vic.blood`): the VIC read KERNAL ROM at `$E000`
+  instead of the RAM underneath (char ROM is only visible at `$1000` /
+  `$9000`); the video-matrix counter advanced every raster line instead of
+  once per character row (RC=7); frame start cleared the idle state, so
+  the bitmap started one character row late.
+- New tests in `cpu_tests.blood` and `machine_tests.blood`; fixed timer
+  latch addresses in `loader_tests.blood`.
+- Rechecked in omabox: space to docs, ESC to high-score prompt, title
+  scroll, BASIC typing.
+
 ## Current status (2026-12-31, later: keyboard on tetris title / RMW write-back)
 
 `blood check` ok, **27/27 tests**. Committed and pushed as `88bb12c`.
