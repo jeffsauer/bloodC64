@@ -1,0 +1,67 @@
+namespace bloodC64
+
+// zinc64 bin/TestKeyboardWait.hex. Kick Assembler listing, loaded at $C000
+// and started at $C000. It selects keyboard row 1 and spins at $C010 until
+// column bit 5 (the S key) is pressed, then enables IRQs and loops at $C018.
+
+priv fn load_keyboard_wait(mut m: Machine) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read("testdata/TestKeyboardWait.hex")?
+    let text = std.text.from_utf8(bytes)?
+    let lines = text.lines()
+    let n: u64 = 0
+    for line in lines {
+        let t = line.trim()
+        if t.len() == 0 || !t.starts_with(".") { continue }
+        let code = t.split(";")[0].trim()
+        let parts = code.split(" ")
+        let addr: u64 = 0
+        let started = false
+        for part in parts {
+            if part.len() == 0 { continue }
+            if !started {
+                // .c000
+                addr = parse_hex(part[1..part.len()])
+                started = true
+            } else {
+                Machine.inject(mut m, addr.to_u16(), parse_hex(part).to_u8())
+                addr = addr + 1
+                n = n + 1
+            }
+        }
+    }
+    n > 0
+}
+
+priv fn parse_hex(s: str) -> u64 {
+    let v: u64 = 0
+    for c in s.chars() {
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { 0 }
+        v = v * 16 + d.to_u64()
+    }
+    v
+}
+
+test "keyboard wait loops until S" {
+    provide { std.sys.Host } {
+        let basic = std.sys.Fs.read("res/rom/basic.bin")?
+        let kernal = std.sys.Fs.read("res/rom/kernal.bin")?
+        let chargen = std.sys.Fs.read("res/rom/chargen.bin")?
+        let m = Machine.new(model_for(.Pal), basic, kernal, chargen, false)
+        assert load_keyboard_wait(mut m)?
+        assert m.ram[0xc000] == 0x78
+        assert m.ram[0xc018] == 0xf0
+        m.cpu.pc = 0xc000
+        // I/O visible
+        m.ram[1] = 0x37
+        for _ in 0..200 { Machine.step(mut m)? }
+        assert m.cpu.pc >= 0xc010 && m.cpu.pc <= 0xc015
+        Machine.set_key(mut m, 1, 5, true)
+        let reached = false
+        for _ in 0..200 {
+            Machine.step(mut m)?
+            if m.cpu.pc == 0xc018 || m.cpu.pc == 0xc01a { reached = true }
+        }
+        assert reached
+        assert m.cpu.pc == 0xc018 || m.cpu.pc == 0xc01a
+    }
+}

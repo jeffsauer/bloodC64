@@ -23,10 +23,15 @@ pub struct Cia {
     pub irq_mask: u8
     pub irq_pending: u8
     pub base_cycles: u64
+    // VICE ciatimer state bits and PB6/PB7 toggle flops.
+    pub ta_state: u16
+    pub tb_state: u16
+    pub tat: u8
+    pub tbt: u8
 }
 
 pub fn Cia.new() -> Cia {
-    Cia { port_a: 0xff, port_b: 0xff, ddra: 0, ddrb: 0, timer_a: 0xffff, latch_a: 0xffff, timer_b: 0xffff, latch_b: 0xffff, cra: 0, crb: 0, tod_base: 0, tod_alarm: 0, tod_cnt: 0, irq_mask: 0, irq_pending: 0, base_cycles: 0 }
+    Cia { port_a: 0xff, port_b: 0xff, ddra: 0, ddrb: 0, timer_a: 0xffff, latch_a: 0xffff, timer_b: 0xffff, latch_b: 0xffff, cra: 0, crb: 0, tod_base: 0, tod_alarm: 0, tod_cnt: 0, irq_mask: 0, irq_pending: 0, base_cycles: 0, ta_state: 0, tb_state: 0, tat: 0, tbt: 0 }
 }
 
 pub fn Cia.reset(mut cia: Cia) {
@@ -34,57 +39,83 @@ pub fn Cia.reset(mut cia: Cia) {
     cia.timer_a = 0xffff; cia.latch_a = 0xffff; cia.timer_b = 0xffff; cia.latch_b = 0xffff
     cia.cra = 0; cia.crb = 0; cia.tod_base = 0; cia.tod_alarm = 0; cia.tod_cnt = 0
     cia.irq_mask = 0; cia.irq_pending = 0
+    cia.ta_state = 0; cia.tb_state = 0; cia.tat = 0; cia.tbt = 0
 }
 
 pub fn Cia.irq_active(cia: Cia) -> bool { (cia.irq_pending & cia.irq_mask & 0x7f) != 0 }
 
-priv fn timer_tick(mut cia: Cia, counter: u16, latch: u16, started: bool, one_shot: bool, pb_on: bool) -> (u16, bool) {
-    if !started { return (counter, false) }
-    if counter == 0 {
-        if one_shot { return (0, true) }
-        return (latch, true)
+// One phi2 step of a VICE ciatimer (ciatimer.h ciat_update, one cycle).
+// Returns (new counter, new state, underflow?).
+priv fn ciat_step(cnt: u16, latch: u16, state: u16) -> (u16, u16, bool) {
+    // Next-state table, computed rather than stored (VICE ciat_init_table).
+    let i = state.to_u64()
+    let start = 0x001
+    let oneshot = 0x008
+    let fload = 0x010
+    let phi2in = 0x020
+    let step = 0x004
+    let count2 = 0x002
+    let count3 = 0x040
+    let count = 0x800
+    let load1 = 0x080
+    let oneshot0 = 0x100
+    let oneshots = 0x1000
+    let load = 0x200
+    let out = 0x400
+    let tmp = i & (start | oneshot | phi2in)
+    if (i & start) != 0 && (i & phi2in) != 0 { tmp = tmp | count2 }
+    if (i & count2) != 0 || ((i & step) != 0 && (i & start) != 0) { tmp = tmp | count3 }
+    if (i & count3) != 0 { tmp = tmp | count }
+    if (i & fload) != 0 { tmp = tmp | load1 }
+    if (i & load1) != 0 { tmp = tmp | load }
+    if (i & oneshot) != 0 { tmp = tmp | oneshot0 }
+    if (i & oneshot0) != 0 { tmp = tmp | oneshots }
+    let c = cnt
+    if c != 0 && (i & count3) != 0 { c = c - 1 }
+    let t = tmp
+    let under = false
+    if c == 0 && (t & count3) != 0 {
+        t = t | load | out
+        under = true
     }
-    (counter - 1, false)
+    if (t & load) != 0 {
+        c = latch
+        t = t & (count3 ^ 0xffff)
+    }
+    if (t & out) != 0 && (t & (oneshots | oneshot0)) != 0 {
+        t = t & ((start | count2) ^ 0xffff)
+    }
+    (c, t.to_u16(), under)
 }
 
 pub fn Cia.clock(mut cia: Cia) {
-    // Timer A: started by CRA bit 0, PB-on bit 1, one-shot bit 3 (timer B gated by PB).
-    // CRA bit 5 clear: prescaler 256 (count phi2/256), so the timer
-    // decrements only every 256th clock. KERNAL sets CRA=$91 with
-    // latch $00FF, i.e. a 65536-cycle IRQ period (~15 Hz) for the
-    // keyboard scan and cursor blink; counting every cycle made
-    // the IRQ (and cursor) run 256x too fast.
-    // Timer A counts phi2 when CRA bit 5 (INMODE) is clear; bit 5 set
-    // counts CNT pulses, which are not modelled. (The CIA has no
-    // prescaler: the old phi2/256 divider only compensated for the
-    // register map putting the DDR writes into the timer A latch.)
-    let (na, under_a) = timer_tick(mut cia, cia.timer_a, cia.latch_a, (cia.cra & 1) != 0 && (cia.cra & 0x20) == 0, (cia.cra & 8) != 0, false)
+    // Timer A, then Timer B. When CRB bit 6 selects Timer A underflows as
+    // Timer B's input and Timer B is started, an A underflow single-steps B
+    // (VICE ciacore.c ciacore_intta -> ciat_single_step).
+    let (na, sa, under_a) = ciat_step(cia.timer_a, cia.latch_a, cia.ta_state)
     cia.timer_a = na
+    cia.ta_state = sa
     if under_a {
         cia.irq_pending = cia.irq_pending | 0x01
-        if (cia.cra & 8) != 0 { cia.cra = cia.cra & 0xf7 }
+        cia.tat = (cia.tat ^ 1)
     }
-    // Timer B: started by CRB bit 0, one-shot bit 1 (0x02); input =
-    // CPU clock when bit 3 is clear, Timer A underflow when bit 3 is
-    // set. Bit 5 clear: prescaler 256, like timer A.
-    let b_started = (cia.crb & 1) != 0
-    let b_input = if (cia.crb & 8) != 0 { under_a } else { true }
-    if b_started && b_input {
-        let (nb, under_b) = if (cia.crb & 0x20) == 0 || (cia.crb & 8) != 0 {
-            timer_tick(mut cia, cia.timer_b, cia.latch_b, true, (cia.crb & 2) != 0, false)
-        } else { (cia.timer_b, false) }
-        cia.timer_b = nb
-        if under_b {
-            cia.irq_pending = cia.irq_pending | 0x02
-            if (cia.crb & 2) != 0 { cia.crb = cia.crb & 0xfd }
-        }
+    let (nb, sb, under_b) = ciat_step(cia.timer_b, cia.latch_b, cia.tb_state)
+    cia.timer_b = nb
+    cia.tb_state = sb
+    // A Timer A underflow steps Timer B on the following cycle (VICE alarm
+    // order: TB is updated for this clock before ciacore_intta single-steps it).
+    if under_a && (cia.crb & 0x40) != 0 && (cia.crb & 1) != 0 && (cia.tb_state & 1) != 0 {
+        cia.tb_state = cia.tb_state | 0x004
+    }
+    if under_b {
+        cia.irq_pending = cia.irq_pending | 0x02
+        cia.tbt = (cia.tbt ^ 1)
     }
     // TOD: 60 Hz divider (VICE ciacore: 60 Hz, PAL/NTSC difference ignored here).
     cia.tod_cnt = cia.tod_cnt + 1
     if cia.tod_cnt >= 16465 {
         cia.tod_cnt = 0
         let v = ((cia.tod_base.to_u64() + 1) & 0x1fff).to_u16()
-        // BCD-ish: just increment; alarm compare on exact value.
         cia.tod_base = v
         if v == cia.tod_alarm && (cia.irq_mask & 0x10) != 0 { cia.irq_pending = cia.irq_pending | 0x10 }
         else { cia.irq_pending = cia.irq_pending & 0xef }
@@ -94,7 +125,7 @@ pub fn Cia.clock(mut cia: Cia) {
 pub fn Cia.read(mut cia: Cia, addr: u16) -> u8 {
     match addr & 0x0f {
         0 => { let v = cia.port_a | cia.ddra; cia.irq_pending = cia.irq_pending & 0x7f; v }
-        1 => { let v = cia.port_b | cia.ddrb; cia.irq_pending = cia.irq_pending & 0x7f; v }
+        1 => { let v = Cia.port_b_value(cia); cia.irq_pending = cia.irq_pending & 0x7f; v }
         2 => cia.ddra
         3 => cia.ddrb
         4 => (cia.timer_a & 0xff).to_u8()
@@ -116,10 +147,24 @@ pub fn Cia.write(mut cia: Cia, addr: u16, v: u8) {
         1 => { cia.port_b = v }
         2 => { cia.ddra = v }
         3 => { cia.ddrb = v }
-        4 => { cia.latch_a = (cia.latch_a & 0xff00) | v.to_u64().to_u16(); if (cia.cra & 1) != 0 { cia.timer_a = cia.latch_a } }
-        5 => { cia.latch_a = (cia.latch_a & 0xff) | ((v.to_u64() << 8).to_u16()); if (cia.cra & 1) != 0 { cia.timer_a = cia.latch_a } }
-        6 => { cia.latch_b = (cia.latch_b & 0xff00) | v.to_u64().to_u16(); if (cia.crb & 1) != 0 { cia.timer_b = cia.latch_b } }
-        7 => { cia.latch_b = (cia.latch_b & 0xff) | ((v.to_u64() << 8).to_u16()); if (cia.crb & 1) != 0 { cia.timer_b = cia.latch_b } }
+        4 => {
+            cia.latch_a = (cia.latch_a & 0xff00) | v.to_u64().to_u16()
+            // VICE ciat_set_latchlo: the counter low byte follows only during a load.
+            if (cia.ta_state & 0x200) != 0 { cia.timer_a = (cia.timer_a & 0xff00) | v.to_u64().to_u16() }
+        }
+        5 => {
+            cia.latch_a = (cia.latch_a & 0xff) | ((v.to_u64() << 8).to_u16())
+            // VICE ciat_set_latchhi: reload when loading or stopped.
+            if (cia.ta_state & 0x200) != 0 || (cia.ta_state & 1) == 0 { cia.timer_a = cia.latch_a }
+        }
+        6 => {
+            cia.latch_b = (cia.latch_b & 0xff00) | v.to_u64().to_u16()
+            if (cia.tb_state & 0x200) != 0 { cia.timer_b = (cia.timer_b & 0xff00) | v.to_u64().to_u16() }
+        }
+        7 => {
+            cia.latch_b = (cia.latch_b & 0xff) | ((v.to_u64() << 8).to_u16())
+            if (cia.tb_state & 0x200) != 0 || (cia.tb_state & 1) == 0 { cia.timer_b = cia.latch_b }
+        }
         8 => { cia.tod_alarm = (cia.tod_alarm & 0xff00) | v.to_u64().to_u16() }
         0x0d => {
             // CIA ICR write (VICE ciacore.c): bit 7 set = set mask bits,
@@ -127,8 +172,40 @@ pub fn Cia.write(mut cia: Cia, addr: u16, v: u8) {
             if (v & 0x80) != 0 { cia.irq_mask = cia.irq_mask | (v & 0x7f) }
             else { cia.irq_mask = cia.irq_mask & (v ^ 0x7f) }
         }
-        0x0e => { cia.cra = v; if (v & 0x10) != 0 { cia.timer_a = cia.latch_a; } }
-        0x0f => { cia.crb = v; if (v & 0x10) != 0 { cia.timer_b = cia.latch_b } }
+        0x0e => {
+            if (v & 1) != 0 && (cia.cra & 1) == 0 { cia.tat = 1 }
+            // VICE ciat_set_ctrl: control bits, with PHI2IN inverted from CR bit 5.
+            cia.ta_state = (cia.ta_state & (0x039 ^ 0xffff)) & 0xffff
+            cia.ta_state = cia.ta_state | (((v.to_u64() & 0x039) ^ 0x020).to_u16())
+            cia.cra = v & 0xef
+        }
+        0x0f => {
+            if (v & 1) != 0 && (cia.crb & 1) == 0 { cia.tbt = 1 }
+            // Timer B counts Timer A underflows when CRB bit 6 is set; VICE
+            // then forces PHI2IN off by setting bit 5 before ciat_set_ctrl.
+            let ctrl = if (v & 0x40) != 0 { v | 0x20 } else { v }
+            cia.tb_state = (cia.tb_state & (0x039 ^ 0xffff)) & 0xffff
+            cia.tb_state = cia.tb_state | (((ctrl.to_u64() & 0x039) ^ 0x020).to_u16())
+            cia.crb = v & 0xef
+        }
         _ => ()
     }
+}
+
+// Port B value including PB6/PB7 timer outputs (VICE ciacore.c read of CIA_PRB).
+pub fn Cia.port_b_value(cia: Cia) -> u8 {
+    let byte = cia.port_b | (cia.ddrb ^ 0xff)
+    if ((cia.cra | cia.crb) & 0x02) != 0 {
+        if (cia.cra & 0x02) != 0 {
+            let hi = if (cia.cra & 0x04) != 0 { cia.tat != 0 } else { (cia.ta_state & 0x400) != 0 }
+            byte = byte & 0xbf
+            if hi { byte = byte | 0x40 }
+        }
+        if (cia.crb & 0x02) != 0 {
+            let hi = if (cia.crb & 0x04) != 0 { cia.tbt != 0 } else { (cia.tb_state & 0x400) != 0 }
+            byte = byte & 0x7f
+            if hi { byte = byte | 0x80 }
+        }
+    }
+    byte
 }

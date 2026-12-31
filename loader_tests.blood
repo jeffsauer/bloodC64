@@ -119,8 +119,9 @@ test "cia timer underflow sets irq" {
     // ICR bit 7 set enables the selected mask bits (VICE ciacore.c).
     // Writing $01 would clear timer A from the mask, not enable it.
     Cia.write(mut cia, 0xdc0d, 0x81)
-    Cia.clock(mut cia)
-    Cia.clock(mut cia)
+    // VICE ciatimer: starting the timer and loading the latch take a
+    // couple of cycles, so clock until the underflow is visible.
+    for _ in 0..8 { Cia.clock(mut cia) }
     assert Cia.irq_active(cia)
     // Writing $01 clears the timer A mask bit, so the IRQ is no longer asserted.
     Cia.write(mut cia, 0xdc0d, 0x01)

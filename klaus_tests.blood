@@ -1,0 +1,34 @@
+namespace bloodC64
+
+// Klaus Dormann 6502 functional test, from zinc64 bin/6502_functional_test.bin.
+// Loaded at $0400, started at $0400. Success loops at $3463.
+// Slow: about 30 million instructions. Run with: blood test --tag slow
+@tag("slow")
+test "klaus 6502 functional" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("testdata/6502_functional_test.bin")?
+        let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+        m.ram[1] = 0x00
+        for i in 0..data.len() {
+            Machine.inject(mut m, (0x0400 + i).to_u16(), data[i])
+        }
+        m.cpu.pc = 0x0400
+        let prev: u16 = 0xffff
+        let steps: u64 = 0
+        let looped = false
+        while steps < 80000000 {
+            let cpu = m.cpu
+            let _ = Cpu.step(mut cpu, mut m)
+            m.cpu = cpu
+            steps = steps + 1
+            if m.cpu.pc == prev {
+                looped = true
+                break
+            }
+            prev = m.cpu.pc
+            if m.cpu.jam { break }
+        }
+        assert looped
+        assert m.cpu.pc == 0x3463
+    }
+}

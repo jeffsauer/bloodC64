@@ -1,0 +1,116 @@
+namespace bloodC64
+
+// Replay regression ported from zinc64 crates/engine/tests/replay.rs.
+// Each demo is autostarted the way zinc64 does (AutostartMethod::Run):
+// Machine.autostart injects the PRG after cold start and types RUN.
+// After N frames the machine state is hashed: 64K RAM, color RAM,
+// VIC/SID/CIA registers, and the CPU registers.
+//
+// The expected hashes are bloodC64 self-baselines recorded at commit
+// 149043e (plus the CPU/CIA fixes in this working tree). They are not
+// zinc64's hashes: zinc64 hashes a different state (visible RAM, the
+// framebuffer and audio samples) with Rust's DefaultHasher.
+
+@overflow(wrap)
+priv fn mix(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211
+}
+
+@overflow(wrap)
+priv fn mix16(h: u64, v: u16) -> u64 {
+    mix(mix(h, (v & 0xff).to_u8()), ((v >> 8) & 0xff).to_u8())
+}
+
+@overflow(wrap)
+priv fn mix_cia(h: u64, c: Cia) -> u64 {
+    let h = mix(h, c.port_a)
+    let h = mix(h, c.port_b)
+    let h = mix(h, c.ddra)
+    let h = mix(h, c.ddrb)
+    let h = mix16(h, c.timer_a)
+    let h = mix16(h, c.latch_a)
+    let h = mix16(h, c.timer_b)
+    let h = mix16(h, c.latch_b)
+    let h = mix(h, c.cra)
+    let h = mix(h, c.crb)
+    let h = mix16(h, c.tod_base)
+    let h = mix(h, c.irq_mask)
+    mix(h, c.irq_pending)
+}
+
+@overflow(wrap)
+priv fn state_hash(m: Machine) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in m.ram { h = mix(h, b) }
+    for b in m.color { h = mix(h, b) }
+    for i in 0..64 { h = mix(h, m.vic.regs[i]) }
+    for i in 0..32 { h = mix(h, m.sid.regs[i]) }
+    let h = mix_cia(h, m.cia1)
+    let h = mix_cia(h, m.cia2)
+    let h = mix(h, m.cpu.a)
+    let h = mix(h, m.cpu.x)
+    let h = mix(h, m.cpu.y)
+    let h = mix(h, m.cpu.sp)
+    let h = mix(h, m.cpu.p)
+    mix16(h, m.cpu.pc)
+}
+
+priv fn replay(path: str, frames: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed } {
+    let basic = std.sys.Fs.read("res/rom/basic.bin")?
+    let kernal = std.sys.Fs.read("res/rom/kernal.bin")?
+    let chargen = std.sys.Fs.read("res/rom/chargen.bin")?
+    let prg = std.sys.Fs.read(path)?
+    let m = Machine.new(model_for(.Pal), basic, kernal, chargen, false)
+    Machine.autostart(mut m, prg)?
+    for _ in 0..frames { Machine.run_frame(mut m)? }
+    state_hash(m)
+}
+
+test "replay MusicIrq" {
+    provide { std.sys.Host } {
+        let h = replay("testdata/MusicIrq.prg", 400)?
+        assert h == 13534223958376574739
+    }
+}
+test "replay Scroll" {
+    provide { std.sys.Host } {
+        let h = replay("testdata/Scroll.prg", 400)?
+        assert h == 14341393860673420517
+    }
+}
+test "replay SimpleSplits" {
+    provide { std.sys.Host } {
+        let h = replay("testdata/SimpleSplits.prg", 400)?
+        assert h == 14005682820484142817
+    }
+}
+test "replay SineAndGraphics" {
+    provide { std.sys.Host } {
+        let h = replay("testdata/SineAndGraphics.prg", 400)?
+        assert h == 9130102721111667023
+    }
+}
+test "replay KoalaShower" {
+    provide { std.sys.Host } {
+        let h = replay("testdata/KoalaShower.prg", 400)?
+        assert h == 8080428832338577857
+    }
+}
+test "replay FloydSteinberg" {
+    provide { std.sys.Host } {
+        let h = replay("testdata/FloydSteinberg.prg", 400)?
+        assert h == 17891010916058483942
+    }
+}
+test "replay Message" {
+    provide { std.sys.Host } {
+        let h = replay("testdata/Message.prg", 400)?
+        assert h == 2255930503004697584
+    }
+}
+test "replay SID_Player" {
+    provide { std.sys.Host } {
+        let h = replay("testdata/SID_Player.prg", 400)?
+        assert h == 6392250027594815395
+    }
+}

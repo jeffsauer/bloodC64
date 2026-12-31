@@ -39,6 +39,9 @@ pub struct Machine {
     pub joy1: u8
     pub sid_samples: Vec<i16>
     pub warp: bool
+    // CIA writes are applied after the instruction's cycles, because a
+    // store lands on the last cycle (VICE writes at the store cycle).
+    pub cia_writes: Vec<(u16, u8)>
 }
 
 pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>, move chargen: Vec<u8>, sid_8580: bool) -> Machine {
@@ -51,7 +54,7 @@ pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>,
         vic, sid: Sid.new(sid_8580, model_for(standard).cpu_freq, 48000u64), cia1: Cia.new(), cia2: Cia.new(),
         model: model_for(standard), cpu: Cpu.new(), cycles: 0, irq_line: false, nmi_line: false, nmi_pending: false,
         keyboard: [false; 64], queue: Vec.new(), queue_delay: 0, pending_prg: Vec.new(), pending_delay: 0, tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
-        drive: Vec.new(), drive_name: "", joy1: 0x1f, sid_samples: Vec.new(), warp: false
+        drive: Vec.new(), drive_name: "", joy1: 0x1f, sid_samples: Vec.new(), warp: false, cia_writes: Vec.new()
     }
     Machine.reset(mut m)
     m
@@ -84,7 +87,7 @@ priv fn io_read(mut m: Machine, addr: u16) -> u8 {
     if addr >= 0xd000 && addr <= 0xd02f { Vic.read(m.vic, addr) }
     else if addr >= 0xd400 && addr <= 0xd41f { Sid.read(m.sid, addr) }
     else if addr >= 0xd800 && addr <= 0xdbff { m.color[(addr - 0xd800).to_u64() & 0x3ff] }
-    else if addr >= 0xdc00 && addr <= 0xdc0f {
+    else if addr >= 0xdc00 && addr <= 0xdcff {
         let v = Cia.read(mut m.cia1, addr)
         if addr == 0xdc00 {
             // Port A: columns selected by port B low bits (VICE
@@ -116,10 +119,13 @@ priv fn io_read(mut m: Machine, addr: u16) -> u8 {
                     }
                 }
             }
-            result | (m.cia1.port_b & m.cia1.ddrb)
+            let base = result | (m.cia1.port_b & m.cia1.ddrb)
+            let pins = Cia.port_b_value(m.cia1)
+            let with_ta = if (m.cia1.cra & 0x02) != 0 { (base & 0xbf) | (pins & 0x40) } else { base }
+            if (m.cia1.crb & 0x02) != 0 { (with_ta & 0x7f) | (pins & 0x80) } else { with_ta }
         } else { v }
     }
-    else if addr >= 0xdd00 && addr <= 0xdd0f { Cia.read(mut m.cia2, addr) }
+    else if addr >= 0xdd00 && addr <= 0xddff { Cia.read(mut m.cia2, addr) }
     else { 0xff }
 }
 
@@ -127,8 +133,7 @@ priv fn io_write(mut m: Machine, addr: u16, v: u8) {
     if addr >= 0xd000 && addr <= 0xd02f { Vic.write(mut m.vic, addr, v) }
     else if addr >= 0xd400 && addr <= 0xd41f { Sid.write(mut m.sid, addr, v) }
     else if addr >= 0xd800 && addr <= 0xdbff { m.color[(addr - 0xd800).to_u64() & 0x3ff] = v & 0x0f }
-    else if addr >= 0xdc00 && addr <= 0xdc0f { Cia.write(mut m.cia1, addr, v) }
-    else if addr >= 0xdd00 && addr <= 0xdd0f { Cia.write(mut m.cia2, addr, v) }
+    else if addr >= 0xdc00 && addr <= 0xddff { m.cia_writes.push((addr, v)) }
 }
 
 pub fn Machine.read(mut m: Machine, addr: u16) -> u8 {
@@ -236,6 +241,13 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
         Sid.clock(mut m.sid)
         Vic.tick(mut m, 1)
         m.cycles = m.cycles + 1
+    }
+    for w in m.cia_writes {
+        if w.0 <= 0xdcff { Cia.write(mut m.cia1, w.0, w.1) }
+        else { Cia.write(mut m.cia2, w.0, w.1) }
+    }
+    m.cia_writes.clear()
+    for _ in 0..cycles {
         // SID samples are produced by the resampler inside Sid.clock;
         // drain them here.
         let samples = Sid.take_samples(mut m.sid)

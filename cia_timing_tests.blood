@@ -1,0 +1,35 @@
+namespace bloodC64
+
+// Port of zinc64 crates/engine/tests/cia_timing.rs (GPL-3.0-or-later).
+// Cycle-by-cycle Timer B reads after control-register writes.
+
+priv fn cia_tb_case(first: u8, second: u8, reload_lo: bool, e0: u8, e1: u8, e2: u8, e3: u8) -> bool {
+    let cia = Cia.new()
+    Cia.write(mut cia, 6, 0x09)
+    Cia.write(mut cia, 7, 0x00)
+    Cia.clock(mut cia)
+    Cia.clock(mut cia)
+    if reload_lo { Cia.write(mut cia, 6, 0x0a) }
+    for _ in 0..3 { Cia.clock(mut cia) }
+    Cia.write(mut cia, 0x0f, first)
+    Cia.clock(mut cia)
+    for _ in 0..3 { Cia.clock(mut cia) }
+    Cia.write(mut cia, 0x0f, second)
+    Cia.clock(mut cia)
+    let r0 = Cia.read(mut cia, 6)
+    Cia.clock(mut cia)
+    let r1 = Cia.read(mut cia, 6)
+    Cia.clock(mut cia)
+    let r2 = Cia.read(mut cia, 6)
+    Cia.clock(mut cia)
+    let r3 = Cia.read(mut cia, 6)
+    Cia.clock(mut cia)
+    r0 == e0 && r1 == e1 && r2 == e2 && r3 == e3
+}
+
+test "cia1_tb123_00_01" { assert cia_tb_case(0x00, 0x01, false, 0x09, 0x09, 0x08, 0x07) }
+test "cia1_tb123_00_10" { assert cia_tb_case(0x00, 0x10, true, 0x09, 0x0a, 0x0a, 0x0a) }
+test "cia1_tb123_00_11" { assert cia_tb_case(0x00, 0x11, true, 0x09, 0x0a, 0x0a, 0x09) }
+test "cia1_tb123_01_11" { assert cia_tb_case(0x01, 0x11, true, 0x06, 0x0a, 0x0a, 0x09) }
+test "cia1_tb123_01_10" { assert cia_tb_case(0x01, 0x10, true, 0x06, 0x0a, 0x0a, 0x0a) }
+test "cia1_tb123_01_00" { assert cia_tb_case(0x01, 0x00, true, 0x06, 0x05, 0x05, 0x05) }

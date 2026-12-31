@@ -1,0 +1,21 @@
+# Test data
+
+Files copied for the bloodC64 test suite. Nothing here is built output.
+
+| File | Source | License |
+| --- | --- | --- |
+| cia1tab.prg, cia1tab.asm | zinc64 `data/` (program_cia1tab) | zinc64 is GPL-3.0-or-later. The assembly is a Kick Assembler CIA timer example shipped with zinc64. |
+| 6502_functional_test.bin | zinc64 `bin/6502_functional_test.bin`, originally Klaus Dormann, https://github.com/Klaus2m5/6502_65C02_functional_tests | GPL-3.0 (Klaus2m5). Redistributed by zinc64 under GPL-3.0-or-later. |
+| Scroll.prg | zinc64 `bin/Scroll.prg` | Kick Assembler example, included in zinc64. zinc64 itself is GPL-3.0-or-later. The demo's own copyright stays with its Kick Assembler author. |
+| SimpleSplits.prg | zinc64 `bin/SimpleSplits.prg` | Same as Scroll.prg. |
+| SineAndGraphics.prg | zinc64 `bin/SineAndGraphics.prg` | Same as Scroll.prg. |
+| KoalaShower.prg | zinc64 `bin/KoalaShower.prg` | Same as Scroll.prg. |
+| FloydSteinberg.prg | zinc64 `bin/FloydSteinberg.prg` | Same as Scroll.prg. |
+| Message.prg | zinc64 `bin/Message.prg` | Same as Scroll.prg. |
+| MusicIrq.prg | zinc64 `bin/MusicIrq.prg` | Same as Scroll.prg. |
+| SID_Player.prg | zinc64 `bin/SID_Player.prg` | Same as Scroll.prg. |
+| TestKeyboardWait.hex | zinc64 `bin/TestKeyboardWait.hex` | Kick Assembler listing included in zinc64. Same note as the demos. |
+
+zinc64: https://github.com/binaryfields/zinc64 (Sebastian Jastrzebski), LICENSE is the GNU GPL version 3, and Cargo.toml says GPL-3.0-or-later.
+
+Replay hashes in replay_tests.blood are bloodC64 self-baselines, not zinc64 hashes.

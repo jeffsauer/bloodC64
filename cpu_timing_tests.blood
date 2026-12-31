@@ -1,0 +1,104 @@
+namespace bloodC64
+
+// Port of zinc64 crates/engine/tests/cpu_timing.rs opcode_timing.
+// zinc64 leaves illegal opcodes as 0 (not checked). Those entries below
+// are the NMOS/VICE cycle counts, which bloodC64 follows.
+// Page-cross cases are checked separately.
+
+priv fn timing_setup(opcode: u8) -> Machine {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    Machine.inject(mut m, 0x1000, opcode)
+    Machine.inject(mut m, 0x1001, 0x00)
+    Machine.inject(mut m, 0x2000, 0x00)
+    Machine.inject(mut m, 0x2001, 0x10)
+    Machine.inject(mut m, 0x2100, 0x00)
+    Machine.inject(mut m, 0x2101, 0x10)
+    if opcode != 0x20 { Machine.inject(mut m, 0x1002, 0x20) } else { Machine.inject(mut m, 0x1002, 0x21) }
+    if opcode == 0x60 { Machine.inject(mut m, 0x0101, 0x00); Machine.inject(mut m, 0x0102, 0x10) }
+    if opcode == 0x40 { Machine.inject(mut m, 0x0101, 0x00); Machine.inject(mut m, 0x0102, 0x01); Machine.inject(mut m, 0x0103, 0x10) }
+    m.cpu.pc = 0x1000
+    m
+}
+
+test "opcode_timing" {
+    let expect: [u64; 256] = [7, 6, 2, 8, 3, 3, 5, 5, 3, 2, 2, 2, 4, 4, 6, 6, 3, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, 6, 6, 2, 8, 3, 3, 5, 5, 4, 2, 2, 2, 4, 4, 6, 6, 2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, 6, 6, 2, 8, 3, 3, 5, 5, 3, 2, 2, 2, 3, 4, 6, 6, 3, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, 6, 6, 2, 8, 3, 3, 5, 5, 4, 2, 2, 2, 5, 4, 6, 6, 2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, 2, 6, 2, 6, 3, 3, 3, 3, 2, 2, 2, 2, 4, 4, 4, 4, 3, 6, 2, 6, 4, 4, 4, 4, 2, 5, 2, 5, 5, 5, 5, 5, 2, 6, 2, 6, 3, 3, 3, 3, 2, 2, 2, 2, 4, 4, 4, 4, 2, 5, 2, 5, 4, 4, 4, 4, 2, 4, 2, 4, 4, 4, 4, 4, 2, 6, 2, 8, 3, 3, 5, 5, 2, 2, 2, 2, 4, 4, 6, 6, 3, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, 2, 6, 2, 8, 3, 3, 5, 5, 2, 2, 2, 2, 4, 4, 6, 6, 2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7]
+    for opcode in 0..256 {
+        let m = timing_setup(opcode.to_u8())
+        let cpu = m.cpu
+        let c = Cpu.step(mut cpu, mut m)
+        assert c == expect[opcode]
+    }
+}
+
+priv fn step_cycles(mut m: Machine) -> u64 {
+    let cpu = m.cpu
+    let c = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    c
+}
+
+test "opcode_timing page cross" {
+    // Indexed reads add 1 on a page cross. Stores and RMW do not.
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    // LDA $20FF,X with X=1 crosses to $2100: 5 cycles. X=0: 4.
+    Machine.inject(mut m, 0x1000, 0xbd)
+    Machine.inject(mut m, 0x1001, 0xff)
+    Machine.inject(mut m, 0x1002, 0x20)
+    m.cpu.pc = 0x1000
+    m.cpu.x = 0
+    assert step_cycles(mut m) == 4
+    m.cpu.pc = 0x1000
+    m.cpu.x = 1
+    assert step_cycles(mut m) == 5
+
+    // LDA $20FF,Y page cross
+    Machine.inject(mut m, 0x1000, 0xb9)
+    m.cpu.pc = 0x1000
+    m.cpu.y = 1
+    assert step_cycles(mut m) == 5
+
+    // STA $20FF,X stays 5 even on page cross
+    Machine.inject(mut m, 0x1000, 0x9d)
+    m.cpu.pc = 0x1000
+    m.cpu.x = 1
+    assert step_cycles(mut m) == 5
+
+    // INC $20FF,X stays 7
+    Machine.inject(mut m, 0x1000, 0xfe)
+    m.cpu.pc = 0x1000
+    m.cpu.x = 1
+    assert step_cycles(mut m) == 7
+
+    // LDA ($10),Y with pointer $20FF, Y=1 crosses: 6. Y=0: 5.
+    Machine.inject(mut m, 0x1000, 0xb1)
+    Machine.inject(mut m, 0x1001, 0x10)
+    Machine.inject(mut m, 0x0010, 0xff)
+    Machine.inject(mut m, 0x0011, 0x20)
+    m.cpu.pc = 0x1000
+    m.cpu.y = 0
+    assert step_cycles(mut m) == 5
+    m.cpu.pc = 0x1000
+    m.cpu.y = 1
+    assert step_cycles(mut m) == 6
+
+    // BEQ taken across a page: place branch at $10FD so target crosses.
+    // BEQ +2 from $10FD: operand at $10FE, next pc $10FF, +2 = $1101 crosses.
+    Machine.inject(mut m, 0x10fd, 0xf0)
+    Machine.inject(mut m, 0x10fe, 0x02)
+    m.cpu.pc = 0x10fd
+    Cpu.set_flag(mut m.cpu, 2, true)
+    assert step_cycles(mut m) == 4
+
+    // BEQ not taken: 2
+    m.cpu.pc = 0x10fd
+    Cpu.set_flag(mut m.cpu, 2, false)
+    assert step_cycles(mut m) == 2
+
+    // NOP abs,X $1C page cross: 5
+    Machine.inject(mut m, 0x1000, 0x1c)
+    Machine.inject(mut m, 0x1001, 0xff)
+    Machine.inject(mut m, 0x1002, 0x20)
+    m.cpu.pc = 0x1000
+    m.cpu.x = 1
+    assert step_cycles(mut m) == 5
+}
