@@ -111,6 +111,9 @@ priv fn op_asl_mem(mut cpu: Cpu, mut m: Machine, addr: u16) {
     let v = Machine.read(mut m, addr)
     Cpu.set_flag(mut cpu, 0x01, (v & 0x80) != 0)
     let r = (v.to_u64() << 1).to_u8()
+    // NMOS RMW: the unmodified value is written back before the result
+    // (VICE 6510core.c INC/ASL/... STORE twice). INC $D019 relies on it.
+    Machine.write(mut m, addr, v)
     Machine.write(mut m, addr, r)
     set_nz(mut cpu, r)
 }
@@ -118,6 +121,7 @@ priv fn op_lsr_mem(mut cpu: Cpu, mut m: Machine, addr: u16) {
     let v = Machine.read(mut m, addr)
     Cpu.set_flag(mut cpu, 0x01, (v & 1) != 0)
     let r = v >> 1
+    Machine.write(mut m, addr, v)
     Machine.write(mut m, addr, r)
     set_nz(mut cpu, r)
 }
@@ -126,6 +130,7 @@ priv fn op_rol_mem(mut cpu: Cpu, mut m: Machine, addr: u16) {
     let carry = if Cpu.get_flag(cpu, 1) { 1 } else { 0 }
     Cpu.set_flag(mut cpu, 0x01, (v & 0x80) != 0)
     let r = (v.to_u64() << 1).to_u8() | carry
+    Machine.write(mut m, addr, v)
     Machine.write(mut m, addr, r)
     set_nz(mut cpu, r)
 }
@@ -134,6 +139,7 @@ priv fn op_ror_mem(mut cpu: Cpu, mut m: Machine, addr: u16) {
     let carry = if Cpu.get_flag(cpu, 1) { 0x80 } else { 0 }
     Cpu.set_flag(mut cpu, 0x01, (v & 1) != 0)
     let r = v >> 1 | carry
+    Machine.write(mut m, addr, v)
     Machine.write(mut m, addr, r)
     set_nz(mut cpu, r)
 }
@@ -238,11 +244,11 @@ pub fn Cpu.step(mut cpu: Cpu, mut m: Machine) -> u64 {
         0x88 => { cpu.y = (cpu.y.to_u64() + 255).to_u8(); set_nz(mut cpu, cpu.y); cycles = 2 }
         0xE6 | 0xF6 | 0xEE | 0xFE => {
             let (addr, _) = match op { 0xE6 => addr_zp(mut cpu, mut m), 0xF6 => addr_zpx(mut cpu, mut m), 0xEE => addr_abs(mut cpu, mut m), _ => addr_abx(mut cpu, mut m) }
-            let v = (Machine.read(mut m, addr).to_u64() + 1).to_u8(); Machine.write(mut m, addr, v); set_nz(mut cpu, v); cycles = if op == 0xE6 || op == 0xF6 { 5 } else { 6 }
+            let o = Machine.read(mut m, addr); let v = (o.to_u64() + 1).to_u8(); Machine.write(mut m, addr, o); Machine.write(mut m, addr, v); set_nz(mut cpu, v); cycles = if op == 0xE6 || op == 0xF6 { 5 } else { 6 }
         }
         0xC6 | 0xD6 | 0xCE | 0xDE => {
             let (addr, _) = match op { 0xC6 => addr_zp(mut cpu, mut m), 0xD6 => addr_zpx(mut cpu, mut m), 0xCE => addr_abs(mut cpu, mut m), _ => addr_abx(mut cpu, mut m) }
-            let v = (Machine.read(mut m, addr).to_u64() + 255).to_u8(); Machine.write(mut m, addr, v); set_nz(mut cpu, v); cycles = if op == 0xC6 || op == 0xD6 { 5 } else { 6 }
+            let o = Machine.read(mut m, addr); let v = (o.to_u64() + 255).to_u8(); Machine.write(mut m, addr, o); Machine.write(mut m, addr, v); set_nz(mut cpu, v); cycles = if op == 0xC6 || op == 0xD6 { 5 } else { 6 }
         }
         0x4C => { cpu.pc = fetch16(mut cpu, mut m); cycles = 3 }
         0x6C => { cpu.pc = addr_ind(mut cpu, mut m).0; cycles = 5 }
@@ -286,27 +292,27 @@ pub fn Cpu.step(mut cpu: Cpu, mut m: Machine) -> u64 {
         }
         0xC7 | 0xD7 | 0xCF | 0xDF | 0xC3 | 0xD3 => {
             let (addr, _) = match op { 0xC7 => addr_zp(mut cpu, mut m), 0xD7 => addr_zpx(mut cpu, mut m), 0xCF => addr_abs(mut cpu, mut m), 0xDF => addr_abx(mut cpu, mut m), 0xC3 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            let v = Machine.read(mut m, addr); let r = v - 1; Machine.write(mut m, addr, r); op_sbc(mut cpu, mut m, addr); cycles = if op == 0xC7 || op == 0xD7 || op == 0xC3 { 5 } else { 6 }
+            let v = Machine.read(mut m, addr); let r = v - 1; Machine.write(mut m, addr, v); Machine.write(mut m, addr, r); op_sbc(mut cpu, mut m, addr); cycles = if op == 0xC7 || op == 0xD7 || op == 0xC3 { 5 } else { 6 }
         }
         0xE7 | 0xF7 | 0xEF | 0xFF => {
             let (addr, _) = match op { 0xE7 => addr_zp(mut cpu, mut m), 0xF7 => addr_zpx(mut cpu, mut m), 0xEF => addr_abs(mut cpu, mut m), _ => addr_abx(mut cpu, mut m) }
-            let v = Machine.read(mut m, addr); let r = v + 1; Machine.write(mut m, addr, r); op_adc(mut cpu, mut m, addr); cycles = if op == 0xE7 || op == 0xF7 { 5 } else { 6 }
+            let v = Machine.read(mut m, addr); let r = v + 1; Machine.write(mut m, addr, v); Machine.write(mut m, addr, r); op_adc(mut cpu, mut m, addr); cycles = if op == 0xE7 || op == 0xF7 { 5 } else { 6 }
         }
         0x07 | 0x17 | 0x0F | 0x1F | 0x03 | 0x13 => {
             let (addr, _) = match op { 0x07 => addr_zp(mut cpu, mut m), 0x17 => addr_zpx(mut cpu, mut m), 0x0F => addr_abs(mut cpu, mut m), 0x1F => addr_abx(mut cpu, mut m), 0x03 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            let v = Machine.read(mut m, addr); Cpu.set_flag(mut cpu, 1, (v & 0x80) != 0); let r = (v.to_u64() << 1).to_u8() | 1; Machine.write(mut m, addr, r); set_nz(mut cpu, r); cycles = if op == 0x07 || op == 0x17 || op == 0x03 { 5 } else { 6 }
+            let v = Machine.read(mut m, addr); Cpu.set_flag(mut cpu, 1, (v & 0x80) != 0); let r = (v.to_u64() << 1).to_u8() | 1; Machine.write(mut m, addr, v); Machine.write(mut m, addr, r); set_nz(mut cpu, r); cycles = if op == 0x07 || op == 0x17 || op == 0x03 { 5 } else { 6 }
         }
         0x47 | 0x57 | 0x4F | 0x5F | 0x43 | 0x53 => {
             let (addr, _) = match op { 0x47 => addr_zp(mut cpu, mut m), 0x57 => addr_zpx(mut cpu, mut m), 0x4F => addr_abs(mut cpu, mut m), 0x5F => addr_abx(mut cpu, mut m), 0x43 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            let v = Machine.read(mut m, addr); Cpu.set_flag(mut cpu, 1, (v & 1) != 0); let r = (v >> 1) | 0x80; Machine.write(mut m, addr, r); set_nz(mut cpu, r); cycles = if op == 0x47 || op == 0x57 || op == 0x43 { 5 } else { 6 }
+            let v = Machine.read(mut m, addr); Cpu.set_flag(mut cpu, 1, (v & 1) != 0); let r = (v >> 1) | 0x80; Machine.write(mut m, addr, v); Machine.write(mut m, addr, r); set_nz(mut cpu, r); cycles = if op == 0x47 || op == 0x57 || op == 0x43 { 5 } else { 6 }
         }
         0x27 | 0x37 | 0x2F | 0x3F | 0x23 | 0x33 => {
             let (addr, _) = match op { 0x27 => addr_zp(mut cpu, mut m), 0x37 => addr_zpx(mut cpu, mut m), 0x2F => addr_abs(mut cpu, mut m), 0x3F => addr_abx(mut cpu, mut m), 0x23 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            let v = Machine.read(mut m, addr); let c: u8 = if Cpu.get_flag(cpu, 1) { 1 } else { 0 }; Cpu.set_flag(mut cpu, 1, (v & 0x80) != 0); let r = (v.to_u64() << 1).to_u8() | c; Machine.write(mut m, addr, r); set_nz(mut cpu, r); cycles = if op == 0x27 || op == 0x37 || op == 0x23 { 5 } else { 6 }
+            let v = Machine.read(mut m, addr); let c: u8 = if Cpu.get_flag(cpu, 1) { 1 } else { 0 }; Cpu.set_flag(mut cpu, 1, (v & 0x80) != 0); let r = (v.to_u64() << 1).to_u8() | c; Machine.write(mut m, addr, v); Machine.write(mut m, addr, r); set_nz(mut cpu, r); cycles = if op == 0x27 || op == 0x37 || op == 0x23 { 5 } else { 6 }
         }
         0x67 | 0x77 | 0x6F | 0x7F | 0x63 | 0x73 => {
             let (addr, _) = match op { 0x67 => addr_zp(mut cpu, mut m), 0x77 => addr_zpx(mut cpu, mut m), 0x6F => addr_abs(mut cpu, mut m), 0x7F => addr_abx(mut cpu, mut m), 0x63 => addr_izx(mut cpu, mut m), _ => addr_izy(mut cpu, mut m) }
-            let v = Machine.read(mut m, addr); let c = if Cpu.get_flag(cpu, 1) { 0x80 } else { 0 }; Cpu.set_flag(mut cpu, 1, (v & 1) != 0); let r = (v >> 1) | c; Machine.write(mut m, addr, r); set_nz(mut cpu, r); cycles = if op == 0x67 || op == 0x77 || op == 0x63 { 5 } else { 6 }
+            let v = Machine.read(mut m, addr); let c = if Cpu.get_flag(cpu, 1) { 0x80 } else { 0 }; Cpu.set_flag(mut cpu, 1, (v & 1) != 0); let r = (v >> 1) | c; Machine.write(mut m, addr, v); Machine.write(mut m, addr, r); set_nz(mut cpu, r); cycles = if op == 0x67 || op == 0x77 || op == 0x63 { 5 } else { 6 }
         }
         0x0B | 0x2B => { let v = fetch8(mut cpu, mut m); cpu.a = cpu.a & v; Cpu.set_flag(mut cpu, 1, (cpu.a & 0x80) != 0); set_nz(mut cpu, cpu.a); cycles = 2 }
         0x4B => { let v = fetch8(mut cpu, mut m); cpu.a = cpu.a & v; Cpu.set_flag(mut cpu, 1, (cpu.a & 1) != 0); cpu.a = cpu.a >> 1; set_nz(mut cpu, cpu.a); cycles = 2 }

@@ -62,3 +62,22 @@ test "cpu inc dec and asl" {
     assert m.ram[0x20] == 0x80
     assert Cpu.get_flag(m.cpu, 0x80)
 }
+
+// NMOS read-modify-write writes the original value back before the
+// result. Tetris acks its raster IRQ with INC $D019: the dummy write
+// carries bit 0 = 1 and clears the flag; the incremented value has
+// bit 0 = 0 and would leave it pending, so the IRQ re-entered right
+// after RTI and the title never polled $DC01.
+test "inc d019 acknowledges raster irq (rmw dummy write)" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    Machine.inject(mut m, 0x0001, 0x37)
+    Machine.inject(mut m, 0x0200, 0xee)
+    Machine.inject(mut m, 0x0201, 0x19)
+    Machine.inject(mut m, 0x0202, 0xd0)
+    m.cpu.pc = 0x0200
+    m.vic.irq_pending = 1
+    let cpu = m.cpu
+    let _ = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    assert (m.vic.irq_pending & 1) == 0
+}
