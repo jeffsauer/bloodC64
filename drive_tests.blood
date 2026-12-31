@@ -1,0 +1,214 @@
+namespace bloodC64
+
+// Unit & integration tests for 1541 drive emulation:
+// 6522 VIA timers/IFR/CA1, IEC wired-AND + ATNA XOR, GCR codec,
+// D64->GCR checksums/error-info, and full C64+1541 LOAD"$",8 directory load.
+
+test "via t1 one-shot continuous t2 and ifr" {
+    let v = Via.new()
+    // Enable T1 (0x40) and T2 (0x20) interrupts in IER.
+    Via.write(mut v, 14, 0x80 | 0x40 | 0x20)
+    assert Via.read(mut v, 14, 0xff, 0xff) == (0x80 | 0x60)
+
+    // One-shot T1 with latch = 10 -> fires after 12 cycles (latch + 2).
+    Via.write(mut v, 11, 0x00) // ACR = one-shot
+    Via.write(mut v, 4, 10)    // T1LL = 10
+    Via.write(mut v, 5, 0)     // T1CH = 0 (starts T1)
+    Via.clock(mut v, 11)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x40) == 0
+    assert !Via.irq_active(v)
+    Via.clock(mut v, 1)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0xc0) == 0xc0
+    assert Via.irq_active(v)
+
+    // Reading T1CL clears IFR bit 6.
+    let _ = Via.read(mut v, 4, 0xff, 0xff)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x40) == 0
+    assert !Via.irq_active(v)
+
+    // One-shot does not fire a second time on wrap.
+    Via.clock(mut v, 20)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x40) == 0
+
+    // Continuous T1 (ACR bit 6 = 1) reloads and fires repeatedly.
+    Via.write(mut v, 11, 0x40)
+    Via.write(mut v, 4, 8)
+    Via.write(mut v, 5, 0)
+    Via.clock(mut v, 10)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x40) == 0x40
+    let _ = Via.read(mut v, 4, 0xff, 0xff)
+    Via.clock(mut v, 10)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x40) == 0x40
+    Via.write(mut v, 13, 0x40) // write 1 to clear IFR bit 6
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x40) == 0
+
+    // Timer 2 one-shot.
+    Via.write(mut v, 8, 5)
+    Via.write(mut v, 9, 0)
+    Via.clock(mut v, 6)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x20) == 0
+    Via.clock(mut v, 1)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x20) == 0x20
+    let _ = Via.read(mut v, 8, 0xff, 0xff)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x20) == 0
+
+    // CA1 rising-edge interrupt (PCR bit 0 = 1).
+    Via.write(mut v, 14, 0x80 | 0x02)
+    Via.write(mut v, 12, 0x01)
+    Via.set_ca1(mut v, false)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x02) == 0
+    Via.set_ca1(mut v, true)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x02) == 0x02
+    assert Via.irq_active(v)
+    // Reading PRA clears CA1 IFR.
+    let _ = Via.read(mut v, 1, 0xff, 0xff)
+    assert (Via.read(mut v, 13, 0xff, 0xff) & 0x02) == 0
+}
+
+test "iec bus wired-and and atna xor logic" {
+    let d = Drive1541.new(985248)
+    d.enabled = true
+    let c2 = Cia.new()
+    // C64 CIA2: PA3=ATN_OUT, PA4=CLK_OUT, PA5=DATA_OUT as outputs (1 = pull low).
+    c2.ddra = 0x3f
+    c2.port_a = 0x03 // all IEC lines released (0 -> high on bus)
+    // Drive VIA1: PB1=DATA_OUT, PB3=CLK_OUT, PB4=ATNA as outputs ($1A), all 0 (released).
+    Via.write(mut d.via1, 2, 0x1a)
+    Via.write(mut d.via1, 0, 0x00)
+    Drive1541.iec_from_cia2(mut d, c2)
+    Drive1541.iec_from_via1(mut d)
+
+    // Both released -> C64 reads CLK=1 (0x40), DATA=1 (0x80).
+    let pa = Drive1541.cia2_read_pa(d, c2)
+    assert (pa & 0xc0) == 0xc0
+
+    // Drive pulls CLK low (VIA1 PB3 = 1) -> C64 sees CLK=0 (bit 6 clear), DATA=1.
+    Via.write(mut d.via1, 0, 0x08)
+    Drive1541.iec_from_via1(mut d)
+    assert (Drive1541.cia2_read_pa(d, c2) & 0xc0) == 0x80
+
+    // Release drive CLK, drive pulls DATA low (VIA1 PB1 = 1) -> C64 sees DATA=0, CLK=1.
+    Via.write(mut d.via1, 0, 0x02)
+    Drive1541.iec_from_via1(mut d)
+    assert (Drive1541.cia2_read_pa(d, c2) & 0xc0) == 0x40
+
+    // Release drive DATA; C64 asserts ATN (CIA2 PA3 = 1) -> ATNA XOR (ATNA=0 != ATN=1)
+    // automatically pulls DATA low on the bus AND triggers VIA1 CA1 rising edge!
+    Via.write(mut d.via1, 12, 0x01) // CA1 positive edge
+    Via.write(mut d.via1, 0, 0x00)
+    Drive1541.iec_from_via1(mut d)
+    c2.port_a = 0x03 | 0x08 // ATN asserted
+    Drive1541.iec_from_cia2(mut d, c2)
+    assert (d.via1.ifr & 0x02) == 0x02 // CA1 triggered
+    assert (Drive1541.cia2_read_pa(d, c2) & 0x80) == 0x00 // DATA pulled low by ATNA!
+
+    // Drive acknowledges ATN by setting ATNA (PB4 = 1) -> DATA releases!
+    Via.write(mut d.via1, 0, 0x10)
+    Drive1541.iec_from_via1(mut d)
+    assert (Drive1541.cia2_read_pa(d, c2) & 0x80) == 0x80
+}
+
+test "gcr sector encode decode round-trip" {
+    let raw = Vec.new<u8>()
+    for i in 0..256 {
+        raw.push(((i * 37 + 13) & 0xff).to_u8())
+    }
+    let gcr = Vec.new<u8>()
+    gcr_encode_sector(raw, 0, 18, 1, 0x31, 0x32, 1, 19, mut gcr)
+    let (ok, trk, sec, id1, id2, dec) = gcr_decode_sector(gcr)
+    assert ok
+    assert trk == 18
+    assert sec == 1
+    assert id1 == 0x31
+    assert id2 == 0x32
+    assert dec.len() == 256
+    for i in 0..256 {
+        assert dec[i] == raw[i]
+    }
+
+    // Error code 9 (header checksum error) must fail header checksum verification.
+    let bad_hdr = Vec.new<u8>()
+    gcr_encode_sector(raw, 0, 18, 1, 0x31, 0x32, 9, 19, mut bad_hdr)
+    let (ok_h, _, _, _, _, _) = gcr_decode_sector(bad_hdr)
+    assert !ok_h
+
+    // Error code 5 (data checksum error) must fail data checksum verification.
+    let bad_dat = Vec.new<u8>()
+    gcr_encode_sector(raw, 0, 18, 1, 0x31, 0x32, 5, 19, mut bad_dat)
+    let (ok_d, _, _, _, _, _) = gcr_decode_sector(bad_dat)
+    assert !ok_d
+}
+
+test "d64 to gcr tracks and header checksums" {
+    // Build a minimal valid 35-track D64 with known BAM ID and Track 18 Sector 1 payload.
+    let d64 = Vec.filled<u8>(D64_SIZE_35, 0)
+    let bam_off = d64_sector_index(18, 0) * 256
+    d64[bam_off + 0xa2] = 0x41 // 'A'
+    d64[bam_off + 0xa3] = 0x42 // 'B'
+    let dir_off = d64_sector_index(18, 1) * 256
+    d64[dir_off + 0] = 0x00
+    d64[dir_off + 1] = 0xff
+    d64[dir_off + 2] = 0x82
+    d64[dir_off + 5] = 0x54 // 'T'
+
+    let disk = GcrDisk.from_d64(d64)
+    assert disk.loaded
+    assert disk.num_tracks == 35
+    // Track 18 -> half_track 36, zone 2, nominal length 7142.
+    assert disk.track_zones[36] == 2
+    assert disk.tracks[36].len() == 7142
+
+    // Decode first sector (Track 18, Sector 0) from GCR track 36.
+    let (ok0, trk0, sec0, id1, id2, dec0) = gcr_decode_sector(disk.tracks[36])
+    assert ok0
+    assert trk0 == 18
+    assert sec0 == 0
+    assert id1 == 0x41
+    assert id2 == 0x42
+    assert dec0[0xa2] == 0x41
+    assert dec0[0xa3] == 0x42
+}
+
+test "1541 integration load directory into c64 ram" {
+    provide { std.sys.Host } {
+        let basic = std.sys.Fs.read("res/rom/basic.bin")?
+        let kernal = std.sys.Fs.read("res/rom/kernal.bin")?
+        let chargen = std.sys.Fs.read("res/rom/chargen.bin")?
+        let dos1541 = std.sys.Fs.read("res/rom/dos1541.bin")?
+        let d64 = std.sys.Fs.read("/home/jsauer/Data/Development/Blood/C64Games/TETRIS1.D64")?
+
+        let m = Machine.new(model_for(.Pal), basic, kernal, chargen, true)
+        Machine.enable_drive1541(mut m, dos1541)
+        Machine.attach_drive(mut m, d64, "TETRIS1.D64")
+
+        // Boot to BASIC READY (~130 PAL frames).
+        for _ in 0..130 { Machine.run_frame(mut m)? }
+
+        // Type LOAD"$",8 and press RETURN.
+        Machine.queue_text(mut m, "LOAD\"$\",8\r")
+        m.queue_delay = m.cycles + 1000
+
+        // Run up to 450 PAL frames (~9s emulated time) for the 1541 to spin up,
+        // seek Track 18, read BAM + dir, and transfer over IEC to C64 $0801.
+        for _ in 0..450 { Machine.run_frame(mut m)? }
+
+        // Verify BASIC directory program loaded at $0801:
+        // First line is header: next_ptr ($0801..$0802 != 0), line_num = 0 ($0803..$0804 == 0),
+        // followed by reverse-video quote and disk name "ASS PRESENTS:".
+        let next_lo = m.ram[0x0801].to_u64()
+        let next_hi = m.ram[0x0802].to_u64()
+        let next_ptr = (next_hi << 8) | next_lo
+        assert next_ptr > 0x0801 && next_ptr < 0x0840
+        // Search $0801..$08A0 for "TETRIS" (PETSCII 84, 69, 84, 82, 73, 83).
+        let found_tetris = false
+        let p: u64 = 0x0801
+        while p < 0x08a0 {
+            if m.ram[p] == 84 && m.ram[p + 1] == 69 && m.ram[p + 2] == 84
+               && m.ram[p + 3] == 82 && m.ram[p + 4] == 73 && m.ram[p + 5] == 83 {
+                found_tetris = true
+            }
+            p = p + 1
+        }
+        assert found_tetris
+    }
+}
