@@ -187,3 +187,178 @@ test "sprite collisions in border, multicolor, and expanded" {
     assert Vic.read(mut m.vic, 0xd01e) == 0x03
 }
 
+
+
+test "text vertical scroll via VC/RC and yscroll badlines" {
+    let m = vic_fresh()
+    let w = m.vic.model.frame_width
+    // Put char 1 at screen (0,0) with ink=1 (white) and bg=6 (blue).
+    // Char 1 in RAM at $1000: line 0 = $ff, line 3 = $ff, other lines = $00.
+    Vic.write(mut m.vic, 0xd018, 0x18) // screen $0400, char $2000
+    Vic.write(mut m.vic, 0xd020, 14)
+    Vic.write(mut m.vic, 0xd021, 6)
+    m.ram[0x0400] = 1
+    m.color[0] = 1
+    m.ram[0x2008 + 0] = 0xff // glyph line 0
+    m.ram[0x2008 + 3] = 0xff // glyph line 3
+    m.ram[0x3fff] = 0x00
+
+    // Default yscroll=3: badline at y=51, glyph line 0 at y=51, line 3 at y=54.
+    Vic.write(mut m.vic, 0xd016, 0x08)
+    Vic.write(mut m.vic, 0xd011, 0x1b)
+    run_one_frame(mut m)
+    assert m.vic.frame[51 * w + 92] == 1
+    assert m.vic.frame[52 * w + 92] == 6
+    assert m.vic.frame[54 * w + 92] == 1
+
+    // yscroll=5: badline moves to y=53; y=51..52 are idle ($3FFF=0 -> bg=6),
+    // glyph line 0 is now at y=53, line 3 at y=56.
+    Vic.write(mut m.vic, 0xd011, 0x1d)
+    run_one_frame(mut m)
+    assert m.vic.frame[51 * w + 92] == 6
+    assert m.vic.frame[52 * w + 92] == 6
+    assert m.vic.frame[53 * w + 92] == 1
+    assert m.vic.frame[56 * w + 92] == 1
+
+    // yscroll=0: badline at y=48 (in top border), so y=51 shows glyph line 3!
+    Vic.write(mut m.vic, 0xd011, 0x18)
+    run_one_frame(mut m)
+    assert m.vic.frame[51 * w + 92] == 1
+    assert m.vic.frame[52 * w + 92] == 6
+}
+
+test "RSEL 24/25 rows and open bottom border with $3FFF and sprite" {
+    let m = vic_fresh()
+    let w = m.vic.model.frame_width
+    let cpl = m.vic.model.cycles_per_line
+    Vic.write(mut m.vic, 0xd020, 2) // red border
+    Vic.write(mut m.vic, 0xd021, 6) // blue bg
+    m.ram[0x3fff] = 0xaa // alternating black/bg idle stripes
+
+    // RSEL=0 (24 rows): lines 51..54 and 247..250 are border; 55..246 display.
+    Vic.write(mut m.vic, 0xd016, 0x08)
+    Vic.write(mut m.vic, 0xd011, 0x13) // DEN=1, RSEL=0, yscroll=3
+    run_one_frame(mut m)
+    assert m.vic.frame[51 * w + 100] == 2
+    assert m.vic.frame[54 * w + 100] == 2
+    assert m.vic.frame[55 * w + 100] == 6
+    assert m.vic.frame[246 * w + 100] == 6
+    assert m.vic.frame[247 * w + 100] == 2
+    assert m.vic.frame[250 * w + 100] == 2
+
+    // Classic open bottom border trick:
+    // Start with RSEL=1 (25 rows), place sprite 0 at (100, 255) color 1 (white),
+    // switch RSEL=0 on line 249, switch back RSEL=1 on line 252.
+    fill_sprite(mut m, 13, 0xff, 0x00, 0x00)
+    m.ram[0x07f8] = 13
+    Vic.write(mut m.vic, 0xd000, 100) // x = 92 + 100 - 24 = 168
+    Vic.write(mut m.vic, 0xd001, 255)
+    Vic.write(mut m.vic, 0xd027, 1)
+    Vic.write(mut m.vic, 0xd015, 0x01)
+    Vic.write(mut m.vic, 0xd011, 0x1b) // RSEL=1
+    for line in 0..m.vic.model.screen_lines {
+        if line == 249 {
+            Vic.write(mut m.vic, 0xd011, 0x13) // RSEL=0 before line 251
+        } else if line == 252 {
+            Vic.write(mut m.vic, 0xd011, 0x1b) // RSEL=1 after line 251
+        }
+        Vic.tick(mut m, cpl)
+    }
+    // Line 255 is in the opened bottom border:
+    // Left border still red, x=92..99 shows $3FFF ($AA = 10101010: bit7=1 -> black, bit6=0 -> blue),
+    // and sprite 0 is visible at x=168 in white!
+    assert m.vic.frame[255 * w + 20] == 2
+    assert m.vic.frame[255 * w + 92] == 0
+    assert m.vic.frame[255 * w + 93] == 6
+    assert m.vic.frame[255 * w + 168] == 1
+    // Sprite 0 also collides with the $3FFF foreground pixels in the open border!
+    assert (Vic.read(mut m.vic, 0xd01f) & 0x01) == 0x01
+}
+
+test "ECM text and invalid modes (ECM+MCM, ECM+BMM)" {
+    let m = vic_fresh()
+    let w = m.vic.model.frame_width
+    Vic.write(mut m.vic, 0xd018, 0x18) // screen $0400, char $2000
+    Vic.write(mut m.vic, 0xd021, 6) // bg0 = blue
+    Vic.write(mut m.vic, 0xd022, 2) // bg1 = red
+    Vic.write(mut m.vic, 0xd023, 5) // bg2 = green
+    Vic.write(mut m.vic, 0xd024, 7) // bg3 = yellow
+    // Char 1 line 0 = $f0 (left 4px fg, right 4px bg)
+    m.ram[0x2008] = 0xf0
+    // 4 cells with char 1 and top 2 bits 0, 1, 2, 3 (codes 0x01, 0x41, 0x81, 0xc1)
+    m.ram[0x0400] = 0x01
+    m.ram[0x0401] = 0x41
+    m.ram[0x0402] = 0x81
+    m.ram[0x0403] = 0xc1
+    m.color[0] = 1
+    m.color[1] = 1
+    m.color[2] = 1
+    m.color[3] = 1
+
+    // Mode 4: ECM=1, BMM=0, MCM=0 ($D011 = 0x5b, $D016 = 0x08)
+    Vic.write(mut m.vic, 0xd011, 0x5b)
+    Vic.write(mut m.vic, 0xd016, 0x08)
+    run_one_frame(mut m)
+    // Foreground (bit=1) is white (1), background (bit=0) picks $D021..$D024!
+    assert m.vic.frame[51 * w + 92] == 1
+    assert m.vic.frame[51 * w + 96] == 6
+    assert m.vic.frame[51 * w + 100] == 1
+    assert m.vic.frame[51 * w + 104] == 2
+    assert m.vic.frame[51 * w + 108] == 1
+    assert m.vic.frame[51 * w + 112] == 5
+    assert m.vic.frame[51 * w + 116] == 1
+    assert m.vic.frame[51 * w + 120] == 7
+
+    // Idle $39FF fetch when ECM=1 (yscroll=4 makes line 51 idle).
+    m.ram[0x3fff] = 0x00
+    m.ram[0x39ff] = 0x80 // bit 7 set -> x=92 black, x=93 blue
+    Vic.write(mut m.vic, 0xd011, 0x5c) // ECM=1, yscroll=4
+    run_one_frame(mut m)
+    assert m.vic.frame[51 * w + 92] == 0
+    assert m.vic.frame[51 * w + 93] == 6
+
+    // Mode 5: Invalid text (ECM+MCM): displays black, still sets fg_mask for sprite collision.
+    fill_sprite(mut m, 13, 0x80, 0x00, 0x00)
+    m.ram[0x07f8] = 13
+    Vic.write(mut m.vic, 0xd000, 24) // x = 92
+    Vic.write(mut m.vic, 0xd001, 51)
+    Vic.write(mut m.vic, 0xd015, 0x01)
+    Vic.write(mut m.vic, 0xd011, 0x5b) // ECM=1, BMM=0, yscroll=3
+    Vic.write(mut m.vic, 0xd016, 0x18) // MCM=1
+    let _ = Vic.read(mut m.vic, 0xd01f)
+    run_one_frame(mut m)
+    assert m.vic.frame[51 * w + 96] == 0 // black!
+    assert (Vic.read(mut m.vic, 0xd01f) & 0x01) == 0x01 // collided with fg_mask!
+
+    // Mode 6: Invalid bitmap 1 (ECM+BMM): displays black.
+    Vic.write(mut m.vic, 0xd015, 0x00)
+    Vic.write(mut m.vic, 0xd011, 0x7b) // ECM=1, BMM=1
+    Vic.write(mut m.vic, 0xd016, 0x08) // MCM=0
+    run_one_frame(mut m)
+    assert m.vic.frame[51 * w + 92] == 0
+    assert m.vic.frame[51 * w + 96] == 0
+
+    // Mode 7: Invalid bitmap 2 (ECM+BMM+MCM): displays black.
+    Vic.write(mut m.vic, 0xd016, 0x18) // MCM=1
+    run_one_frame(mut m)
+    assert m.vic.frame[51 * w + 92] == 0
+}
+
+test "CSEL 38-col side border and NTSC model geometry" {
+    let m = Machine.new(model_for(.Ntsc), Vec.filled<u8>(8192, 0), Vec.filled<u8>(8192, 0), Vec.filled<u8>(4096, 0), false)
+    assert m.vic.model.screen_lines == 263
+    assert m.vic.model.frame_width == 520
+    let w = m.vic.model.frame_width
+    Vic.write(mut m.vic, 0xd011, 0x1b)
+    Vic.write(mut m.vic, 0xd018, 0x18)
+    Vic.write(mut m.vic, 0xd016, 0x00) // CSEL=0 (38 columns)
+    Vic.write(mut m.vic, 0xd020, 2) // red border
+    Vic.write(mut m.vic, 0xd021, 6) // blue bg
+    run_one_frame(mut m)
+    // Left side border covers x=92..98; display starts at x=99.
+    assert m.vic.frame[100 * w + 98] == 2
+    assert m.vic.frame[100 * w + 99] == 6
+    // Right side border starts at x=403; display ends at x=402.
+    assert m.vic.frame[100 * w + 402] == 6
+    assert m.vic.frame[100 * w + 403] == 2
+}
