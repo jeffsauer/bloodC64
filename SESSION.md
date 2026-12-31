@@ -1,6 +1,30 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: CIA TOD, serial port, SID reads)
+
+`blood check` ok, **70/70 tests**. Committed and pushed as `7c2a8bc`.
+Item #8 from the VICE parity review.
+
+- **CIA TOD** (`cia.blood`, `machine.blood`): BCD tenths, seconds, minutes,
+  hours plus AM/PM on both CIAs, ticked from the 50 Hz (PAL) / 60 Hz (NTSC)
+  power line with CRA bit 7 choosing the divider. Hours read latches until
+  tenths is read; hours write halts until tenths is written; CRB bit 7
+  routes writes to the alarm; an alarm match sets ICR bit 2 (IRQ on CIA1,
+  NMI on CIA2). VICE 12-hour quirks included. Like VICE, reset leaves the
+  clock stopped at 1 AM until tenths is written. Old 13-bit counter removed.
+- **CIA serial port**: SDR output shifted out on Timer A underflows using
+  VICE's delay pipeline; ICR bit 3 two cycles after the 15th underflow.
+  Input mode keeps SDR; no CNT/SP source, so no input interrupts.
+- **SID reads** (`sid.blood`): `$D41B` OSC3, `$D41C` ENV3, paddles `$FF`;
+  write-only registers return reSIDfp's decaying bus value (0x1D00 cycles
+  on 6581, 0xA2000 on 8580; reading halves the remaining time).
+- Tests: `cia_tod_sid_tests.blood` (9 tests).
+- Replay hashes re-recorded: the hash now includes the four TOD registers
+  instead of the old counter. With TOD excluded, old and new states match
+  for all 8 demos.
+- Rechecked in omabox: tetris title, docs, high-score prompt, bitmap; BASIC.
+
 ## Current status (2026-12-31, later: zinc64 test port)
 
 `blood check` ok, **61/61 tests**. Committed as `82746b7`.
