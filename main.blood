@@ -403,12 +403,31 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         if tape_path != "" {
             Machine.attach_tape(mut m, load_if_exists(tape_path)?)
         }
+        let need_drive = drive_path != ""
+            || autostart_path.ends_with(".d64") || autostart_path.ends_with(".D64")
+        if need_drive {
+            let drom = load_if_exists("res/rom/dos1541.bin")?
+            if drom.len() < 16384 {
+                drom = load_if_exists("../original/data/DRIVES/dos1541-325302-01+901229-05.bin")?
+            }
+            if drom.len() >= 16384 {
+                Machine.enable_drive1541(mut m, drom)
+            }
+        }
         if drive_path != "" {
             Machine.attach_drive(mut m, load_if_exists(drive_path)?, drive_path.clone())
         }
         if autostart_path != "" {
             let data = load_if_exists(autostart_path)?
-            if data.len() > 0 { Machine.autostart(mut m, data)? }
+            if data.len() > 0 {
+                if autostart_path.ends_with(".d64") || autostart_path.ends_with(".D64") {
+                    Machine.autostart_d64(mut m, data, autostart_path.clone())
+                } else if autostart_path.ends_with(".t64") || autostart_path.ends_with(".T64") {
+                    Machine.autostart_t64(mut m, data)?
+                } else {
+                    Machine.autostart(mut m, data)?
+                }
+            }
         } else if autoload_path != "" {
             let data = load_if_exists(autoload_path)?
             if data.len() > 0 { Machine.load_prg(mut m, data)? }

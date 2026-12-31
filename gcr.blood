@@ -1,0 +1,366 @@
+namespace bloodC64
+
+// Commodore 1541 GCR codec and D64-to-GCR track builder
+// (VICE src/gcr.c, src/diskimage/fsimage-gcr.c, src/drive/rotation.c).
+//
+// 4-to-5 bit GCR encoding ensures at most two consecutive 0-bits and
+// at most eight consecutive 1-bits, so a run of >= 10 1-bits (SYNC)
+// is unambiguously distinct from data.
+
+pub const NUM_TRACKS_STD: u64 = 35
+pub const NUM_TRACKS_EXT: u64 = 40
+pub const MAX_HALF_TRACKS: u64 = 84
+pub const D64_SIZE_35: u64 = 174848
+pub const D64_SIZE_35_ERR: u64 = 175531
+pub const D64_SIZE_40: u64 = 196608
+pub const D64_SIZE_40_ERR: u64 = 197376
+
+// 4-bit nibble -> 5-bit GCR code (VICE GCR_conv_data).
+pub fn gcr_nibble_encode(n: u8) -> u8 {
+    let idx = n & 0x0f
+    if idx == 0 { 0x0a }
+    else if idx == 1 { 0x0b }
+    else if idx == 2 { 0x12 }
+    else if idx == 3 { 0x13 }
+    else if idx == 4 { 0x0e }
+    else if idx == 5 { 0x0f }
+    else if idx == 6 { 0x16 }
+    else if idx == 7 { 0x17 }
+    else if idx == 8 { 0x09 }
+    else if idx == 9 { 0x19 }
+    else if idx == 10 { 0x1a }
+    else if idx == 11 { 0x1b }
+    else if idx == 12 { 0x0d }
+    else if idx == 13 { 0x1d }
+    else if idx == 14 { 0x1e }
+    else { 0x15 }
+}
+
+// 5-bit GCR code -> 4-bit nibble (0xff if invalid, VICE From_GCR_conv_data).
+pub fn gcr_nibble_decode(code: u8) -> u8 {
+    let c = code & 0x1f
+    if c == 0x0a { 0 }
+    else if c == 0x0b { 1 }
+    else if c == 0x12 { 2 }
+    else if c == 0x13 { 3 }
+    else if c == 0x0e { 4 }
+    else if c == 0x0f { 5 }
+    else if c == 0x16 { 6 }
+    else if c == 0x17 { 7 }
+    else if c == 0x09 { 8 }
+    else if c == 0x19 { 9 }
+    else if c == 0x1a { 10 }
+    else if c == 0x1b { 11 }
+    else if c == 0x0d { 12 }
+    else if c == 0x1d { 13 }
+    else if c == 0x1e { 14 }
+    else if c == 0x15 { 15 }
+    else { 0xff }
+}
+
+// Encode 4 raw bytes into 5 GCR bytes (appended to out).
+pub fn gcr_encode_4(b0: u8, b1: u8, b2: u8, b3: u8, mut out: Vec<u8>) {
+    let n0 = (gcr_nibble_encode((b0 >> 4) & 0x0f)).to_u64()
+    let n1 = (gcr_nibble_encode(b0 & 0x0f)).to_u64()
+    let n2 = (gcr_nibble_encode((b1 >> 4) & 0x0f)).to_u64()
+    let n3 = (gcr_nibble_encode(b1 & 0x0f)).to_u64()
+    let n4 = (gcr_nibble_encode((b2 >> 4) & 0x0f)).to_u64()
+    let n5 = (gcr_nibble_encode(b2 & 0x0f)).to_u64()
+    let n6 = (gcr_nibble_encode((b3 >> 4) & 0x0f)).to_u64()
+    let n7 = (gcr_nibble_encode(b3 & 0x0f)).to_u64()
+    let bits: u64 = (n0 << 35) | (n1 << 30) | (n2 << 25) | (n3 << 20)
+                  | (n4 << 15) | (n5 << 10) | (n6 << 5) | n7
+    out.push((((bits >> 32) & 0xff)).to_u8())
+    out.push((((bits >> 24) & 0xff)).to_u8())
+    out.push((((bits >> 16) & 0xff)).to_u8())
+    out.push((((bits >> 8) & 0xff)).to_u8())
+    out.push(((bits & 0xff)).to_u8())
+}
+
+// Decode 5 GCR bytes into 4 raw bytes (appended to out). Returns false if
+// any 5-bit symbol is invalid GCR.
+pub fn gcr_decode_5(g0: u8, g1: u8, g2: u8, g3: u8, g4: u8, mut out: Vec<u8>) -> bool {
+    let bits: u64 = (((g0).to_u64()) << 32) | (((g1).to_u64()) << 24)
+                  | (((g2).to_u64()) << 16) | (((g3).to_u64()) << 8) | ((g4).to_u64())
+    let n0 = gcr_nibble_decode((((bits >> 35) & 0x1f)).to_u8())
+    let n1 = gcr_nibble_decode((((bits >> 30) & 0x1f)).to_u8())
+    let n2 = gcr_nibble_decode((((bits >> 25) & 0x1f)).to_u8())
+    let n3 = gcr_nibble_decode((((bits >> 20) & 0x1f)).to_u8())
+    let n4 = gcr_nibble_decode((((bits >> 15) & 0x1f)).to_u8())
+    let n5 = gcr_nibble_decode((((bits >> 10) & 0x1f)).to_u8())
+    let n6 = gcr_nibble_decode((((bits >> 5) & 0x1f)).to_u8())
+    let n7 = gcr_nibble_decode(((bits & 0x1f)).to_u8())
+    out.push(((n0 & 0x0f) << 4) | (n1 & 0x0f))
+    out.push(((n2 & 0x0f) << 4) | (n3 & 0x0f))
+    out.push(((n4 & 0x0f) << 4) | (n5 & 0x0f))
+    out.push(((n6 & 0x0f) << 4) | (n7 & 0x0f))
+    n0 != 0xff && n1 != 0xff && n2 != 0xff && n3 != 0xff
+        && n4 != 0xff && n5 != 0xff && n6 != 0xff && n7 != 0xff
+}
+
+// Sectors per track on a 1541 (1-based track number 1..40).
+pub fn gcr_sectors_per_track(track: u64) -> u64 {
+    if track >= 1 && track <= 17 { 21 }
+    else if track <= 24 { 19 }
+    else if track <= 30 { 18 }
+    else if track <= 42 { 17 }
+    else { 0 }
+}
+
+// Speed zone (0..3) for 1-based track number (VICE: zone 3 = outermost/fastest).
+pub fn d64_speed_zone(track: u64) -> u8 {
+    if track <= 17 { 3 }
+    else if track <= 24 { 2 }
+    else if track <= 30 { 1 }
+    else { 0 }
+}
+
+// Standard raw GCR track byte length per speed zone (VICE raw_track_size).
+pub fn gcr_track_size(zone: u8) -> u64 {
+    if zone == 3 { 7692 }
+    else if zone == 2 { 7142 }
+    else if zone == 1 { 6666 }
+    else { 6250 }
+}
+
+// Inter-sector gap length per speed zone (VICE gap_size).
+pub fn gcr_gap_size(zone: u8) -> u64 {
+    if zone == 3 { 9 }
+    else if zone == 2 { 19 }
+    else if zone == 1 { 13 }
+    else { 10 }
+}
+
+// 1541 drive cycles per byte for VIA2 speed zone (VICE rotation.c):
+// 1 MHz / (250k, 266.7k, 285.7k, 307.7k bps) * 8 bits = 32, 30, 28, 26.
+pub fn gcr_cycles_per_byte(zone: u8) -> u64 {
+    if zone == 3 { 26 }
+    else if zone == 2 { 28 }
+    else if zone == 1 { 30 }
+    else { 32 }
+}
+
+// Sector offset (0-based sector index) in a D64 image for 1-based track & 0-based sector.
+pub fn d64_sector_index(track: u64, sector: u64) -> u64 {
+    let idx: u64 = 0
+    let t: u64 = 1
+    while t < track {
+        idx = idx + gcr_sectors_per_track(t)
+        t = t + 1
+    }
+    idx + sector
+}
+
+// Encode one 256-byte sector into GCR (header + gap + data + gap) following
+// VICE gcr_convert_sector_to_GCR, supporting optional D64 error code (0 or 1 = OK).
+pub fn gcr_encode_sector(
+    data: [u8],
+    data_off: u64,
+    track: u8,
+    sector: u8,
+    id1: u8,
+    id2: u8,
+    err_code: u8,
+    gap_bytes: u64,
+    mut out: Vec<u8>,
+) {
+    // Error codes (VICE fsimage-gcr.c):
+    // 0/1 = OK, 2 = header block not found (bad header marker),
+    // 3 = no sync, 4 = data block not found (bad data marker),
+    // 5 = data checksum error, 9 = header checksum error, 11 = ID mismatch.
+    let sync_byte: u8 = if err_code == 3 { 0x55 } else { 0xff }
+    let hdr_id: u8 = if err_code == 2 { 0x00 } else { 0x08 }
+    let data_id: u8 = if err_code == 4 { 0x00 } else { 0x07 }
+    let use_id1: u8 = if err_code == 11 { id1 ^ 0xff } else { id1 }
+    let use_id2: u8 = if err_code == 11 { id2 ^ 0xff } else { id2 }
+
+    // 1. Header SYNC (5 bytes of 0xFF)
+    for _ in 0..5 { out.push(sync_byte) }
+
+    // 2. Header block (8 raw bytes -> 10 GCR bytes):
+    //    [0x08, checksum, sector, track, id2, id1, 0x0F, 0x0F]
+    let hchksum: u8 = sector ^ track ^ use_id2 ^ use_id1
+    let hchk_final: u8 = if err_code == 9 { hchksum ^ 0xff } else { hchksum }
+    gcr_encode_4(hdr_id, hchk_final, sector, track, mut out)
+    gcr_encode_4(use_id2, use_id1, 0x0f, 0x0f, mut out)
+
+    // 3. Header-to-data gap (9 bytes of 0x55)
+    for _ in 0..9 { out.push(0x55) }
+
+    // 4. Data SYNC (5 bytes of 0xFF)
+    for _ in 0..5 { out.push(sync_byte) }
+
+    // 5. Data block (260 raw bytes -> 325 GCR bytes):
+    //    [0x07, d[0..255], dchksum, 0x00, 0x00]
+    let dchksum: u8 = 0
+    for i in 0..256 {
+        dchksum = dchksum ^ data[data_off + i]
+    }
+    let dchk_final: u8 = if err_code == 5 { dchksum ^ 0xff } else { dchksum }
+
+    // First 4 bytes: [data_id, d[0], d[1], d[2]]
+    gcr_encode_4(data_id, data[data_off], data[data_off + 1], data[data_off + 2], mut out)
+    // Middle 63 groups of 4 bytes: d[3..254]
+    let i: u64 = 3
+    while i < 255 {
+        gcr_encode_4(
+            data[data_off + i],
+            data[data_off + i + 1],
+            data[data_off + i + 2],
+            data[data_off + i + 3],
+            mut out,
+        )
+        i = i + 4
+    }
+    // Last 4 bytes: [d[255], dchk_final, 0x00, 0x00]
+    gcr_encode_4(data[data_off + 255], dchk_final, 0x00, 0x00, mut out)
+
+    // 6. Inter-sector gap (0x55)
+    for _ in 0..gap_bytes { out.push(0x55) }
+}
+
+// Decode a GCR sector block starting at the first header byte (after header SYNC)
+// or scan from offset 0 past header SYNC, verifying header & data checksums.
+// Returns (ok, track, sector, id1, id2, data_256).
+pub fn gcr_decode_sector(gcr: [u8]) -> (bool, u8, u8, u8, u8, Vec<u8>) {
+    let empty = Vec.new<u8>()
+    let n = gcr.len()
+    // Skip leading 0xFF sync bytes to find header start
+    let pos: u64 = 0
+    while pos < n && gcr[pos] == 0xff { pos = pos + 1 }
+    if pos + 10 > n { return (false, 0, 0, 0, 0, empty) }
+
+    let hdr = Vec.new<u8>()
+    let ok1 = gcr_decode_5(gcr[pos], gcr[pos + 1], gcr[pos + 2], gcr[pos + 3], gcr[pos + 4], mut hdr)
+    let ok2 = gcr_decode_5(gcr[pos + 5], gcr[pos + 6], gcr[pos + 7], gcr[pos + 8], gcr[pos + 9], mut hdr)
+    if !ok1 || !ok2 || hdr[0] != 0x08 {
+        return (false, 0, 0, 0, 0, empty)
+    }
+    let hchk = hdr[1]
+    let sec = hdr[2]
+    let trk = hdr[3]
+    let id2 = hdr[4]
+    let id1 = hdr[5]
+    if hchk != (sec ^ trk ^ id2 ^ id1) {
+        return (false, trk, sec, id1, id2, empty)
+    }
+    pos = pos + 10
+
+    // Advance to data SYNC (0xFF) and skip past it
+    while pos < n && gcr[pos] != 0xff { pos = pos + 1 }
+    while pos < n && gcr[pos] == 0xff { pos = pos + 1 }
+    if pos + 325 > n { return (false, trk, sec, id1, id2, empty) }
+
+    let raw = Vec.new<u8>()
+    let g: u64 = 0
+    while g < 65 {
+        let p = pos + g * 5
+        if !gcr_decode_5(gcr[p], gcr[p + 1], gcr[p + 2], gcr[p + 3], gcr[p + 4], mut raw) {
+            return (false, trk, sec, id1, id2, empty)
+        }
+        g = g + 1
+    }
+    if raw[0] != 0x07 {
+        return (false, trk, sec, id1, id2, empty)
+    }
+    let out = Vec.new<u8>()
+    let dchk: u8 = 0
+    for j in 0..256 {
+        let b = raw[1 + j]
+        dchk = dchk ^ b
+        out.push(b)
+    }
+    if dchk != raw[257] {
+        return (false, trk, sec, id1, id2, out)
+    }
+    (true, trk, sec, id1, id2, out)
+}
+
+pub struct GcrDisk {
+    pub loaded: bool
+    pub write_protected: bool
+    pub num_tracks: u64
+    // Tracks stored per half-track index 0..83 (half_track 2 = track 1.0 -> index 2).
+    // Half-tracks with no data have length 0.
+    pub tracks: Vec<Vec<u8>>
+    pub track_zones: Vec<u8>
+}
+
+pub fn GcrDisk.empty() -> GcrDisk {
+    GcrDisk {
+        loaded: false,
+        write_protected: true,
+        num_tracks: 0,
+        tracks: Vec.new<Vec<u8>>(),
+        track_zones: Vec.new<u8>(),
+    }
+}
+
+// Convert a D64 image (35 or 40 tracks, with or without trailing error-info
+// table) into an in-memory GcrDisk.
+pub fn GcrDisk.from_d64(d64: [u8]) -> GcrDisk {
+    let disk = GcrDisk.empty()
+    let sz = d64.len()
+    let num_tracks: u64 = if sz >= D64_SIZE_40 { NUM_TRACKS_EXT }
+                          else if sz >= D64_SIZE_35 { NUM_TRACKS_STD }
+                          else { 0 }
+    if num_tracks == 0 { return disk }
+    for _ in 0..MAX_HALF_TRACKS {
+        disk.tracks.push(Vec.new<u8>())
+        disk.track_zones.push(0)
+    }
+
+    let total_sectors: u64 = if num_tracks == NUM_TRACKS_EXT { 768 } else { 683 }
+    let has_err = sz >= total_sectors * 256 + total_sectors
+    let err_base = total_sectors * 256
+
+    // Read disk ID from Track 18 Sector 0 (BAM) bytes $A2 and $A3.
+    let bam_off = d64_sector_index(18, 0) * 256
+    let id1: u8 = if bam_off + 0xa3 < sz { d64[bam_off + 0xa2] } else { 0x30 }
+    let id2: u8 = if bam_off + 0xa3 < sz { d64[bam_off + 0xa3] } else { 0x30 }
+
+    let sec_idx: u64 = 0
+    let t: u64 = 1
+    while t <= num_tracks {
+        let spt = gcr_sectors_per_track(t)
+        let zone = d64_speed_zone(t)
+        let target_len = gcr_track_size(zone)
+        let gap = gcr_gap_size(zone)
+        let gcr = Vec.new<u8>()
+
+        let s: u64 = 0
+        while s < spt {
+            let err_code: u8 = if has_err { d64[err_base + sec_idx] } else { 1 }
+            gcr_encode_sector(
+                d64,
+                sec_idx * 256,
+                (t).to_u8(),
+                (s).to_u8(),
+                id1,
+                id2,
+                err_code,
+                gap,
+                mut gcr,
+            )
+            sec_idx = sec_idx + 1
+            s = s + 1
+        }
+
+        // Pad track with 0x55 gap bytes up to the nominal per-zone track size.
+        while gcr.len() < target_len {
+            gcr.push(0x55)
+        }
+
+        let ht = t * 2
+        if ht < MAX_HALF_TRACKS {
+            disk.tracks[ht] = gcr
+            disk.track_zones[ht] = zone
+        }
+        t = t + 1
+    }
+
+    disk.loaded = true
+    disk.write_protected = false
+    disk.num_tracks = num_tracks
+    disk
+}

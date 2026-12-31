@@ -60,6 +60,10 @@ pub struct Machine {
     pub cia_writes: Vec<(u16, u8)>
     pub in_cpu_step: bool
     pub step_bus_cycles: u64
+    pub drive1541: Drive1541
+    pub d64_autostart_stage: u8
+    pub d64_ready_row: u64
+    pub d64_load_cycle: u64
 }
 
 pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>, move chargen: Vec<u8>, sid_8580: bool) -> Machine {
@@ -72,7 +76,8 @@ pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>,
         vic, sid: Sid.new(sid_8580, model_for(standard).cpu_freq, 48000u64), cia1: Cia.new(), cia2: Cia.new(),
         model: model_for(standard), cpu: Cpu.new(), cycles: 0, irq_line: false, nmi_line: false, nmi_pending: false,
         keyboard: [false; 64], held: [false; 64], typed: [false; 64], queue: Vec.new(), queue_delay: 0, pending_prg: Vec.new(), pending_delay: 0, tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
-        drive: Vec.new(), drive_name: "", joy1: 0x1f, joy_port1: 0x1f, restore_down: false, host_row: [-1; 256], host_col: [0; 256], host_flags: [0; 256], host_down: [false; 256], host_since: [0; 256], host_release: [false; 256], joy_keys: 0, joy_active_port: 2, shift_lock: false, host_events: Vec.new(), host_gap_until: 0, sid_samples: Vec.new(), warp: false, cia_writes: Vec.new(), in_cpu_step: false, step_bus_cycles: 0
+        drive: Vec.new(), drive_name: "", joy1: 0x1f, joy_port1: 0x1f, restore_down: false, host_row: [-1; 256], host_col: [0; 256], host_flags: [0; 256], host_down: [false; 256], host_since: [0; 256], host_release: [false; 256], joy_keys: 0, joy_active_port: 2, shift_lock: false, host_events: Vec.new(), host_gap_until: 0, sid_samples: Vec.new(), warp: false, cia_writes: Vec.new(), in_cpu_step: false, step_bus_cycles: 0,
+        drive1541: Drive1541.new(model_for(standard).cpu_freq), d64_autostart_stage: 0, d64_ready_row: 0, d64_load_cycle: 0
     }
     Machine.reset(mut m)
     m
@@ -110,6 +115,10 @@ pub fn Machine.reset(mut m: Machine) {
     let cpu = m.cpu
     Cpu.reset(mut cpu, mut m)
     m.cpu = cpu
+    Drive1541.reset(mut m.drive1541, 0)
+    if m.drive1541.enabled {
+        Drive1541.iec_from_cia2(mut m.drive1541, m.cia2)
+    }
 }
 
 
@@ -265,7 +274,14 @@ priv fn io_read(mut m: Machine, addr: u16) -> u8 {
             if (m.cia1.crb & 0x02) != 0 { (with_ta & 0x7f) | (pins & 0x80) } else { with_ta }
         } else { v }
     }
-    else if addr >= 0xdd00 && addr <= 0xddff { Cia.read(mut m.cia2, addr) }
+    else if addr >= 0xdd00 && addr <= 0xddff {
+        if (addr & 0x0f) == 0 && m.drive1541.enabled {
+            Drive1541.catch_up(mut m)
+            Drive1541.cia2_read_pa(m.drive1541, m.cia2)
+        } else {
+            Cia.read(mut m.cia2, addr)
+        }
+    }
     else { 0xff }
 }
 
@@ -276,7 +292,16 @@ priv fn io_write(mut m: Machine, addr: u16, v: u8) {
     else if addr >= 0xdc00 && addr <= 0xddff {
         if m.in_cpu_step {
             if addr <= 0xdcff { Cia.write(mut m.cia1, addr, v) }
-            else { Cia.write(mut m.cia2, addr, v) }
+            else {
+                let r = addr & 0x0f
+                if (r == 0 || r == 2) && m.drive1541.enabled {
+                    Drive1541.catch_up(mut m)
+                    Cia.write(mut m.cia2, addr, v)
+                    Drive1541.iec_from_cia2(mut m.drive1541, m.cia2)
+                } else {
+                    Cia.write(mut m.cia2, addr, v)
+                }
+            }
         } else {
             m.cia_writes.push((addr, v))
         }
@@ -454,9 +479,18 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
     m.in_cpu_step = false
     for w in m.cia_writes {
         if w.0 <= 0xdcff { Cia.write(mut m.cia1, w.0, w.1) }
-        else { Cia.write(mut m.cia2, w.0, w.1) }
+        else {
+            Cia.write(mut m.cia2, w.0, w.1)
+            let r = w.0 & 0x0f
+            if (r == 0 || r == 2) && m.drive1541.enabled {
+                Drive1541.iec_from_cia2(mut m.drive1541, m.cia2)
+            }
+        }
     }
     m.cia_writes.clear()
+    if m.drive1541.enabled && m.cycles >= m.drive1541.last_c64_cycles + 256 {
+        Drive1541.catch_up(mut m)
+    }
     Machine.drain_keys(mut m, prev)?
     if m.pending_prg.len() > 0 && m.cycles >= m.pending_delay {
         Machine.load_prg(mut m, m.pending_prg.clone())?
@@ -467,13 +501,58 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
         Machine.queue_text(mut m, "RUN\r")
         m.queue_delay = m.cycles + 1000
     }
+    if m.d64_autostart_stage != 0 && m.cycles / 50000 > prev / 50000 {
+        Machine.tick_d64_autostart(mut m)
+    }
     m.cycles - prev
+}
+
+// Scan C64 screen RAM ($0400-$07E7) for the last row starting with "READY."
+// (screen codes 18, 5, 1, 4, 25, 46), matching VICE autostart.c check("READY.").
+priv fn find_last_ready_row(m: Machine) -> i64 {
+    let found: i64 = -1
+    let row: u64 = 0
+    while row < 25 {
+        let base = 0x0400 + row * 40
+        if m.ram[base] == 18 && m.ram[base + 1] == 5 && m.ram[base + 2] == 1
+           && m.ram[base + 3] == 4 && m.ram[base + 4] == 25 && m.ram[base + 5] == 46 {
+            found = row.to_i64()
+        }
+        row = row + 1
+    }
+    found
+}
+
+priv fn Machine.tick_d64_autostart(mut m: Machine) {
+    if m.d64_autostart_stage == 1 {
+        if m.cycles < 2000000 { return }
+        let r = find_last_ready_row(m)
+        if r >= 0 {
+            m.d64_ready_row = r.to_u64()
+            m.d64_load_cycle = m.cycles
+            Machine.queue_text(mut m, "LOAD\"*\",8,1")
+            m.queue_delay = m.cycles + 10000
+            m.d64_autostart_stage = 2
+        }
+    } else if m.d64_autostart_stage == 2 {
+        if m.queue.len() > 0 { return }
+        if m.cycles < m.d64_load_cycle + 1500000 { return }
+        let r = find_last_ready_row(m)
+        if r >= 0 && r.to_u64() != m.d64_ready_row {
+            Machine.queue_text(mut m, "RUN")
+            m.queue_delay = m.cycles + 10000
+            m.d64_autostart_stage = 0
+        }
+    }
 }
 
 pub fn Machine.run_frame(mut m: Machine) fails { std.NotFound, std.Malformed } {
     let start = m.cycles
     while m.cycles - start < m.model.cycles_per_frame {
         Machine.step(mut m)?
+    }
+    if m.drive1541.enabled {
+        Drive1541.catch_up(mut m)
     }
     // sid_samples accumulate across frames (at 48000 Hz) so the
     // caller can take/dump them; use Machine.take_samples.
@@ -557,9 +636,45 @@ pub fn Machine.attach_tape(mut m: Machine, data: Vec<u8>) {
     m.tape_state = .Stopped
 }
 
+pub fn Machine.enable_drive1541(mut m: Machine, rom: [u8]) {
+    Drive1541.set_rom(mut m.drive1541, rom)
+    Drive1541.reset(mut m.drive1541, m.cycles)
+    if m.drive1541.enabled {
+        Drive1541.iec_from_cia2(mut m.drive1541, m.cia2)
+    }
+}
+
 pub fn Machine.attach_drive(mut m: Machine, data: Vec<u8>, name: str) {
     m.drive = data.clone()
     m.drive_name = name.clone()
+    Drive1541.attach_d64(mut m.drive1541, data)
+}
+
+pub fn Machine.autostart_d64(mut m: Machine, data: Vec<u8>, name: str) {
+    Machine.attach_drive(mut m, data, name)
+    m.d64_autostart_stage = 1
+    m.d64_ready_row = 0
+    m.d64_load_cycle = 0
+}
+
+// Extract the first PRG entry from a T64 tape archive and autostart it.
+pub fn Machine.autostart_t64(mut m: Machine, data: [u8]) fails { std.Malformed } {
+    if data.len() < 96 { fail std.Malformed { at: 0 } }
+    let start_addr = (data[66].to_u64() | (data[67].to_u64() << 8))
+    let end_addr = (data[68].to_u64() | (data[69].to_u64() << 8))
+    let file_off = (data[72].to_u64() | (data[73].to_u64() << 8)
+                  | (data[74].to_u64() << 16) | (data[75].to_u64() << 24))
+    if end_addr <= start_addr || file_off >= data.len() { fail std.Malformed { at: 64 } }
+    let payload_len = end_addr - start_addr
+    let prg = Vec.new<u8>()
+    prg.push((start_addr & 0xff).to_u8())
+    prg.push(((start_addr >> 8) & 0xff).to_u8())
+    let i: u64 = 0
+    while i < payload_len && file_off + i < data.len() {
+        prg.push(data[file_off + i])
+        i = i + 1
+    }
+    Machine.autostart(mut m, prg)?
 }
 
 // Minimum time a host key stays down in the matrix, so a quick tap is

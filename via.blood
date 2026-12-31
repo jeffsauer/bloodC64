@@ -1,0 +1,277 @@
+namespace bloodC64
+
+// MOS 6522 VIA (VICE src/core/viacore.c): dual 8-bit I/O ports with
+// CA1/CA2/CB1/CB2 handshakes, Timers 1 & 2, Shift Register, IFR/IER.
+// Shared by 1541 VIA1 ($1800, IEC bus) and VIA2 ($1C00, drive mechanics).
+
+@derive(Copy)
+pub struct Via {
+    pub ora: u8
+    pub orb: u8
+    pub ddra: u8
+    pub ddrb: u8
+    pub t1c: i32
+    pub t1l_l: u8
+    pub t1l_h: u8
+    pub t1_active: bool
+    pub t2c: i32
+    pub t2l_l: u8
+    pub t2_active: bool
+    pub sr: u8
+    pub acr: u8
+    pub pcr: u8
+    pub ifr: u8
+    pub ier: u8
+    pub ca1_level: bool
+    pub cb1_level: bool
+    pub pb7_out: bool
+}
+
+pub fn Via.new() -> Via {
+    Via {
+        ora: 0,
+        orb: 0,
+        ddra: 0,
+        ddrb: 0,
+        t1c: 0xffff,
+        t1l_l: 0xff,
+        t1l_h: 0xff,
+        t1_active: false,
+        t2c: 0xffff,
+        t2l_l: 0xff,
+        t2_active: false,
+        sr: 0,
+        acr: 0,
+        pcr: 0,
+        ifr: 0,
+        ier: 0,
+        ca1_level: false,
+        cb1_level: false,
+        pb7_out: true,
+    }
+}
+
+pub fn Via.reset(mut v: Via) {
+    v.ora = 0
+    v.orb = 0
+    v.ddra = 0
+    v.ddrb = 0
+    v.t1c = 0xffff
+    v.t1l_l = 0xff
+    v.t1l_h = 0xff
+    v.t1_active = false
+    v.t2c = 0xffff
+    v.t2l_l = 0xff
+    v.t2_active = false
+    v.sr = 0
+    v.acr = 0
+    v.pcr = 0
+    v.ifr = 0
+    v.ier = 0
+    v.pb7_out = true
+}
+
+pub fn Via.irq_active(v: Via) -> bool {
+    (v.ifr & v.ier & 0x7f) != 0
+}
+
+// Effective output levels on Port A / Port B (input pins float high).
+pub fn Via.output_a(v: Via) -> u8 {
+    (v.ora & v.ddra) | (v.ddra ^ 0xff)
+}
+
+pub fn Via.output_b(v: Via) -> u8 {
+    let raw = (v.orb & v.ddrb) | (v.ddrb ^ 0xff)
+    if (v.acr & 0x80) != 0 && (v.ddrb & 0x80) != 0 {
+        let pb7: u8 = if v.pb7_out { 0x80 } else { 0x00 }
+        (raw & 0x7f) | pb7
+    } else {
+        raw
+    }
+}
+
+pub fn Via.set_ca1(mut v: Via, level: bool) {
+    let pos_edge = (v.pcr & 0x01) != 0
+    if pos_edge && !v.ca1_level && level {
+        v.ifr = v.ifr | 0x02
+    } else if !pos_edge && v.ca1_level && !level {
+        v.ifr = v.ifr | 0x02
+    }
+    v.ca1_level = level
+}
+
+pub fn Via.set_cb1(mut v: Via, level: bool) {
+    let pos_edge = (v.pcr & 0x10) != 0
+    if pos_edge && !v.cb1_level && level {
+        v.ifr = v.ifr | 0x10
+    } else if !pos_edge && v.cb1_level && !level {
+        v.ifr = v.ifr | 0x10
+    }
+    v.cb1_level = level
+}
+
+pub fn Via.clock(mut v: Via, cycles: u64) {
+    if cycles == 0 { return }
+    let cyc = (cycles).to_i32()
+
+    // Timer 1: counts phi2, period = latch + 2 cycles on 6522.
+    v.t1c = v.t1c - cyc
+    if v.t1c < 0 {
+        let latch = (((v.t1l_h).to_i32()) << 8) | ((v.t1l_l).to_i32())
+        let period = latch + 2
+        let continuous = (v.acr & 0x40) != 0
+        while v.t1c < 0 {
+            if v.t1_active {
+                v.ifr = v.ifr | 0x40
+                if !continuous {
+                    v.t1_active = false
+                }
+            }
+            if (v.acr & 0x80) != 0 {
+                v.pb7_out = !v.pb7_out
+            }
+            if continuous {
+                v.t1c = v.t1c + period
+            } else {
+                v.t1c = v.t1c + 65536
+            }
+        }
+    }
+
+    // Timer 2: counts phi2 when ACR bit 5 == 0.
+    if (v.acr & 0x20) == 0 {
+        v.t2c = v.t2c - cyc
+        if v.t2c < 0 {
+            if v.t2_active {
+                v.ifr = v.ifr | 0x20
+                v.t2_active = false
+            }
+            while v.t2c < 0 {
+                v.t2c = v.t2c + 65536
+            }
+        }
+    }
+}
+
+priv fn ca2_independent(pcr: u8) -> bool {
+    let mode = (pcr >> 1) & 0x07
+    mode == 1 || mode == 3
+}
+
+priv fn cb2_independent(pcr: u8) -> bool {
+    let mode = (pcr >> 5) & 0x07
+    mode == 1 || mode == 3
+}
+
+pub fn Via.read(mut v: Via, reg: u8, port_a_in: u8, port_b_in: u8) -> u8 {
+    let r = reg & 0x0f
+    if r == 0 {
+        // PRB: clears CB1, and CB2 unless independent interrupt mode.
+        v.ifr = v.ifr & (0x10u8 ^ 0xff)
+        if !cb2_independent(v.pcr) { v.ifr = v.ifr & (0x08u8 ^ 0xff) }
+        let out_b = if (v.acr & 0x80) != 0 {
+            let pb7: u8 = if v.pb7_out { 0x80 } else { 0x00 }
+            (v.orb & 0x7f) | pb7
+        } else {
+            v.orb
+        }
+        (out_b & v.ddrb) | (port_b_in & (v.ddrb ^ 0xff))
+    } else if r == 1 {
+        // PRA (with handshake): clears CA1, and CA2 unless independent.
+        v.ifr = v.ifr & (0x02u8 ^ 0xff)
+        if !ca2_independent(v.pcr) { v.ifr = v.ifr & (0x01u8 ^ 0xff) }
+        (v.ora & v.ddra) | (port_a_in & (v.ddra ^ 0xff))
+    } else if r == 2 {
+        v.ddrb
+    } else if r == 3 {
+        v.ddra
+    } else if r == 4 {
+        // T1CL: reading clears T1 IFR flag.
+        v.ifr = v.ifr & (0x40u8 ^ 0xff)
+        ((v.t1c & 0xff)).to_u8()
+    } else if r == 5 {
+        (((v.t1c >> 8) & 0xff)).to_u8()
+    } else if r == 6 {
+        v.t1l_l
+    } else if r == 7 {
+        v.t1l_h
+    } else if r == 8 {
+        // T2CL: reading clears T2 IFR flag.
+        v.ifr = v.ifr & (0x20u8 ^ 0xff)
+        ((v.t2c & 0xff)).to_u8()
+    } else if r == 9 {
+        (((v.t2c >> 8) & 0xff)).to_u8()
+    } else if r == 10 {
+        v.ifr = v.ifr & (0x04u8 ^ 0xff)
+        v.sr
+    } else if r == 11 {
+        v.acr
+    } else if r == 12 {
+        v.pcr
+    } else if r == 13 {
+        let irq_bit: u8 = if (v.ifr & v.ier & 0x7f) != 0 { 0x80 } else { 0x00 }
+        (v.ifr & 0x7f) | irq_bit
+    } else if r == 14 {
+        (v.ier & 0x7f) | 0x80
+    } else {
+        // r == 15: PRA without handshake.
+        (v.ora & v.ddra) | (port_a_in & (v.ddra ^ 0xff))
+    }
+}
+
+pub fn Via.write(mut v: Via, reg: u8, val: u8) {
+    let r = reg & 0x0f
+    if r == 0 {
+        v.orb = val
+        v.ifr = v.ifr & (0x10u8 ^ 0xff)
+        if !cb2_independent(v.pcr) { v.ifr = v.ifr & (0x08u8 ^ 0xff) }
+    } else if r == 1 {
+        v.ora = val
+        v.ifr = v.ifr & (0x02u8 ^ 0xff)
+        if !ca2_independent(v.pcr) { v.ifr = v.ifr & (0x01u8 ^ 0xff) }
+    } else if r == 2 {
+        v.ddrb = val
+    } else if r == 3 {
+        v.ddra = val
+    } else if r == 4 {
+        v.t1l_l = val
+    } else if r == 5 {
+        v.t1l_h = val
+        let latch = (((v.t1l_h).to_i32()) << 8) | ((v.t1l_l).to_i32())
+        v.t1c = latch + 1
+        v.t1_active = true
+        v.ifr = v.ifr & (0x40u8 ^ 0xff)
+        if (v.acr & 0x80) != 0 { v.pb7_out = false }
+    } else if r == 6 {
+        v.t1l_l = val
+    } else if r == 7 {
+        v.t1l_h = val
+        v.ifr = v.ifr & (0x40u8 ^ 0xff)
+    } else if r == 8 {
+        v.t2l_l = val
+    } else if r == 9 {
+        let latch = (((val).to_i32()) << 8) | ((v.t2l_l).to_i32())
+        v.t2c = latch + 1
+        v.t2_active = true
+        v.ifr = v.ifr & (0x20u8 ^ 0xff)
+    } else if r == 10 {
+        v.sr = val
+        v.ifr = v.ifr & (0x04u8 ^ 0xff)
+    } else if r == 11 {
+        v.acr = val
+    } else if r == 12 {
+        v.pcr = val
+    } else if r == 13 {
+        // Writing 1s clears IFR bits (bit 7 ignored).
+        v.ifr = v.ifr & ((val & 0x7f) ^ 0xff)
+    } else if r == 14 {
+        if (val & 0x80) != 0 {
+            v.ier = (v.ier | (val & 0x7f)) & 0x7f
+        } else {
+            v.ier = v.ier & ((val & 0x7f) ^ 0xff)
+        }
+    } else {
+        // r == 15: PRA without handshake.
+        v.ora = val
+    }
+}

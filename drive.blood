@@ -1,0 +1,390 @@
+namespace bloodC64
+
+// Commodore 1541 floppy drive (VICE src/drive/drive.c, drivecpu.c,
+// src/drive/iec/via1d1541.c, src/drive/iecieee/via2d.c, rotation.c,
+// src/iecbus/iecbus.c, drivesync.c).
+//
+// Hardware: MOS 6502 @ 1.000000 MHz, 2KB RAM ($0000-$07FF),
+// VIA1 ($1800, IEC serial bus + ATNA XOR + ATN CA1 IRQ),
+// VIA2 ($1C00, stepper, spindle motor, LED, speed zone, SYNC, GCR R/W head),
+// 16KB 1541 DOS ROM ($C000-$FFFF, mirrored $8000-$BFFF).
+// Writes go to the in-memory GCR track image (D64 file on host is not modified).
+
+pub struct Drive1541 {
+    pub enabled: bool
+    pub ram: Vec<u8>
+    pub rom: Vec<u8>
+    pub cpu: Cpu
+    pub via1: Via
+    pub via2: Via
+    pub disk: GcrDisk
+    pub cycles: u64
+    pub last_c64_cycles: u64
+    pub sync_accum: u64
+    pub sync_factor: u64
+    // Head & rotation state
+    pub half_track: u64
+    pub head_pos: u64
+    pub rot_accum: u64
+    pub motor_on: bool
+    pub led_on: bool
+    pub speed_zone: u8
+    pub old_stepper: u8
+    pub sync_found: bool
+    pub trailing_ones: u8
+    pub gcr_read_byte: u8
+    pub gcr_write_byte: u8
+    pub byte_ready_level: bool
+    pub irq_line: bool
+    // IEC wired-AND bus state (VICE iecbus.c)
+    pub iec_cpu_bus: u8
+    pub iec_drv_data: u8
+    pub iec_drv_bus: u8
+    pub iec_cpu_port: u8
+    pub iec_drv_port: u8
+    pub iec_old_atn: u8
+}
+
+pub fn Drive1541.new(cpu_freq: u64) -> Drive1541 {
+    let factor: u64 = if cpu_freq > 0 { (65536u64 * 1000000u64) / cpu_freq } else { 66517u64 }
+    Drive1541 {
+        enabled: false,
+        ram: Vec.new<u8>(),
+        rom: Vec.new<u8>(),
+        cpu: Cpu.new_drive(),
+        via1: Via.new(),
+        via2: Via.new(),
+        disk: GcrDisk.empty(),
+        cycles: 0,
+        last_c64_cycles: 0,
+        sync_accum: 0,
+        sync_factor: factor,
+        half_track: 36, // track 18.0
+        head_pos: 0,
+        rot_accum: 0,
+        motor_on: false,
+        led_on: false,
+        speed_zone: 0,
+        old_stepper: 0,
+        sync_found: false,
+        trailing_ones: 0,
+        gcr_read_byte: 0,
+        gcr_write_byte: 0,
+        byte_ready_level: false,
+        irq_line: false,
+        iec_cpu_bus: 0xd0,
+        iec_drv_data: 0x00,
+        iec_drv_bus: 0xc0,
+        iec_cpu_port: 0xd0,
+        iec_drv_port: 0x85,
+        iec_old_atn: 0x10,
+    }
+}
+
+pub fn Drive1541.set_rom(mut d: Drive1541, rom: [u8]) {
+    d.rom.clear()
+    for b in rom { d.rom.push(b) }
+    d.enabled = d.rom.len() >= 16384
+    if d.enabled && d.ram.len() < 2048 {
+        d.ram = Vec.filled<u8>(2048, 0)
+    }
+}
+
+pub fn Drive1541.attach_d64(mut d: Drive1541, data: [u8]) {
+    d.disk = GcrDisk.from_d64(data)
+    d.head_pos = 0
+    d.rot_accum = 0
+    d.sync_found = false
+}
+
+pub fn Drive1541.reset(mut d: Drive1541, c64_cycles: u64) {
+    for i in 0..d.ram.len() { d.ram[i] = 0 }
+    Via.reset(mut d.via1)
+    Via.reset(mut d.via2)
+    d.cycles = 0
+    d.last_c64_cycles = c64_cycles
+    d.sync_accum = 0
+    d.half_track = 36
+    d.head_pos = 0
+    d.rot_accum = 0
+    d.motor_on = false
+    d.led_on = false
+    d.speed_zone = 0
+    d.old_stepper = 0
+    d.sync_found = false
+    d.gcr_read_byte = 0
+    d.gcr_write_byte = 0
+    d.byte_ready_level = false
+    d.irq_line = false
+    d.iec_cpu_bus = 0xd0
+    d.iec_old_atn = 0x10
+    if d.enabled {
+        // On VIA1 reset, DDRB=0 -> output_b=0xFF -> drv_data=0x00.
+        d.iec_drv_data = 0x00
+        Drive1541.iec_recalc(mut d)
+        // Reset 1541 6502 PC from ROM vector $FFFC/$FFFD.
+        d.cpu = Cpu.new_drive()
+        let lo = Drive1541.read(mut d, 0xfffc).to_u64()
+        let hi = Drive1541.read(mut d, 0xfffd).to_u64()
+        d.cpu.pc = ((hi << 8) | lo).to_u16()
+        d.cpu.p = 0x24
+        d.cpu.sp = 0xfd
+    } else {
+        d.iec_drv_bus = 0xc0
+        d.iec_cpu_port = 0xd0
+        d.iec_drv_port = 0x85
+    }
+}
+
+// Recompute wired-AND IEC bus lines (VICE src/iecbus/iecbus.c & via1d1541.c).
+// cpu_bus: bit 7=DATA, bit 6=CLK, bit 4=ATN (1=released/high, 0=pulled low).
+// drv_data: ~Via.output_b(via1) (PB1=DATA_OUT, PB3=CLK_OUT, PB4=ATNA).
+pub fn Drive1541.iec_recalc(mut d: Drive1541) {
+    if d.enabled {
+        let dd = d.iec_drv_data
+        let clk_part: u8 = (dd << 3) & 0x40
+        let atna_xor: u8 = (((dd ^ 0xff) ^ d.iec_cpu_bus) << 3) & 0x80
+        let data_part: u8 = ((dd << 6) & atna_xor) & 0x80
+        d.iec_drv_bus = clk_part | data_part
+    } else {
+        d.iec_drv_bus = 0xc0
+    }
+    d.iec_cpu_port = d.iec_cpu_bus & (d.iec_drv_bus | 0x3f)
+    d.iec_drv_port = ((d.iec_cpu_port >> 4) & 0x04)
+                   | (d.iec_cpu_port >> 7)
+                   | ((d.iec_cpu_bus << 3) & 0x80)
+}
+
+// Update IEC bus from C64 CIA2 Port A ($DD00 / $DD02).
+pub fn Drive1541.iec_from_cia2(mut d: Drive1541, cia2: Cia) {
+    let pa_out: u8 = (cia2.port_a & cia2.ddra) | (cia2.ddra ^ 0xff)
+    let tmp: u8 = pa_out ^ 0xff
+    d.iec_cpu_bus = ((tmp << 2) & 0x80) | ((tmp << 2) & 0x40) | ((tmp << 1) & 0x10)
+    let new_atn = d.iec_cpu_bus & 0x10
+    if d.iec_old_atn != new_atn {
+        d.iec_old_atn = new_atn
+        // VICE iecbus.c:265: ATN asserted (new_atn == 0) drives CA1 high (rising edge).
+        Via.set_ca1(mut d.via1, new_atn == 0)
+        d.irq_line = Via.irq_active(d.via1) || Via.irq_active(d.via2)
+    }
+    Drive1541.iec_recalc(mut d)
+}
+
+// Update IEC bus from 1541 VIA1 Port B ($1800 / $1802).
+pub fn Drive1541.iec_from_via1(mut d: Drive1541) {
+    let pb_out = Via.output_b(d.via1)
+    d.iec_drv_data = pb_out ^ 0xff
+    Drive1541.iec_recalc(mut d)
+}
+
+// C64 reads CIA2 $DD00 with IEC CLK (bit 6) and DATA (bit 7) wired-AND.
+pub fn Drive1541.cia2_read_pa(d: Drive1541, cia2: Cia) -> u8 {
+    let base: u8 = (cia2.port_a | (cia2.ddra ^ 0xff)) & 0x3f
+    base | (d.iec_cpu_port & 0xc0)
+}
+
+// 1541 VIA1 Port B input pins (device #8 -> driveid = 0 in bits 5-6).
+priv fn via1_port_b_in(d: Drive1541) -> u8 {
+    (d.iec_drv_port ^ 0x85) | 0x1a
+}
+
+// 1541 VIA2 Port B input pins: bit 7 = !SYNC, bit 4 = write-protect sense.
+priv fn via2_port_b_in(d: Drive1541) -> u8 {
+    let sync_bit: u8 = if d.sync_found { 0x00 } else { 0x80 }
+    let wp_bit: u8 = if d.disk.loaded && d.disk.write_protected { 0x00 } else { 0x10 }
+    sync_bit | wp_bit | 0x6f
+}
+
+// Apply VIA2 Port B output changes (motor, LED, speed zone, stepper coils).
+priv fn via2_apply_pb(mut d: Drive1541) {
+    let pb = Via.output_b(d.via2)
+    d.motor_on = (pb & 0x04) != 0
+    d.led_on = (pb & 0x08) != 0
+    d.speed_zone = (pb >> 5) & 0x03
+    let new_step = pb & 0x03
+    if d.motor_on {
+        let old_pos = ((d.half_track - 2) & 3).to_u8()
+        let diff = (new_step + 4 - old_pos) & 0x03
+        if diff == 1 && d.half_track < 82 {
+            d.half_track = d.half_track + 1
+            d.sync_found = false
+        } else if diff == 3 && d.half_track > 2 {
+            d.half_track = d.half_track - 1
+            d.sync_found = false
+        }
+    }
+    d.old_stepper = new_step
+}
+
+// Advance disk rotation by cycles 1541 clock cycles.
+pub fn Drive1541.rotate(mut d: Drive1541, cycles: u64) {
+    if !d.motor_on || cycles == 0 {
+        if !d.motor_on { d.sync_found = false }
+        return
+    }
+    let cpb = gcr_cycles_per_byte(d.speed_zone)
+    d.rot_accum = d.rot_accum + cycles
+    while d.rot_accum >= cpb {
+        d.rot_accum = d.rot_accum - cpb
+        if d.disk.loaded && d.half_track < d.disk.tracks.len() {
+            let tlen = d.disk.tracks[d.half_track].len()
+            if tlen > 0 {
+                if d.head_pos >= tlen { d.head_pos = d.head_pos % tlen }
+                if (d.via2.pcr & 0x20) != 0 {
+                    // Read mode
+                    let b = d.disk.tracks[d.half_track][d.head_pos]
+                    d.head_pos = d.head_pos + 1
+                    if d.head_pos >= tlen { d.head_pos = 0 }
+                    // Hardware 1541 SYNC detector requires >= 10 consecutive 1-bits.
+                    // Valid GCR data can contain a single 0xFF byte (8 ones), which
+                    // must NOT be mistaken for SYNC!
+                    let is_sync = false
+                    if b == 0xff {
+                        let run = d.trailing_ones.to_u64() + 8
+                        if run >= 10 {
+                            is_sync = true
+                            d.trailing_ones = 10
+                        } else {
+                            d.trailing_ones = run.to_u8()
+                        }
+                    } else {
+                        let t: u8 = 0
+                        let tmp = b
+                        while (tmp & 0x01) != 0 {
+                            t = t + 1
+                            tmp = tmp >> 1
+                        }
+                        d.trailing_ones = t
+                    }
+                    if is_sync {
+                        d.sync_found = true
+                        d.byte_ready_level = false
+                    } else {
+                        d.sync_found = false
+                        d.gcr_read_byte = b
+                        d.byte_ready_level = true
+                        if (d.via2.pcr & 0x02) != 0 {
+                            d.cpu.p = d.cpu.p | 0x40
+                        }
+                    }
+                } else {
+                    // Write mode (writes to in-memory GCR track)
+                    d.sync_found = false
+                    if !d.disk.write_protected {
+                        d.disk.tracks[d.half_track][d.head_pos] = d.gcr_write_byte
+                    }
+                    d.head_pos = d.head_pos + 1
+                    if d.head_pos >= tlen { d.head_pos = 0 }
+                    d.byte_ready_level = true
+                    if (d.via2.pcr & 0x02) != 0 {
+                        d.cpu.p = d.cpu.p | 0x40
+                    }
+                }
+            } else {
+                d.sync_found = false
+                d.gcr_read_byte = 0x00
+            }
+        } else {
+            d.sync_found = false
+            d.gcr_read_byte = 0x00
+        }
+    }
+}
+
+pub fn Drive1541.read(mut d: Drive1541, addr: u16) -> u8 {
+    if addr < 0x1800 {
+        d.ram[(addr & 0x07ff).to_u64()]
+    } else if addr < 0x1c00 {
+        let reg = (addr & 0x000f).to_u8()
+        let v = Via.read(mut d.via1, reg, 0xff, via1_port_b_in(d))
+        d.irq_line = Via.irq_active(d.via1) || Via.irq_active(d.via2)
+        v
+    } else if addr < 0x2000 {
+        let reg = (addr & 0x000f).to_u8()
+        if reg == 1 || reg == 15 {
+            d.byte_ready_level = false
+        }
+        let v = Via.read(mut d.via2, reg, d.gcr_read_byte, via2_port_b_in(d))
+        d.irq_line = Via.irq_active(d.via1) || Via.irq_active(d.via2)
+        v
+    } else if addr >= 0x8000 {
+        if d.rom.len() >= 16384 {
+            d.rom[(addr & 0x3fff).to_u64()]
+        } else {
+            0xff
+        }
+    } else {
+        ((addr >> 8) & 0xff).to_u8()
+    }
+}
+
+pub fn Drive1541.write(mut d: Drive1541, addr: u16, val: u8) {
+    if addr < 0x1800 {
+        d.ram[(addr & 0x07ff).to_u64()] = val
+    } else if addr < 0x1c00 {
+        let reg = (addr & 0x000f).to_u8()
+        Via.write(mut d.via1, reg, val)
+        if reg == 0 || reg == 2 {
+            Drive1541.iec_from_via1(mut d)
+        }
+        d.irq_line = Via.irq_active(d.via1) || Via.irq_active(d.via2)
+    } else if addr < 0x2000 {
+        let reg = (addr & 0x000f).to_u8()
+        Via.write(mut d.via2, reg, val)
+        if reg == 0 || reg == 2 {
+            via2_apply_pb(mut d)
+        } else if reg == 1 || reg == 15 {
+            d.gcr_write_byte = val
+            d.byte_ready_level = false
+        }
+        d.irq_line = Via.irq_active(d.via1) || Via.irq_active(d.via2)
+    }
+}
+
+// Step the 1541 CPU by one instruction plus VIA/rotation/IRQ housekeeping.
+pub fn Drive1541.step_one(mut m: Machine) -> u64 {
+    let dcpu = m.drive1541.cpu
+    let c = Cpu.step(mut dcpu, mut m)
+    m.drive1541.cpu = dcpu
+    Via.clock(mut m.drive1541.via1, c)
+    Via.clock(mut m.drive1541.via2, c)
+    Drive1541.rotate(mut m.drive1541, c)
+    m.drive1541.irq_line = Via.irq_active(m.drive1541.via1) || Via.irq_active(m.drive1541.via2)
+    let total = c
+    if m.drive1541.irq_line && !Cpu.get_flag(m.drive1541.cpu, 4) {
+        let pc = m.drive1541.cpu.pc
+        Drive1541.write(mut m.drive1541, (0x100 + m.drive1541.cpu.sp.to_u64()).to_u16(), ((pc >> 8) & 0xff).to_u8())
+        m.drive1541.cpu.sp = (m.drive1541.cpu.sp.to_u64() + 255).to_u8()
+        Drive1541.write(mut m.drive1541, (0x100 + m.drive1541.cpu.sp.to_u64()).to_u16(), (pc & 0xff).to_u8())
+        m.drive1541.cpu.sp = (m.drive1541.cpu.sp.to_u64() + 255).to_u8()
+        Drive1541.write(mut m.drive1541, (0x100 + m.drive1541.cpu.sp.to_u64()).to_u16(), (m.drive1541.cpu.p & 0xef) | 0x20)
+        m.drive1541.cpu.sp = (m.drive1541.cpu.sp.to_u64() + 255).to_u8()
+        Cpu.set_flag(mut m.drive1541.cpu, 4, true)
+        let lo = Drive1541.read(mut m.drive1541, 0xfffe).to_u64()
+        let hi = Drive1541.read(mut m.drive1541, 0xffff).to_u64()
+        m.drive1541.cpu.pc = ((hi << 8) | lo).to_u16()
+        Via.clock(mut m.drive1541.via1, 7)
+        Via.clock(mut m.drive1541.via2, 7)
+        Drive1541.rotate(mut m.drive1541, 7)
+        m.drive1541.irq_line = Via.irq_active(m.drive1541.via1) || Via.irq_active(m.drive1541.via2)
+        total = total + 7
+    }
+    m.drive1541.cycles = m.drive1541.cycles + total
+    total
+}
+
+// Catch the 1541 up to the C64's current cycle count using fixed-point 16.16
+// sync_factor (VICE drivesync.c: 1.000000 MHz drive vs PAL 985248 Hz C64).
+pub fn Drive1541.catch_up(mut m: Machine) {
+    if !m.drive1541.enabled { return }
+    if m.cycles <= m.drive1541.last_c64_cycles { return }
+    let dt = m.cycles - m.drive1541.last_c64_cycles
+    m.drive1541.last_c64_cycles = m.cycles
+    let acc = m.drive1541.sync_accum + dt * m.drive1541.sync_factor
+    let target_delta = acc >> 16
+    m.drive1541.sync_accum = acc & 0xffff
+    let target = m.drive1541.cycles + target_delta
+    while m.drive1541.cycles < target {
+        let _ = Drive1541.step_one(mut m)
+    }
+}
