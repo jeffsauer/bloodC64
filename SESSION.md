@@ -1,6 +1,31 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: CPU decimal mode and illegal opcodes)
+
+`blood check` ok, **42/42 tests**. Committed and pushed as `b0d11d3`.
+Item #7 from the VICE parity review.
+
+- **Decimal ADC/SBC** (`cpu.blood`): now per VICE `6510core.c` NMOS
+  behavior. ADC: Z from the binary sum, N/V from the intermediate before
+  the high-nibble fix. SBC: N/V/Z/C from the binary subtraction, only A
+  BCD-corrected.
+- **Illegal opcodes**: SLO/SRE/RLA/RRA now combine with A (ORA/EOR/AND/ADC,
+  RRA decimal aware); DCP is DEC+CMP; ISC is INC+SBC (decimal aware);
+  `$DB`/`$FB` were wrongly JAM; `$EB` is unofficial SBC. ARR binary and
+  decimal flags, SBX `(A&X)-imm`, ANE `$EF` / LXA `$EE` constants,
+  SHA/SHX/SHY/TAS `(high+1)` with page-cross address corruption, TAS sets
+  SP, LAS, NOP variants (operand reads, lengths, cycles), exact JAM list.
+  ANC/ALR/LAX/SAX already matched.
+- **BRK** pushes PC+2 with B set; **`$89`** is a 2-byte NOP, not BIT.
+- Klaus Dormann's `6502_functional_test.bin` (from
+  `zinc64/original/bin`, run at `$0400` as a temporary test) reaches the
+  success loop at `$3463`.
+- Not done: VICE-style interrupt polling (IRQ sampled before the last
+  cycle, branch-taken quirk); interrupts are still taken after the whole
+  instruction in `machine.blood`.
+- Note: the existing `dbg_tests` write to `/tmp/opencode`, which must exist.
+
 ## Current status (2026-12-31, later: tetris after high-score prompt)
 
 `blood check` ok, **29/29 tests**. Committed and pushed as `0fe352a`.
