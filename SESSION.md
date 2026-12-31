@@ -1,6 +1,38 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: x64sc parity — palette, line, audio)
+
+Everything builds: `blood check` ok, **26/26 tests**, `blood lint` only
+pre-existing warnings. Compared side by side with x64sc in the `bloodC64`
+omabox box, both running `tetris.prg` (apps run only inside omabox, never
+on the host desktop). Committed and pushed as `452e726`.
+
+- **Palette** (`gui.blood`): was the washed 6569r5 conversion without
+  x64sc's default `VICIIColorSaturation=1250` / `VICIIColorContrast=1250`
+  (pepto-pal). Now uses x64sc's default even-line palette; blue
+  (44,61,236) and light blue (115,133,255) match VICE exactly, yellow is
+  (255,255,85) vs VICE (255,255,70).
+- **Stray blue line under REMEMBER** (`vic.blood`): the title IRQ writes
+  `$D018=$18` (inverted charset at `$2000`, space = `$FF`) at cycles 57–62
+  of raster 106. bloodC64 applied writes landing past the right edge to the
+  line just drawn; VICE applies `changes->next_line` after
+  `current_line++`. Those writes now update the carried render state after
+  the current line, so line 106 is clear.
+- **No audio** (`sid.blood`): reSIDfp mixes the EXT-IN DC term into the
+  mixer unless EXT-IN is filtered; without it the inverting mixer railed
+  and only a click got through. Added when `filte` is clear. Title music
+  verified with `parec` on `omabox-speaker.monitor` in an `--audio` box
+  (peaks ~15–16k, rms ~4.2k); console `sid.wav` also has the music.
+  (`pw-record` on that monitor recorded zeros; use `parec`.) A GUI run
+  started outside the project dir has no `res/` ROMs and never reaches the
+  title — not an audio bug.
+- **Speed**: measured 50.12 fps (tetris title) / 50.13 fps (READY) vs PAL
+  50.125 Hz with a temporary counter (removed); no pacing change needed.
+  If it feels slow, rebuild (`blood build --release --opt 2`).
+- **D64**: `-autostart TETRIS1.D64` does not work yet (treated as a PRG,
+  garbage screen) — no 1541/IEC emulation. Use `tetris.prg` for now.
+
 ## Current status (2026-12-31, later: tetris title bands fixed)
 
 Everything builds: `blood check` ok, **26/26 tests**, `blood build` ok,
