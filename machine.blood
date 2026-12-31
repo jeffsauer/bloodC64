@@ -223,6 +223,11 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
     if m.pending_prg.len() > 0 && m.cycles >= m.pending_delay {
         Machine.load_prg(mut m, m.pending_prg.clone())?
         m.pending_prg.clear()
+        // VICE -autostart (AUTOSTART_MODE_RUN) types RUN once the
+        // machine reaches READY: kbdbuf_feed("RUN\r") at the READY
+        // prompt. Do the same here.
+        Machine.queue_text(mut m, "RUN\r")
+        m.queue_delay = m.cycles + 1000
     }
     cycles
 }
@@ -242,20 +247,31 @@ pub fn Machine.take_samples(mut m: Machine) -> Vec<i16> {
     s
 }
 
-// Load a PRG (2-byte LE load address + data) into RAM and set BASIC
-// text pointers $2A/$2B (start) and $2D/$2E (end), as VICE injection does.
+// Load a PRG (2-byte LE load address + data) into RAM. Mirrors VICE
+// autostart_prg_perform_injection + mem_set_basic_text: the original
+// BASIC start pointer ($2B/$2C) is preserved, data is injected at the
+// PRG's own start address, and the end is set to start+size. End is
+// mirrored to $2F/$30/$31/$32 and $AE/$AF.
 pub fn Machine.load_prg(mut m: Machine, data: [u8]) fails { std.Malformed } {
     if data.len() < 2 { fail std.Malformed { at: 0 } }
     let addr = (data[0].to_u64() | (data[1].to_u64() << 8)).to_u16()
+    let orig_start = (m.ram[0x2b].to_u64() | (m.ram[0x2c].to_u64() << 8)).to_u16()
     for i in 2..data.len() { Machine.inject(mut m, (addr.to_u64() + i - 2).to_u16(), data[i]) }
-    // $2B/$2C = start of BASIC program text (low/high); $2D/$2E = end.
-    // ($2B is shared with the KERNAL load-address pair, but BASIC's
-    // start pointer wins here: load address == first line.)
-    Machine.inject(mut m, 0x002b, addr.to_u8())
-    Machine.inject(mut m, 0x002c, (addr >> 8).to_u8())
     let end = (addr.to_u64() + data.len() - 2).to_u16()
+    // $2B/$2C = start (preserved); $2D/$2E = end. Mirrors: $AC/$AD=start,
+    // $AE/$AF=end, $2F/$31=end low, $30/$32=end high.
+    Machine.inject(mut m, 0x002b, orig_start.to_u8())
+    Machine.inject(mut m, 0x002c, (orig_start >> 8).to_u8())
     Machine.inject(mut m, 0x002d, end.to_u8())
     Machine.inject(mut m, 0x002e, (end >> 8).to_u8())
+    Machine.inject(mut m, 0x002f, end.to_u8())
+    Machine.inject(mut m, 0x0030, (end >> 8).to_u8())
+    Machine.inject(mut m, 0x0031, end.to_u8())
+    Machine.inject(mut m, 0x0032, (end >> 8).to_u8())
+    Machine.inject(mut m, 0x00ac, orig_start.to_u8())
+    Machine.inject(mut m, 0x00ad, (orig_start >> 8).to_u8())
+    Machine.inject(mut m, 0x00ae, end.to_u8())
+    Machine.inject(mut m, 0x00af, (end >> 8).to_u8())
 }
 
 // Paste BASIC source: tokenize to a .prg and load it at $0801, so
@@ -269,11 +285,9 @@ pub fn Machine.autostart(mut m: Machine, data: [u8]) fails { std.Malformed } {
     // Defer the load until cold start is done: $A644 resets $2D/$2E
     // (BASIC end pointer) to start+2, so loading now would make the
     // program look empty. Machine.step applies pending_prg at
-    // pending_delay, and RUN is typed after that.
+    // pending_delay and then auto-types RUN (VICE AUTOSTART_MODE_RUN).
     for b in data { m.pending_prg.push(b) }
     m.pending_delay = 3000000
-    m.queue_delay = 3100000
-    Machine.queue_text(mut m, "RUN\r")
 }
 
 pub fn Machine.queue_text(mut m: Machine, text: str) {

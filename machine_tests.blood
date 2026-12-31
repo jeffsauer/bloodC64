@@ -32,8 +32,21 @@ test "load prg sets basic pointers" {
     Machine.load_prg(mut m, [0x01, 0x08, 0x00, 0x00, 0x0a, 0x00, 0x9e])?
     assert m.ram[0x0801] == 0
     assert m.ram[0x0803] == 0x0a
-    assert m.ram[0x002b] == 0x01
-    assert m.ram[0x002c] == 0x08
+    // VICE: $2B/$2C = original BASIC start (preserved, fresh machine: 0x0000)
+    assert m.ram[0x002b] == 0x00
+    assert m.ram[0x002c] == 0x00
+    // $2D/$2E = end = start_addr + size = 0x0801 + 5 = 0x0806
+    assert m.ram[0x002d] == 0x06
+    assert m.ram[0x002e] == 0x08
+    // mirrors: $AC/$AD = start, $AE/$AF/$2F/$30/$31/$32 = end
+    assert m.ram[0x00ac] == 0x00
+    assert m.ram[0x00ad] == 0x00
+    assert m.ram[0x00ae] == 0x06
+    assert m.ram[0x00af] == 0x08
+    assert m.ram[0x002f] == 0x06
+    assert m.ram[0x0030] == 0x08
+    assert m.ram[0x0031] == 0x06
+    assert m.ram[0x0032] == 0x08
 }
 
 test "vic border and display" {
