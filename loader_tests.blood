@@ -115,10 +115,15 @@ test "cia timer underflow sets irq" {
     Cia.write(mut cia, 0xdc0e, 0x21)
     Cia.write(mut cia, 0xdc02, 1)
     Cia.write(mut cia, 0xdc03, 0)
-    Cia.write(mut cia, 0xdc0d, 1)
+    // ICR bit 7 set enables the selected mask bits (VICE ciacore.c).
+    // Writing $01 would clear timer A from the mask, not enable it.
+    Cia.write(mut cia, 0xdc0d, 0x81)
     Cia.clock(mut cia)
     Cia.clock(mut cia)
     assert Cia.irq_active(cia)
+    // Writing $01 clears the timer A mask bit, so the IRQ is no longer asserted.
+    Cia.write(mut cia, 0xdc0d, 0x01)
+    assert !Cia.irq_active(cia)
 }
 
 test "keymap letters" {

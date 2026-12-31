@@ -70,6 +70,12 @@ pub struct Vic {
     // Changes scheduled for the NEXT line (char/pixel position >= range).
     pub next_line_fg: Vec<FgChange>
     pub next_line_bg: Vec<BgChange>
+    // Per-pixel foreground mask (VICE raster_t.gfx_msk): 1 = graphics
+    // foreground pixel, 0 = background. Sprites with priority bit set
+    // ($D01B) are hidden behind foreground pixels. Kept separately from
+    // the colors because foreground pixels can be the same color as the
+    // background (e.g. black text used as a mask for sprites behind it).
+    pub fg_mask: Vec<u8>
 }
 
 pub fn Vic.new(move model: Model) -> Vic {
@@ -99,6 +105,7 @@ pub fn Vic.new(move model: Model) -> Vic {
         border_changes: Vec.new<BgChange>(),
         next_line_fg: Vec.new<FgChange>(),
         next_line_bg: Vec.new<BgChange>(),
+        fg_mask: Vec.filled<u8>(model.frame_width * model.screen_lines, 0),
     }
 }
 
@@ -125,6 +132,7 @@ pub fn Vic.reset(mut vic: Vic) {
     vic.border_changes.clear()
     vic.next_line_fg.clear()
     vic.next_line_bg.clear()
+    vic.fg_mask = Vec.filled<u8>(vic.model.frame_width * vic.model.screen_lines, 0)
     vic.frame = Vec.filled<u8>(vic.model.frame_width * vic.model.screen_lines, 0)
 }
 
@@ -135,8 +143,9 @@ pub fn Vic.read(vic: Vic, addr: u16) -> u8 {
             if vic.raster_y >= 256 { base | 0x80 } else { base & 0x7f }
         }
         0x12 => (vic.raster_y & 0xff).to_u8()
-        0x19 => { // $D019: clear on read
-            vic.irq_pending
+        0x19 => { // $D019: flags, bit 7 set when the IRQ line is asserted, bits 4-6 read as 1
+            let hi: u8 = if (vic.irq_pending & vic.regs[0x1a] & 0x0f) != 0 { 0x80 } else { 0 }
+            (vic.irq_pending & 0x0f) | 0x70 | hi
         }
         _ => vic.regs[(addr & 0x3f).to_u64()]
     }
@@ -165,7 +174,11 @@ fn raster_x(cycle: u64) -> u64 {
 
 pub fn Vic.write(mut vic: Vic, addr: u16, v: u8) {
     let reg = (addr & 0x3f).to_u64()
-    if reg == 0x19 { vic.regs[0x19] = vic.regs[0x19] & v; return }
+    if reg == 0x19 {
+        // $D019: writing a 1 acknowledges (clears) that interrupt flag (VICE d019_store).
+        vic.irq_pending = vic.irq_pending & ((v & 0x0f) ^ 0xff)
+        return
+    }
     if reg == 0x18 {
         // $D018: screen/char base base -> foreground pointer changes.
         if vic.regs[0x18] == v { return }
@@ -263,7 +276,9 @@ pub fn Vic.write(mut vic: Vic, addr: u16, v: u8) {
     vic.regs[reg] = v
 }
 
-pub fn Vic.irq_active(vic: Vic) -> bool { (vic.regs[0x19] & 0x80) != 0 && (vic.irq_pending & 1) != 0 }
+// IRQ line is asserted when a pending flag is enabled in the mask $D01A
+// (VICE vicii-irq.c vicii_irq_set_line: irq_status & regs[0x1a]).
+pub fn Vic.irq_active(vic: Vic) -> bool { (vic.irq_pending & vic.regs[0x1a] & 0x0f) != 0 }
 
 // Bad line (VICE vicii-badline.c do_matrix_fetch): display enabled, raster
 // line in 0x30..0xf7, (line & 7) == vertical smooth ($D011 bits 0-2).
@@ -359,6 +374,9 @@ priv fn render_text_line(mut m: Machine, y: u64) {
     let border_i = 0
     let fg_i = 0
     let idle = m.vic.idle_state
+    for x in 0..w {
+        if base_y + x < m.vic.fg_mask.len() { m.vic.fg_mask[base_y + x] = 0 }
+    }
 
     // Render the whole line (border + gfx region) in one pass.
     for x in 0..w {
@@ -452,6 +470,26 @@ priv fn render_text_line(mut m: Machine, y: u64) {
                     pixel = if (byte.to_u64() >> bit) & 1 != 0 { ink } else { cur_bg_color }
                 }
                 m.vic.frame[base_y + x] = pixel
+                // Foreground mask (VICE vicii-draw.c gfx_msk): hires
+                // pixels are foreground where the data bit is set;
+                // multicolor pixels are foreground where the bit pair is
+                // 10 or 11, i.e. its high bit is set (mcmsktable).
+                let fg: bool = if bitmap {
+                    let byte_i = (x - 92) / 8
+                    let j = (((m.vic.memptr + byte_i) << 3) + m.vic.ycounter.to_u64()) & 0xffff
+                    let in_high_bank = (j & 0x1000) != 0
+                    let bitmap_base = (m.vic.regs[0x18] & 0x0e).to_u64() << 10
+                    let byte = vic_read(mut m, bitmap_base + (if in_high_bank { 0x1000 } else { 0 }) + (j & 0xfff))
+                    if multicolor { (byte.to_u64() >> (bit | 1)) & 1 != 0 } else { (byte.to_u64() >> bit) & 1 != 0 }
+                } else {
+                    let cell_y = (y - 51) / 8
+                    let cell_line = (y - 51) % 8
+                    let code = vic_read(mut m, cur_screen_base + cell_y * 40 + cell_x)
+                    let byte = vic_read(mut m, cur_char_base + (code.to_u64() * 8 + cell_line))
+                    let color_ram = m.color[cell_y * 40 + cell_x]
+                    if multicolor && (color_ram & 0x08) != 0 { (byte.to_u64() >> (bit | 1)) & 1 != 0 } else { (byte.to_u64() >> bit) & 1 != 0 }
+                }
+                if fg && base_y + x < m.vic.fg_mask.len() { m.vic.fg_mask[base_y + x] = 1 }
             }
         }
     }
@@ -488,6 +526,16 @@ priv fn render_text_line(mut m: Machine, y: u64) {
 
     // Sprites over the line
     render_sprites(mut m, y)
+    // VICE raster_line_draw_borders: the border is painted after sprites,
+    // so sprites are hidden in the closed border.
+    let bw = m.vic.model.frame_width
+    let bcol = m.vic.render_border
+    if y < 51 || y >= 251 || (m.vic.regs[0x11] & 0x10) == 0 {
+        for x in 0..bw { m.vic.frame[y * bw + x] = bcol }
+    } else {
+        for x in 0..92 { m.vic.frame[y * bw + x] = bcol }
+        for x in 412..bw { m.vic.frame[y * bw + x] = bcol }
+    }
 }
 
 priv fn render_sprites(mut m: Machine, y: u64) {
@@ -570,9 +618,10 @@ priv fn render_sprites(mut m: Machine, y: u64) {
             if in_background {
                 // Behind text/gfx: only draw where the frame holds a
                 // background/border color (text ink hides the sprite).
-                let cur = m.vic.frame[frame_idx]
-                let is_bg_ish = cur == m.vic.render_bg_color || cur == m.vic.render_idle_bg || cur == m.vic.render_xsmooth_color || cur == m.vic.render_border
-                if !is_bg_ish { continue }
+                // Behind text/gfx: only draw where the graphics pixel is
+                // background (VICE vicii-sprites.c: background sprites
+                // are drawn only where gfx_msk is clear).
+                if frame_idx < m.vic.fg_mask.len() && m.vic.fg_mask[frame_idx] != 0 { continue }
             }
             m.vic.frame[frame_idx] = pixel
         }
@@ -597,7 +646,7 @@ pub fn Vic.tick(mut m: Machine, cycles: u64) {
         if m.vic.raster_y >= m.vic.model.screen_lines { m.vic.raster_y = 0 }
         // Raster IRQ: line compare uses $D011 bit 8 + $D012
         let irq_line = ((m.vic.regs[0x11] & 0x80).to_u64() << 8) | m.vic.regs[0x12].to_u64()
-        if (m.vic.regs[0x19] & 1) != 0 && m.vic.raster_y == irq_line {
+        if m.vic.raster_y == irq_line {
             m.vic.irq_pending = m.vic.irq_pending | 1
         }
     }

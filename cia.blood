@@ -129,7 +129,12 @@ pub fn Cia.write(mut cia: Cia, addr: u16, v: u8) {
         7 => { cia.tod_alarm = (cia.tod_alarm & 0xff) | ((v.to_u64() << 8).to_u16()) }
         8 => { cia.ddra = v }
         9 => { cia.ddrb = v }
-        0x0d => { cia.irq_mask = v & 0x7f; if v & 0x80 != 0 { cia.irq_pending = 0 } }
+        0x0d => {
+            // CIA ICR write (VICE ciacore.c): bit 7 set = set mask bits,
+            // bit 7 clear = clear mask bits. Pending flags are not cleared by a write.
+            if (v & 0x80) != 0 { cia.irq_mask = cia.irq_mask | (v & 0x7f) }
+            else { cia.irq_mask = cia.irq_mask & (v ^ 0x7f) }
+        }
         0x0e => { cia.cra = v; if (v & 0x10) != 0 { cia.timer_a = cia.latch_a; cia.presc_a = 0 } }
         0x0f => { cia.crb = v; if (v & 0x10) != 0 { cia.timer_b = cia.latch_b } }
         _ => ()
