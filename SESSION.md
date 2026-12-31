@@ -1,4 +1,57 @@
-# bloodC64 — Session notes (2026-12-29)
+# bloodC64 — Session notes (2026-12-31)
+
+
+## Current status (2026-12-31, end of session)
+
+Everything builds: `blood check` ok, **26/26 tests**, `blood build` ok.
+GUI boots to `READY.`, typing/paste/Ctrl+C/V work, SID audio plays.
+The tetris title screen (`tetris.prg` from `C64Games/` run via
+`-autostart`) renders: `REMEMBER` logo (hires bitmap, still clipped at
+the left edge), the 4 text bands, and `ONCE UPON A TIME…` hires logo.
+The 4 text bands are still broken (see the 2026-12-31 unresolved note
+below). GUI/console verified in the `bloodC64` omabox box.
+Recent work, committed and pushed to `main` (`06daae8`):
+
+- **Raster-scheduled register changes** (`vic.blood`, uncommitted
+  before `06daae8`): `$D011`/`$D016` (mode, fg) and `$D018` (screen/char
+  base) schedule `FgChange`s at char_x; `$D020` schedules border
+  changes; `$D021..$D024` (bg color + idle/xsmooth) schedule `BgChange`s
+  at pixel position; `$D019` IRQ/R flag bits unchanged. Render-time
+  state (`render_mode`, `render_idle_bg`, `render_xsmooth_color`,
+  `render_bg_color`, `render_border`, `render_screen_base`,
+  `render_char_base`) is carried across lines and updated at end of line
+  (VICE raster-changes model: changes at position 0 apply at the start
+  of the next line). During the line, changes are applied per-segment
+  in `render_text_line`; fg/bg/border lists are insertion-sorted by
+  position before the pixel loop (position-0 merges from `next_line_*`
+  at line start).
+- **Full sprite rendering** (`vic.blood` `render_sprites`, rewritten):
+  hires + multicolor sprites; `x_exp` (48px, 2px per logical px) /
+  `y_exp` (42 lines, data_line = line/2); `$D010` x-position MSB;
+  hires: 24 logical 1-bit px (3 bytes/line, MSB-first); MC: 12 logical
+  2-bit px (3 bytes/line; 2px per logical normal, 4 when x-exp;
+  transparent=0, 1=$D025 mc_color1, 2=sprite's own color $D027+n,
+  3=$D026 mc_color2). Sprite pixels are drawn at gfx offset (x 92..412),
+  clipped to the frame. Priority: sprite behind text (priority bit set,
+  `$1B` n) only draws where the frame holds a background/border color
+  (text ink hides it); foreground sprites draw over the line.
+- Removed the temporary per-line debug `eprintln` and the
+  `needs { std.sys.Stdio }` plumbing it added in `vic.blood` /
+  `machine.blood` / `gui.blood`.
+
+Unresolved (known bug, NOT yet fixed): the 4 text bands of the tetris
+title screen render as horizontal pink/yellow/white/green gradient
+stripes instead of the actual text lines ("PROUDLY PRESENTS" (orange),
+"RIS +DOCS +HIGHSCORE SAVER" (green), "(C) 1987 BY MIRRORSOFT" (white),
+"NOSTALGIA…" (red), black background — per VICE golden screenshot).
+The REMEMBER and ONCE UPON A TIME hires-bitmap logos render, and the
+REMEMBER logo is still clipped at the left edge (R cut off). Suspects:
+the band region is being rendered in the wrong mode (hires bitmap vs
+standard text), the band text lines are not standard text (user hint:
+"i believe the text bands act as masks for the bands"), or raster
+state carries across the wrong lines. Compare VICE golden
+(`/tmp/golden-screen.png`) vs current render (`/tmp/blood-box5.png`).
+Not committed work to be undone — `06daae8` contains the changes.
 
 ## Current status (2026-12-29, end of session)
 
