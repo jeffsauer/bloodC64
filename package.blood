@@ -2,7 +2,7 @@ Package {
     name: "bloodC64"
     version: "3.11"
     entry: "bloodC64.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["blood_hk_*", "wl_proxy_add_listener"], linux: Link { c_sources: ["hostkeys.c"], libs: ["wayland-client", "xkbcommon", "dl"] } }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },

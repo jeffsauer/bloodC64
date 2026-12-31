@@ -83,3 +83,80 @@ pub fn KeyMap.map_char(c: u32) -> Option<(u64, u64)> {
 }
 
 pub fn KeyMap.map_runstop() -> (u64, u64) { (7, 7) }
+
+// Host key -> C64 key, from VICE's symbolic keymap data/C64/sdl_sym.vkm.
+// `sym` is the keysym the host key produces (shift applied), `base` the
+// unshifted keysym of the same key (tells the keypad from the number row).
+// Result: (row, col, flags). Row -3 = RESTORE, row -5 = keypad joystick
+// (col = keypad index, VICE kbd_initialize_numpad_joykeys order).
+// flags: 1 virtual shift (C64 RSHIFT), 2 deshift (host shift ignored),
+// 4 left shift key, 8 right shift key, 16 left ctrl, 32 CBM, 64 shift lock.
+pub fn KeyMap.map_host(sym: u32, base: u32) -> Option<(i64, u64, u64)> {
+    // Keypad keys (base keysym KP_*), independent of Num Lock.
+    if base >= 0xffb0 && base <= 0xffb9 {
+        let d = (base - 0xffb0).to_u64()
+        // VICE numpad joykeys: index 0 KP0, 1 KP1, 2 KP2, 3 KP3, 4 KP4, 5 KP6, 6 KP7, 7 KP8, 8 KP9
+        let idx: u64 = if d == 0 { 0 } else if d <= 4 { d } else if d == 5 { 7 } else if d == 6 { 5 } else { d }
+        return .Some((-5, idx, 0))
+    }
+    if base == 0xffae || base == 0xff9f { return .Some((-5, 9, 0)) } // KP_Decimal / KP_Delete
+    if base == 0xff8d { return .Some((-5, 10, 0)) } // KP_Enter
+    if base == 0xff95 { return .Some((-5, 6, 0)) } // KP_Home = KP7
+    if base == 0xff97 { return .Some((-5, 7, 0)) } // KP_Up = KP8
+    if base == 0xff9a { return .Some((-5, 8, 0)) } // KP_Prior = KP9
+    if base == 0xff96 { return .Some((-5, 4, 0)) } // KP_Left = KP4
+    if base == 0xff98 { return .Some((-5, 5, 0)) } // KP_Right = KP6
+    if base == 0xff9c { return .Some((-5, 1, 0)) } // KP_End = KP1
+    if base == 0xff99 { return .Some((-5, 2, 0)) } // KP_Down = KP2
+    if base == 0xff9b { return .Some((-5, 3, 0)) } // KP_Next = KP3
+    if base == 0xff9e { return .Some((-5, 0, 0)) } // KP_Insert = KP0
+    match sym {
+        0xff1b => .Some((7, 7, 0)) // ESC -> RUN/STOP
+        0xff08 => .Some((0, 0, 0)) // Backspace -> DEL
+        0xffff => .Some((0, 0, 0)) // Delete -> DEL
+        0xff63 => .Some((0, 0, 1)) // Insert -> INS (SHIFT + DEL)
+        0xff09 | 0xfe20 => .Some((7, 5, 32)) // Tab -> CBM
+        0xff0d => .Some((0, 1, 0)) // Return
+        0xffe3 => .Some((7, 2, 16)) // Left Ctrl -> CTRL
+        0xffe1 => .Some((1, 7, 4)) // Left Shift
+        0xffe2 => .Some((6, 4, 8)) // Right Shift
+        0xffe5 => .Some((1, 7, 64)) // Caps Lock -> SHIFT LOCK
+        0xffbe => .Some((0, 4, 0)) // F1
+        0xffbf => .Some((0, 4, 1)) // F2 = SHIFT + F1
+        0xffc0 => .Some((0, 5, 0)) // F3
+        0xffc1 => .Some((0, 5, 1)) // F4 = SHIFT + F3
+        0xffc2 => .Some((0, 6, 0)) // F5
+        0xffc3 => .Some((0, 6, 1)) // F6 = SHIFT + F5
+        0xffc4 => .Some((0, 3, 0)) // F7
+        0xffc5 => .Some((0, 3, 1)) // F8 = SHIFT + F7
+        0xff50 => .Some((6, 3, 0)) // Home -> CLR/HOME
+        0xff52 => .Some((0, 7, 1)) // Up -> CRSR UP (SHIFT + CRSR DOWN)
+        0xff51 => .Some((0, 2, 1)) // Left -> CRSR LEFT (SHIFT + CRSR RIGHT)
+        0xff53 => .Some((0, 2, 0)) // Right -> CRSR RIGHT
+        0xff54 => .Some((0, 7, 0)) // Down -> CRSR DOWN
+        0xff57 => .Some((7, 1, 0)) // End -> Left Arrow
+        0xff56 => .Some((6, 6, 0)) // Page Down -> Up Arrow
+        0xff55 => .Some((-3, 0, 0)) // Page Up -> RESTORE
+        32 => .Some((7, 4, 0))
+        _ => KeyMap.map_host_char(sym)
+    }
+}
+
+// Printable keysyms (Latin-1 keysyms equal their character).
+priv fn KeyMap.map_host_char(sym: u32) -> Option<(i64, u64, u64)> {
+    let c = if sym >= 65 && sym <= 90 { sym + 32 } else { sym }
+    if KeyMap.map_char(c) is .Some((row, col)) {
+        // Letters typed with shift held: the host shift key itself is
+        // mapped, so no virtual shift is added here.
+        // Shifted symbols (sdl_sym.vkm flag 129: host shift + virtual shift).
+        let vshift = sym == 34 || sym == 38 || sym == 40 || sym == 41 || sym == 33 || sym == 35 || sym == 36 || sym == 37
+            || sym == 58 || sym == 60 || sym == 62 || sym == 63 || sym == 64 || sym == 94 || sym == 95 || sym == 126
+            || (sym >= 65 && sym <= 90)
+        // Deshift keys '*' and '+' (flag 144): host shift must not reach the C64.
+        let deshift = sym == 42 || sym == 43
+        // '[' and ']' carry flag 1 (virtual shift) in sdl_sym.vkm.
+        let bracket = sym == 91 || sym == 93
+        let flags: u64 = if deshift { 2 } else if vshift || bracket { 1 } else { 0 }
+        .Some((row.to_i64(), col, flags))
+    } else { .None }
+}

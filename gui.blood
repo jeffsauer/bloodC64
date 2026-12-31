@@ -24,6 +24,7 @@ pub struct GuiState {
     pub next_frame: std.sync.Shared<std.sync.Mutex<u64>>
     pub frame_ns: u64
     pub host_handle: u64 = 0
+    pub host_keys: bool = false // hostkeys.c saw Wayland key events
 }
 
 pub fn GuiState.new(move machine: Machine) -> GuiState {
@@ -90,6 +91,28 @@ priv fn handle_pasted_text(s: GuiState, text: str) -> bool {
 
 priv fn queue_list(s: GuiState) {
     std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "LIST\n") }
+}
+
+extern service HostKeys {
+    fn blood_hk_next() -> u64 = "blood_hk_next"
+    fn blood_hk_alt() -> u32 = "blood_hk_alt"
+    fn blood_hk_seen() -> u32 = "blood_hk_seen"
+}
+
+// Drain host key press/release events recorded by hostkeys.c.
+// Returns true once the host has delivered key events this way.
+priv fn poll_host_keys(mut m: Machine) -> bool needs { HostKeys } {
+    loop {
+        let e = HostKeys.blood_hk_next()
+        if e == 0 { break }
+        let code = e & 0xff
+        let sym = ((e >> 8) & 0xffffff).to_u32()
+        let base = ((e >> 32) & 0xffffff).to_u32()
+        let pressed = (e >> 63) & 1 == 1
+        let alt = HostKeys.blood_hk_alt() != 0
+        Machine.host_key(mut m, code, sym, base, pressed, alt)
+    }
+    HostKeys.blood_hk_seen() != 0
 }
 
 priv fn gui_paint(s: GuiState, mut v: ui.View<GuiMsg>) {
@@ -179,7 +202,7 @@ priv fn stream_samples(chunk: Vec<i16>) needs { std.sys.Fs, std.sys.Net, std.os.
     let _ = try { std.os.Libc.write(raw_fd, raw)? } catch { std.os.Errno { .. } => { return } }
 }
 
-priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
     // Advance the machine from draw, not from the .Tick chain: the
     // chain only starts on an .On event (mouse focus), so without
     // this the screen stays black until the window is clicked.
@@ -200,9 +223,11 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { std.sys.Clock, std
     }
     if frames > 0 {
         std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+            let _ = poll_host_keys(mut m)
             for _ in 0..frames {
                 try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
             }
+            let _ = poll_host_keys(mut m)
             // Stream SID samples to pw-cat via a FIFO (same as console mode).
             stream_samples(Machine.take_samples(mut m))
         }
@@ -226,7 +251,7 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { std.sys.Clock, std
     }
 }
 
-priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { std.sys.Clock, ui.WindowHost } {
+priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { HostKeys, std.sys.Clock, ui.WindowHost } {
     match msg {
         .Tick => {
             // Frames advance in gui_draw; Tick only keeps the
@@ -235,7 +260,11 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
             ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
         }
         .Text { text } => {
-            if handle_pasted_text(s, text) { queue_list(s) }
+            let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(mut m) }
+            let single = text.len() <= 4
+            if tracked && single {
+                // typed by the held host key
+            } else if handle_pasted_text(s, text) { queue_list(s) }
             ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
             ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
         }
@@ -253,6 +282,12 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
             ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
         }
         .Key { key } => {
+            // When hostkeys.c tracks press/release, named keys are held
+            // in the matrix. Queuing them again would type them twice, and
+            // the queue can run ahead of held keys still waiting out the
+            // minimum hold, inserting Space or Return in the middle of a word.
+            let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(mut m) }
+            if !tracked {
             match key {
                 .Enter => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\n") }
                 .Space => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, " ") }
@@ -268,6 +303,7 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
                 }
                 _ => ()
             }
+            }
             ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
             ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
         }
@@ -280,7 +316,7 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
 }
 
 
-pub fn gui_main(move machine: Machine) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc } fails { std.NotFound, std.sys.IoError } {
+pub fn gui_main(move machine: Machine) -> u8 needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc } fails { std.NotFound, std.sys.IoError } {
     // Stream SID samples to pw-cat via a FIFO (same as console mode).
     let cmd: std.sys.Command = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")

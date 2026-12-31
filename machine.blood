@@ -27,6 +27,8 @@ pub struct Machine {
     pub nmi_line: bool
     pub nmi_pending: bool // latched on a falling edge of the CIA2 NMI line
     pub keyboard: [bool; 64]
+    pub held: [bool; 64] // host keys held down (OR-ed with the typing queue)
+    pub typed: [bool; 64] // keys pressed by the paste/autostart queue
     pub queue: Vec<(u64, bool)>
     pub queue_delay: u64 // cycles before queued keys start draining
     pub pending_prg: Vec<u8> // autostart PRG, applied once cycles pass pending_delay
@@ -36,7 +38,21 @@ pub struct Machine {
     pub tape_state: TapeState
     pub drive: Vec<u8>
     pub drive_name: str
-    pub joy1: u8
+    pub joy1: u8 // joystick port 2 lines, CIA1 PA0-4, active low
+    pub joy_port1: u8 // joystick port 1 lines, CIA1 PB0-4, active low
+    pub restore_down: bool
+    // Host keys currently down: keycode -> mapped (row, col, flags), row -1 = none.
+    pub host_row: [i64; 256]
+    pub host_col: [u64; 256]
+    pub host_flags: [u64; 256]
+    pub host_down: [bool; 256]
+    pub host_since: [u64; 256] // cycle the key went down
+    pub host_release: [bool; 256] // release waiting for the minimum hold
+    pub joy_keys: u8 // keypad joystick directions/fire held, bits up down left right fire
+    pub joy_active_port: u64 // 1 or 2: which C64 port the keypad joystick drives
+    pub shift_lock: bool
+    pub host_events: Vec<(u64, u32, u32, bool, bool)>
+    pub host_gap_until: u64
     pub sid_samples: Vec<i16>
     pub warp: bool
     // CIA writes are applied after the instruction's cycles, because a
@@ -53,8 +69,8 @@ pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>,
         ram, color, basic, kernal, chargen,
         vic, sid: Sid.new(sid_8580, model_for(standard).cpu_freq, 48000u64), cia1: Cia.new(), cia2: Cia.new(),
         model: model_for(standard), cpu: Cpu.new(), cycles: 0, irq_line: false, nmi_line: false, nmi_pending: false,
-        keyboard: [false; 64], queue: Vec.new(), queue_delay: 0, pending_prg: Vec.new(), pending_delay: 0, tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
-        drive: Vec.new(), drive_name: "", joy1: 0x1f, sid_samples: Vec.new(), warp: false, cia_writes: Vec.new()
+        keyboard: [false; 64], held: [false; 64], typed: [false; 64], queue: Vec.new(), queue_delay: 0, pending_prg: Vec.new(), pending_delay: 0, tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
+        drive: Vec.new(), drive_name: "", joy1: 0x1f, joy_port1: 0x1f, restore_down: false, host_row: [-1; 256], host_col: [0; 256], host_flags: [0; 256], host_down: [false; 256], host_since: [0; 256], host_release: [false; 256], joy_keys: 0, joy_active_port: 2, shift_lock: false, host_events: Vec.new(), host_gap_until: 0, sid_samples: Vec.new(), warp: false, cia_writes: Vec.new()
     }
     Machine.reset(mut m)
     m
@@ -68,6 +84,9 @@ pub fn Machine.reset(mut m: Machine) {
     m.nmi_line = false
     m.nmi_pending = false
     m.keyboard = [false; 64]
+    m.held = [false; 64]
+    m.typed = [false; 64]
+    m.restore_down = false
     m.queue.clear()
     m.tape_pos = 0
     m.tape_state = .Stopped
@@ -91,6 +110,144 @@ pub fn Machine.reset(mut m: Machine) {
     m.cpu = cpu
 }
 
+
+// Effective keyboard: a key is down if held by the host or pressed by the typing queue.
+priv fn key_down(m: Machine, row: u64, col: u64) -> bool {
+    m.keyboard[row * 8 + col]
+}
+
+// Rows with a pressed key in column `col`.
+priv fn rows_of_col(m: Machine, col: u64) -> u8 {
+    let r: u8 = 0
+    for row in 0..8 {
+        if key_down(m, row, col) { r = r | (1u64 << row).to_u8() }
+    }
+    r
+}
+
+// Columns with a pressed key in row `row`.
+priv fn cols_of_row(m: Machine, row: u64) -> u8 {
+    let c: u8 = 0
+    for col in 0..8 {
+        if key_down(m, row, col) { c = c | (1u64 << col).to_u8() }
+    }
+    c
+}
+
+// Transitive closure of the matrix (VICE matrix_activate_row/column):
+// returns (rows, columns) electrically connected to the given set.
+priv fn close_from_col(m: Machine, col: u64) -> (u8, u8) {
+    let rows: u8 = 0
+    let cols: u8 = 0
+    let (rows2, cols2) = activate_col(m, col, rows, cols)
+    (rows2, cols2)
+}
+
+priv fn close_from_row(m: Machine, row: u64) -> (u8, u8) {
+    let rows: u8 = 0
+    let cols: u8 = 0
+    activate_row(m, row, rows, cols)
+}
+
+priv fn activate_row(m: Machine, row: u64, rows: u8, cols: u8) -> (u8, u8) {
+    if (rows.to_u64() >> row) & 1 == 1 { return (rows, cols) }
+    let rows2 = rows | (1u64 << row).to_u8()
+    let cols2 = cols
+    let msk = cols_of_row(m, row)
+    for i in 0..8 {
+        if (msk.to_u64() >> i) & 1 == 1 && (cols2.to_u64() >> i) & 1 == 0 {
+            let (r, c) = activate_col(m, i, rows2, cols2)
+            rows2 = r
+            cols2 = c
+        }
+    }
+    (rows2, cols2)
+}
+
+priv fn activate_col(m: Machine, col: u64, rows: u8, cols: u8) -> (u8, u8) {
+    if (cols.to_u64() >> col) & 1 == 1 { return (rows, cols) }
+    let cols2 = cols | (1u64 << col).to_u8()
+    let rows2 = rows
+    let msk = rows_of_col(m, col)
+    for i in 0..8 {
+        if (msk.to_u64() >> i) & 1 == 1 && (rows2.to_u64() >> i) & 1 == 0 {
+            let (r, c) = activate_row(m, i, rows2, cols2)
+            rows2 = r
+            cols2 = c
+        }
+    }
+    (rows2, cols2)
+}
+
+// CIA1 port A read (VICE c64cia1.c read_ciapa). VKM row = PA bit, column = PB bit.
+pub fn Machine.cia1_pa(m: Machine) -> u8 {
+    let pra = m.cia1.port_a
+    let prb = m.cia1.port_b
+    let ddra = m.cia1.ddra
+    let ddrb = m.cia1.ddrb
+    let joy2 = m.joy1 | 0xe0
+    let joy1 = m.joy_port1 | 0xe0
+    let old_pa = pra | (ddra ^ 0xff)
+    let old_pb = Cia.port_b_value(m.cia1)
+    let val: u8 = 0xff
+    let msk = old_pb & joy1
+    for i in 0..8 {
+        if (msk.to_u64() >> i) & 1 == 0 {
+            let (rows, cols) = close_from_col(m, i)
+            if (cols & prb & ddrb) != 0 {
+                val = val & (rows_of_col(m, i) ^ 0xff)
+            } else {
+                val = val & (rows ^ 0xff)
+            }
+        }
+    }
+    let msk2 = old_pa & joy2
+    for i in 0..8 {
+        if (msk2.to_u64() >> i) & 1 == 0 {
+            let (rows, _) = close_from_row(m, i)
+            val = val & (rows ^ 0xff)
+        }
+    }
+    (val & (pra | (ddra ^ 0xff))) & joy2
+}
+
+// CIA1 port B read (VICE c64cia1.c read_ciapb).
+pub fn Machine.cia1_pb(m: Machine) -> u8 {
+    let pra = m.cia1.port_a
+    let prb = m.cia1.port_b
+    let ddra = m.cia1.ddra
+    let ddrb = m.cia1.ddrb
+    let joy2 = m.joy1 | 0xe0
+    let joy1 = m.joy_port1 | 0xe0
+    let old_pa = pra | (ddra ^ 0xff)
+    let old_pb = Cia.port_b_value(m.cia1)
+    let val: u8 = 0xff
+    let val_outhi = ddrb & prb
+    let msk = old_pa & joy2
+    for i in 0..8 {
+        if (msk.to_u64() >> i) & 1 == 0 {
+            let (rows, cols) = close_from_row(m, i)
+            val = val & (cols ^ 0xff)
+            if (ddra & (pra ^ 0xff) & (1u64 << i).to_u8()) != 0 && (ddrb & prb & cols) != 0 {
+                let mask = ddra & (pra ^ 0xff)
+                let v = rows & mask
+                let shiftlock = key_down(m, 1, 7) && i == 1
+                if shiftlock || (v != 0 && (v & (v - 1)) != 0) {
+                    val_outhi = val_outhi & (cols ^ 0xff)
+                }
+            }
+        }
+    }
+    let msk2 = old_pb & joy1
+    for i in 0..8 {
+        if (msk2.to_u64() >> i) & 1 == 0 {
+            let (_, cols) = close_from_col(m, i)
+            val = val & (cols ^ 0xff)
+        }
+    }
+    ((val & (prb | (ddrb ^ 0xff))) | val_outhi) & joy1
+}
+
 priv fn io_read(mut m: Machine, addr: u16) -> u8 {
     if addr >= 0xd000 && addr <= 0xd02f { Vic.read(m.vic, addr) }
     else if addr >= 0xd400 && addr <= 0xd41f { Sid.read(mut m.sid, addr) }
@@ -98,36 +255,9 @@ priv fn io_read(mut m: Machine, addr: u16) -> u8 {
     else if addr >= 0xdc00 && addr <= 0xdcff {
         let v = Cia.read(mut m.cia1, addr)
         if addr == 0xdc00 {
-            // Port A: columns selected by port B low bits (VICE
-            // c64cia1.c read_ciapa); a pressed key in a selected
-            // column clears its row bit.
-            let result: u8 = 0xff
-            for col in 0..8 {
-                if (m.cia1.port_b.to_u64() >> col) & 1 == 0 {
-                    for row in 0..8 {
-                        if m.keyboard[row * 8 + col] {
-                            result = result & (255u64 - (1u64 << row)).to_u8()
-                        }
-                    }
-                }
-            }
-            ((result & 0x1f) & m.joy1) | (result & 0xe0) | (m.cia1.port_a & m.cia1.ddra)
+            Machine.cia1_pa(m)
         } else if addr == 0xdc01 {
-            // Port B: rows selected by port A low bits (VICE
-            // c64cia1.c read_ciapb); a pressed key in a selected
-            // row clears its column bit. VKM row = port A bit,
-            // column = port B bit (keymap.blood).
-            let result: u8 = 0xff
-            for row in 0..8 {
-                if (m.cia1.port_a.to_u64() >> row) & 1 == 0 {
-                    for col in 0..8 {
-                        if m.keyboard[row * 8 + col] {
-                            result = result & (255u64 - (1u64 << col)).to_u8()
-                        }
-                    }
-                }
-            }
-            let base = result | (m.cia1.port_b & m.cia1.ddrb)
+            let base = Machine.cia1_pb(m)
             let pins = Cia.port_b_value(m.cia1)
             let with_ta = if (m.cia1.cra & 0x02) != 0 { (base & 0xbf) | (pins & 0x40) } else { base }
             if (m.cia1.crb & 0x02) != 0 { (with_ta & 0x7f) | (pins & 0x80) } else { with_ta }
@@ -182,7 +312,10 @@ pub fn Machine.write(mut m: Machine, addr: u16, v: u8) {
 pub fn Machine.inject(mut m: Machine, addr: u16, v: u8) { m.ram[addr.to_u64()] = v }
 
 pub fn Machine.set_key(mut m: Machine, row: u64, col: u64, pressed: bool) {
-    if row < 8 && col < 8 { m.keyboard[row * 8 + col] = pressed }
+    if row < 8 && col < 8 {
+        m.held[row * 8 + col] = pressed
+        m.keyboard[row * 8 + col] = pressed || m.typed[row * 8 + col]
+    }
 }
 
 pub fn Machine.queue_key(mut m: Machine, row: u64, col: u64, pressed: bool) {
@@ -196,14 +329,34 @@ pub fn Machine.drain_keys(mut m: Machine, prev: u64) fails { std.NotFound } {
     if m.cycles > m.queue_delay && m.cycles / 20000 > prev / 20000 && m.queue.len() > 0 {
         let (idx, pressed) = m.queue[0]
         m.queue.remove(0)?
-        m.keyboard[idx] = pressed
+        m.typed[idx] = pressed
+        m.keyboard[idx] = pressed || m.held[idx]
     }
 }
 
 pub fn Machine.set_joy1(mut m: Machine, v: u8) { m.joy1 = v & 0x1f }
 
+pub fn Machine.set_joy_port1(mut m: Machine, v: u8) { m.joy_port1 = v & 0x1f }
+
+// RESTORE is not in the matrix: it pulls the NMI line low (VICE
+// c64keyboard.c c64keyboard_restore_key). Only a press matters, and only
+// the falling edge of the combined line (RESTORE or CIA2) triggers an NMI.
+pub fn Machine.set_restore(mut m: Machine, pressed: bool) {
+    if pressed && !m.restore_down {
+        if !m.nmi_line { m.nmi_pending = true }
+        m.nmi_line = true
+    }
+    m.restore_down = pressed
+}
+
 pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed } {
     let prev = m.cycles
+    // Pump before releasing delayed taps: a queued press of the same key
+    // must see the pending release and insert an up gap. If the tick ran
+    // first, the release would be cleared and the next press applied in
+    // the same step, and the KERNAL would never see the key go up.
+    try { Machine.host_pump(mut m)? } catch { std.NotFound { .. } => () }
+    Machine.host_tick(mut m)
     let cpu = m.cpu
     let cycles = Cpu.step(mut cpu, mut m)
     m.cpu = cpu
@@ -211,7 +364,7 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
     // CIA2's interrupt output is wired to the CPU NMI line on the C64
     // (VICE c64cia2.c: cia2_set_nmi), not to IRQ. NMI is edge triggered:
     // a high-to-low transition of the (active low) line latches it.
-    let nmi_now = Cia.irq_active(m.cia2)
+    let nmi_now = Cia.irq_active(m.cia2) || m.restore_down
     if nmi_now && !m.nmi_line { m.nmi_pending = true }
     m.nmi_line = nmi_now
     if m.nmi_pending {
@@ -364,4 +517,173 @@ pub fn Machine.attach_tape(mut m: Machine, data: Vec<u8>) {
 pub fn Machine.attach_drive(mut m: Machine, data: Vec<u8>, name: str) {
     m.drive = data.clone()
     m.drive_name = name.clone()
+}
+
+// Minimum time a host key stays down in the matrix, so a quick tap is
+// still seen by the KERNAL's scan (timer A IRQ every 65,536 cycles is
+// not needed here: the scan also runs from the main loop; 40,000 cycles
+// is about two frames).
+priv fn min_hold() -> u64 { 120000 }
+
+// Host key event from hostkeys.c. `sym` is the keysym with shift applied,
+// `base` the unshifted keysym. `alt` is the host Alt modifier (Alt+J
+// swaps joystick ports, as VICE's swap-controlport-toggle hotkey).
+// Queue a host key event. Events are applied in order, and a press
+// waits until any earlier tap whose release is pending has been held
+// for the minimum hold, so batched events still appear one after another.
+pub fn Machine.host_key(mut m: Machine, code: u64, sym: u32, base: u32, pressed: bool, alt: bool) {
+    m.host_events.push((code, sym, base, pressed, alt))
+    try { Machine.host_pump(mut m)? } catch { std.NotFound { .. } => () }
+}
+
+pub fn Machine.host_pump(mut m: Machine) fails { std.NotFound } {
+    loop {
+        if m.host_events.len() == 0 { return }
+        let (code, sym, base, pressed, alt) = m.host_events[0]
+        if pressed {
+            if m.cycles < m.host_gap_until { return }
+            // Same key pressed again while its release is still pending.
+            // Keep the first press until its minimum hold has passed, then
+            // release it and leave a gap so the KERNAL sees the release
+            // before the second press.
+            if code < 256 && m.host_release[code] {
+                if m.cycles < m.host_since[code] + min_hold() { return }
+                m.host_release[code] = false
+                m.host_down[code] = false
+                m.host_gap_until = m.cycles + min_hold()
+                Machine.rebuild_keys(mut m)
+                return
+            }
+            let blocked = false
+            for c in 0..256 {
+                if m.host_release[c] && c != code && m.cycles < m.host_since[c] + min_hold() { blocked = true }
+            }
+            if blocked { return }
+            let flushed = false
+            for c in 0..256 {
+                if m.host_release[c] && c != code {
+                    m.host_release[c] = false
+                    m.host_down[c] = false
+                    flushed = true
+                }
+            }
+            if flushed { Machine.rebuild_keys(mut m) }
+        }
+        m.host_events.remove(0)?
+        Machine.apply_host_key(mut m, code, sym, base, pressed, alt)
+    }
+}
+
+pub fn Machine.apply_host_key(mut m: Machine, code: u64, sym: u32, base: u32, pressed: bool, alt: bool) {
+    if code >= 256 { return }
+    if pressed {
+        if alt && (sym == 106 || sym == 74) {
+            m.joy_active_port = if m.joy_active_port == 2 { 1 } else { 2 }
+            Machine.apply_joy_keys(mut m)
+            return
+        }
+        if KeyMap.map_host(sym, base) is .Some((row, col, flags)) {
+            if flags & 64 != 0 {
+                // Caps Lock toggles shift lock on press.
+                m.shift_lock = !m.shift_lock
+            }
+            m.host_row[code] = row
+            m.host_col[code] = col
+            m.host_flags[code] = flags
+        } else {
+            m.host_row[code] = -1
+        }
+        m.host_down[code] = true
+        m.host_release[code] = false
+        m.host_since[code] = m.cycles
+        Machine.rebuild_keys(mut m)
+    } else if m.host_down[code] {
+        if m.cycles < m.host_since[code] + min_hold() {
+            m.host_release[code] = true
+        } else {
+            m.host_down[code] = false
+            Machine.rebuild_keys(mut m)
+        }
+    }
+}
+
+// Apply delayed releases once the minimum hold has passed.
+pub fn Machine.host_tick(mut m: Machine) {
+    let changed = false
+    for code in 0..256 {
+        if m.host_release[code] && m.cycles >= m.host_since[code] + min_hold() {
+            m.host_release[code] = false
+            m.host_down[code] = false
+            changed = true
+        }
+    }
+    if changed { Machine.rebuild_keys(mut m) }
+}
+
+// Rebuild the held matrix, RESTORE and keypad joystick from the host keys.
+pub fn Machine.rebuild_keys(mut m: Machine) {
+    let held: [bool; 64] = [false; 64]
+    let vshift = false
+    let deshift = false
+    let lshift = false
+    let rshift = false
+    let restore = false
+    let joy: u8 = 0
+    for code in 0..256 {
+        if !m.host_down[code] { continue }
+        let row = m.host_row[code]
+        let col = m.host_col[code]
+        let flags = m.host_flags[code]
+        if row == -3 {
+            restore = true
+        } else if row == -5 {
+            // keypad index -> joystick bits: up=1 down=2 left=4 right=8 fire=16
+            joy = joy | match col {
+                0 | 9 | 10 => 16
+                1 => 2 | 4
+                2 => 2
+                3 => 2 | 8
+                4 => 4
+                5 => 8
+                6 => 1 | 4
+                7 => 1
+                8 => 1 | 8
+                _ => 0
+            }
+        } else if row >= 0 && row < 8 {
+            held[row.to_u64() * 8 + col] = true
+            if flags & 1 != 0 { vshift = true }
+            if flags & 2 != 0 { deshift = true }
+            if flags & 4 != 0 { lshift = true }
+            if flags & 8 != 0 { rshift = true }
+        }
+    }
+    // VICE keyboard_latch_modifier_states: virtual shift presses RSHIFT
+    // (!VSHIFT RSHIFT) unless the left shift is physically held; deshift
+    // releases both host shift keys.
+    if deshift {
+        held[1 * 8 + 7] = false
+        held[6 * 8 + 4] = false
+    }
+    if vshift && !lshift { held[6 * 8 + 4] = true }
+    if m.shift_lock { held[1 * 8 + 7] = true }
+    for i in 0..64 {
+        m.held[i] = held[i]
+        m.keyboard[i] = held[i] || m.typed[i]
+    }
+    Machine.set_restore(mut m, restore)
+    m.joy_keys = joy
+    Machine.apply_joy_keys(mut m)
+}
+
+// Keypad joystick drives the active port; the other port is idle.
+pub fn Machine.apply_joy_keys(mut m: Machine) {
+    let lines = (m.joy_keys ^ 0x1f) & 0x1f
+    if m.joy_active_port == 1 {
+        m.joy_port1 = lines
+        m.joy1 = 0x1f
+    } else {
+        m.joy1 = lines
+        m.joy_port1 = 0x1f
+    }
 }

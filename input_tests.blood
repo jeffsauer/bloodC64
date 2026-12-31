@@ -1,0 +1,353 @@
+namespace bloodC64
+
+// Held keys, the bidirectional CIA1 matrix scan (VICE c64cia1.c
+// read_ciapa/read_ciapb), joysticks and RESTORE.
+
+priv fn fresh() -> Machine {
+    Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+}
+
+// KERNAL-style scan: port A output selects rows, port B input reads columns.
+priv fn kernal_scan(mut m: Machine, row: u64) -> u8 {
+    m.cia1.ddra = 0xff
+    m.cia1.ddrb = 0x00
+    m.cia1.port_a = (0xff ^ (1u64 << row)).to_u8()
+    Machine.cia1_pb(m)
+}
+
+priv fn press(mut m: Machine, code: u64, sym: u32, base: u32) {
+    Machine.host_key(mut m, code, sym, base, true, false)
+}
+
+priv fn release(mut m: Machine, code: u64) {
+    Machine.host_key(mut m, code, 0, 0, false, false)
+    m.cycles = m.cycles + 250000
+    try { Machine.host_pump(mut m)? } catch { std.NotFound { .. } => () }
+    Machine.host_tick(mut m)
+}
+
+test "matrix scan with one key held" {
+    let m = fresh()
+    // 'A' is row 1, column 2.
+    press(mut m, 30, 97, 97)
+    assert kernal_scan(mut m, 1) == 0xfb
+    assert kernal_scan(mut m, 2) == 0xff
+    // Reverse scan: port B output selects columns, port A input reads rows.
+    m.cia1.ddra = 0x00
+    m.cia1.ddrb = 0xff
+    m.cia1.port_b = 0xfb
+    assert Machine.cia1_pa(m) == 0xfd
+    m.cia1.port_b = 0xf7
+    assert Machine.cia1_pa(m) == 0xff
+    release(mut m, 30)
+    assert kernal_scan(mut m, 1) == 0xff
+}
+
+test "matrix scan with two keys held" {
+    let m = fresh()
+    press(mut m, 30, 97, 97) // A (1,2)
+    press(mut m, 31, 115, 115) // S (1,5)
+    press(mut m, 32, 100, 100) // D (2,2)
+    assert kernal_scan(mut m, 1) == 0xdb
+    // Ghosting: D (2,2) connects row 2 to column 2, A (1,2) to row 1, and S (1,5) to column 5.
+    assert kernal_scan(mut m, 2) == 0xdb
+    // Selecting rows 1 and 2 together reads both columns.
+    m.cia1.ddra = 0xff
+    m.cia1.ddrb = 0x00
+    m.cia1.port_a = 0xf9
+    let got = Machine.cia1_pb(m)
+    assert got == 0xdb || got == 0x00
+    // Reverse: selecting column 2 reads rows 1 and 2.
+    m.cia1.ddra = 0x00
+    m.cia1.ddrb = 0xff
+    m.cia1.port_b = 0xfb
+    assert Machine.cia1_pa(m) == 0xf9
+    release(mut m, 31)
+    assert kernal_scan(mut m, 1) == 0xfb
+}
+
+test "shift combos" {
+    let m = fresh()
+    // Left shift + A: shift is row 1 column 7, A row 1 column 2.
+    press(mut m, 42, 0xffe1, 0xffe1)
+    press(mut m, 30, 65, 97)
+    assert kernal_scan(mut m, 1) == 0x7b
+    release(mut m, 30)
+    release(mut m, 42)
+    // Host '"' (shift + apostrophe) -> C64 SHIFT + 2 (2 is row 7 column 3).
+    press(mut m, 42, 0xffe1, 0xffe1)
+    press(mut m, 40, 34, 39)
+    assert kernal_scan(mut m, 7) == 0xf7
+    assert (kernal_scan(mut m, 1) & 0x80) == 0 || (kernal_scan(mut m, 6) & 0x10) == 0
+    release(mut m, 40)
+    release(mut m, 42)
+    // Host '=' -> '=' (row 6 column 5), no shift.
+    press(mut m, 13, 61, 61)
+    assert kernal_scan(mut m, 6) == 0xdf
+    assert kernal_scan(mut m, 1) == 0xff
+    release(mut m, 13)
+    // Host '+' (shift + '=') -> '+' (row 5 column 0) without C64 shift (deshift).
+    press(mut m, 42, 0xffe1, 0xffe1)
+    press(mut m, 13, 43, 61)
+    assert kernal_scan(mut m, 5) == 0xfe
+    assert kernal_scan(mut m, 1) & 0x80 == 0x80
+    assert kernal_scan(mut m, 6) & 0x10 == 0x10
+    release(mut m, 13)
+    release(mut m, 42)
+    // Host '*' -> '*' (row 6 column 1) without shift.
+    press(mut m, 54, 0xffe2, 0xffe2)
+    press(mut m, 9, 42, 56)
+    assert kernal_scan(mut m, 6) == 0xfd
+    release(mut m, 9)
+    release(mut m, 54)
+}
+
+test "joystick bits on both ports" {
+    let m = fresh()
+    m.cia1.ddra = 0x00
+    m.cia1.ddrb = 0x00
+    // Default active port is 2: keypad drives PA.
+    assert m.joy_active_port == 2
+    press(mut m, 72, 0xff97, 0xff97) // KP8 up
+    assert Machine.cia1_pa(m) & 0x1f == 0x1e
+    assert Machine.cia1_pb(m) & 0x1f == 0x1f
+    press(mut m, 77, 0xff98, 0xff98) // KP6 right
+    assert Machine.cia1_pa(m) & 0x1f == 0x16
+    press(mut m, 82, 0xffb0, 0xffb0) // KP0 fire
+    assert Machine.cia1_pa(m) & 0x1f == 0x06
+    release(mut m, 72)
+    release(mut m, 77)
+    release(mut m, 82)
+    assert Machine.cia1_pa(m) & 0x1f == 0x1f
+    // Diagonals: KP7 up+left, KP3 down+right.
+    press(mut m, 71, 0xff95, 0xff95)
+    assert Machine.cia1_pa(m) & 0x1f == 0x1a
+    release(mut m, 71)
+    press(mut m, 81, 0xff9b, 0xff9b)
+    assert Machine.cia1_pa(m) & 0x1f == 0x15
+    release(mut m, 81)
+    // KP2 down, KP4 left, KP1 down+left, KP9 up+right.
+    press(mut m, 80, 0xff99, 0xff99)
+    assert Machine.cia1_pa(m) & 0x1f == 0x1d
+    release(mut m, 80)
+    press(mut m, 75, 0xff96, 0xff96)
+    assert Machine.cia1_pa(m) & 0x1f == 0x1b
+    release(mut m, 75)
+    // Swap to port 1 (Alt+J): keypad drives PB.
+    Machine.host_key(mut m, 36, 106, 106, true, true)
+    assert m.joy_active_port == 1
+    press(mut m, 72, 0xff97, 0xff97)
+    press(mut m, 82, 0xffb0, 0xffb0)
+    assert Machine.cia1_pb(m) & 0x1f == 0x0e
+    assert Machine.cia1_pa(m) & 0x1f == 0x1f
+    release(mut m, 72)
+    release(mut m, 82)
+    // The number row '8' is not a joystick key.
+    press(mut m, 9, 56, 56)
+    assert Machine.cia1_pb(m) & 0x1f == 0x1f
+}
+
+test "joystick port 1 and keyboard are ANDed" {
+    let m = fresh()
+    m.joy_active_port = 1
+    // Joystick left on port 1 pulls PB2 low, which looks like a key in
+    // column 2 of every selected row.
+    press(mut m, 75, 0xff96, 0xff96)
+    assert kernal_scan(mut m, 1) == 0xfb
+    assert kernal_scan(mut m, 0) == 0xfb
+    // A key in another column of the same row is read together with it.
+    press(mut m, 31, 115, 115) // S (1,5)
+    assert kernal_scan(mut m, 1) == 0xdb
+    release(mut m, 31)
+    release(mut m, 75)
+    // Port 2 joystick pulls PA, which the KERNAL scan drives as output,
+    // so it does not show up on port B.
+    m.joy_active_port = 2
+    press(mut m, 75, 0xff96, 0xff96)
+    assert kernal_scan(mut m, 1) == 0xff
+    // Reading port A (input) sees the port 2 joystick.
+    m.cia1.ddra = 0
+    assert Machine.cia1_pa(m) & 0x1f == 0x1b
+}
+
+priv fn nmi_counter_machine() -> Machine {
+    let m = fresh()
+    Machine.inject(mut m, 0x0001, 0x37)
+    // SEI / JMP *
+    Machine.inject(mut m, 0x0200, 0x78)
+    Machine.inject(mut m, 0x0201, 0x4c)
+    Machine.inject(mut m, 0x0202, 0x01)
+    Machine.inject(mut m, 0x0203, 0x02)
+    // NMI: INC $10 / RTI
+    Machine.inject(mut m, 0x0300, 0xe6)
+    Machine.inject(mut m, 0x0301, 0x10)
+    Machine.inject(mut m, 0x0302, 0x40)
+    Machine.inject(mut m, 0xfffa, 0x00)
+    Machine.inject(mut m, 0xfffb, 0x03)
+    m.cpu.pc = 0x0200
+    m.cpu.sp = 0xff
+    m
+}
+
+test "restore produces one nmi per press" {
+    let m = nmi_counter_machine()
+    for _ in 0..100 { Machine.step(mut m)? }
+    assert m.ram[0x10] == 0
+    press(mut m, 104, 0xff55, 0xff55) // Page Up
+    for _ in 0..200 { Machine.step(mut m)? }
+    assert m.ram[0x10] == 1
+    // Held down: no further NMI.
+    for _ in 0..2000 { Machine.step(mut m)? }
+    assert m.ram[0x10] == 1
+    release(mut m, 104)
+    for _ in 0..200 { Machine.step(mut m)? }
+    assert m.ram[0x10] == 1
+    press(mut m, 104, 0xff55, 0xff55)
+    for _ in 0..200 { Machine.step(mut m)? }
+    assert m.ram[0x10] == 2
+    // RESTORE is not in the matrix.
+    for row in 0..8 { assert kernal_scan(mut m, row) == 0xff }
+}
+
+test "function keys and cursor keys from host keysyms" {
+    let m = fresh()
+    // F1 (0,4), F3 (0,5), F5 (0,6), F7 (0,3)
+    press(mut m, 59, 0xffbe, 0xffbe)
+    assert kernal_scan(mut m, 0) == 0xef
+    release(mut m, 59)
+    press(mut m, 61, 0xffc0, 0xffc0)
+    assert kernal_scan(mut m, 0) == 0xdf
+    release(mut m, 61)
+    press(mut m, 63, 0xffc2, 0xffc2)
+    assert kernal_scan(mut m, 0) == 0xbf
+    release(mut m, 63)
+    press(mut m, 65, 0xffc4, 0xffc4)
+    assert kernal_scan(mut m, 0) == 0xf7
+    release(mut m, 65)
+    // F2 = SHIFT + F1, virtual shift on RSHIFT (6,4).
+    press(mut m, 60, 0xffbf, 0xffbf)
+    assert kernal_scan(mut m, 0) == 0xef
+    assert kernal_scan(mut m, 6) == 0xef
+    release(mut m, 60)
+    press(mut m, 66, 0xffc5, 0xffc5) // F8
+    assert kernal_scan(mut m, 0) == 0xf7
+    assert kernal_scan(mut m, 6) == 0xef
+    release(mut m, 66)
+    // Right (0,2), down (0,7), left = shift + (0,2), up = shift + (0,7).
+    press(mut m, 106, 0xff53, 0xff53)
+    assert kernal_scan(mut m, 0) == 0xfb
+    assert kernal_scan(mut m, 6) == 0xff
+    release(mut m, 106)
+    press(mut m, 108, 0xff54, 0xff54)
+    assert kernal_scan(mut m, 0) == 0x7f
+    assert kernal_scan(mut m, 6) == 0xff
+    release(mut m, 108)
+    press(mut m, 105, 0xff51, 0xff51)
+    assert kernal_scan(mut m, 0) == 0xfb
+    assert kernal_scan(mut m, 6) == 0xef
+    release(mut m, 105)
+    press(mut m, 103, 0xff52, 0xff52)
+    assert kernal_scan(mut m, 0) == 0x7f
+    assert kernal_scan(mut m, 6) == 0xef
+    release(mut m, 103)
+    // HOME (6,3), DEL (0,0) from Backspace, INS = shift + DEL, ESC = RUN/STOP (7,7),
+    // Tab = CBM (7,5), Left Ctrl = CTRL (7,2), End = left arrow (7,1), Page Down = up arrow (6,6).
+    press(mut m, 102, 0xff50, 0xff50)
+    assert kernal_scan(mut m, 6) == 0xf7
+    release(mut m, 102)
+    press(mut m, 14, 0xff08, 0xff08)
+    assert kernal_scan(mut m, 0) == 0xfe
+    release(mut m, 14)
+    press(mut m, 110, 0xff63, 0xff63)
+    assert kernal_scan(mut m, 0) == 0xfe
+    assert kernal_scan(mut m, 6) == 0xef
+    release(mut m, 110)
+    press(mut m, 1, 0xff1b, 0xff1b)
+    assert kernal_scan(mut m, 7) == 0x7f
+    release(mut m, 1)
+    press(mut m, 15, 0xff09, 0xff09)
+    assert kernal_scan(mut m, 7) == 0xdf
+    release(mut m, 15)
+    press(mut m, 29, 0xffe3, 0xffe3)
+    assert kernal_scan(mut m, 7) == 0xfb
+    release(mut m, 29)
+    press(mut m, 107, 0xff57, 0xff57)
+    assert kernal_scan(mut m, 7) == 0xfd
+    release(mut m, 107)
+    press(mut m, 109, 0xff56, 0xff56)
+    assert kernal_scan(mut m, 6) == 0xbf
+    release(mut m, 109)
+}
+
+test "typing queue does not release a held key" {
+    let m = fresh()
+    press(mut m, 30, 97, 97)
+    Machine.queue_key(mut m, 1, 2, true)
+    Machine.queue_key(mut m, 1, 2, false)
+    for _ in 0..10 {
+        let prev = m.cycles
+        m.cycles = m.cycles + 20000
+        Machine.drain_keys(mut m, prev)?
+    }
+    assert kernal_scan(mut m, 1) == 0xfb
+}
+
+
+test "same key tapped twice" {
+    let m = fresh()
+    Machine.host_key(mut m, 25, 112, 112, true, false)
+    m.cycles = m.cycles + 30000
+    Machine.host_key(mut m, 25, 112, 112, false, false)
+    m.cycles = m.cycles + 300000
+    Machine.host_tick(mut m)
+    try { Machine.host_pump(mut m)? } catch { std.NotFound { .. } => () }
+    assert !m.host_down[25]
+    Machine.host_key(mut m, 25, 112, 112, true, false)
+    assert m.host_down[25]
+    assert kernal_scan(mut m, 5) == 0xfd
+}
+
+test "same key tapped twice quickly" {
+    let m = fresh()
+    Machine.host_key(mut m, 25, 112, 112, true, false)
+    m.cycles = m.cycles + 20000
+    Machine.host_key(mut m, 25, 112, 112, false, false)
+    assert m.host_release[25]
+    m.cycles = m.cycles + 60000
+    Machine.host_key(mut m, 25, 112, 112, true, false)
+    let seen_up = false
+    let seen_down = false
+    for _ in 0..80 {
+        for _ in 0..5000 { Machine.step(mut m)? }
+        let down = kernal_scan(mut m, 5) == 0xfd
+        if !down && !seen_down { seen_up = true }
+        if down && seen_up { seen_down = true }
+    }
+    assert seen_up
+    assert seen_down
+}
+
+test "batched same key taps" {
+    let m = fresh()
+    Machine.host_key(mut m, 25, 112, 112, true, false)
+    Machine.host_key(mut m, 25, 112, 112, false, false)
+    Machine.host_key(mut m, 25, 112, 112, true, false)
+    Machine.host_key(mut m, 25, 112, 112, false, false)
+    Machine.host_key(mut m, 19, 114, 114, true, false)
+    Machine.host_key(mut m, 19, 114, 114, false, false)
+    let downs: u64 = 0
+    let was = false
+    let rdowns: u64 = 0
+    let rwas = false
+    for _ in 0..200 {
+        for _ in 0..2000 { Machine.step(mut m)? }
+        let p = kernal_scan(mut m, 5) & 0x02 == 0
+        let r = kernal_scan(mut m, 2) & 0x02 == 0
+        if p && !was { downs = downs + 1 }
+        if r && !rwas { rdowns = rdowns + 1 }
+        was = p
+        rwas = r
+    }
+    assert downs == 2
+    assert rdowns == 1
+}
