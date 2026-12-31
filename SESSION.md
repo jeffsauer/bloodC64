@@ -1,6 +1,23 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: sprite X origin)
+
+`blood check` ok, **26/26 tests**, lint only pre-existing warnings.
+Committed and pushed as `3e89d6d`.
+
+- **Left edge of tetris scroller bands not color-animated** (`vic.blood`
+  `render_sprites`): sprites were drawn 24 px too far right. VICE puts
+  sprite register X=24 at the first display pixel
+  (`vicii_sprite_offset()` = `screen_leftborderwidth - 24`; PAL left
+  border `0x20`); bloodC64 drew at display edge + raw X. The gradient
+  sprites behind the masked text missed the first ~3 characters, which kept
+  their flat text color. Now `gfx_x + sx + dx - 24` (min 68, no underflow).
+  Affects all sprites, not just tetris. Verified side by side with x64sc in
+  omabox on `tetris.prg`.
+- Known remaining: sprite X/registers are taken at end of line, so mid-line
+  sprite X changes are not split within a line (not the cause here).
+
 ## Current status (2026-12-31, later: x64sc parity — palette, line, audio)
 
 Everything builds: `blood check` ok, **26/26 tests**, `blood lint` only
