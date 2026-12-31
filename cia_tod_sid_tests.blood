@@ -1,0 +1,244 @@
+
+namespace bloodC64
+
+priv fn ticks(mut c: Cia, n: u64) {
+    for _ in 0..n { Cia.tod_power_tick(mut c) }
+}
+
+priv fn set_time(mut c: Cia, h: u8, m: u8, s: u8, t: u8) {
+    Cia.write(mut c, 0x0b, h)
+    Cia.write(mut c, 0x0a, m)
+    Cia.write(mut c, 9, s)
+    Cia.write(mut c, 8, t)
+}
+
+test "cia tod counts bcd and rolls 11 to 12 with pm flip" {
+    let c = Cia.new()
+    // Reset leaves the clock stopped at 1 AM.
+    assert Cia.read(mut c, 8) == 0
+    ticks(mut c, 12)
+    assert c.tod[0] == 0
+    Cia.write(mut c, 0x0e, 0x80) // 50 Hz divider: 5 power ticks per tenth
+    set_time(mut c, 0x11, 0x59, 0x59, 0x09)
+    ticks(mut c, 4)
+    assert c.tod[0] == 9
+    ticks(mut c, 1)
+    assert c.tod[0] == 0 && c.tod[1] == 0 && c.tod[2] == 0
+    assert c.tod[3] == 0x92 // 12 PM
+
+    // Writing 12 PM flips the AM/PM bit in VICE, so write 12 AM to store 12 PM.
+    set_time(mut c, 0x12, 0x59, 0x59, 0x09)
+    assert c.tod[3] == 0x92
+    ticks(mut c, 5)
+    assert c.tod[3] == 0x81 // 1 PM
+    set_time(mut c, 0x09, 0x59, 0x59, 0x09)
+    ticks(mut c, 5)
+    assert c.tod[3] == 0x10
+    set_time(mut c, 0x12, 0, 0, 0)
+    assert c.tod[3] == 0x92
+    set_time(mut c, 0x92, 0, 0, 0)
+    assert c.tod[3] == 0x12 // 12 AM
+    set_time(mut c, 0x91, 0x59, 0x59, 0x09)
+    ticks(mut c, 5)
+    assert c.tod[3] == 0x12
+
+    set_time(mut c, 1, 0, 0x09, 0x09)
+    ticks(mut c, 5)
+    assert c.tod[1] == 0x10 && c.tod[0] == 0
+
+    // Default CRA selects the 60 Hz divider: 6 power ticks per tenth.
+    Cia.write(mut c, 0x0e, 0)
+    set_time(mut c, 1, 0, 0, 0)
+    ticks(mut c, 5)
+    assert c.tod[0] == 0
+    ticks(mut c, 1)
+    assert c.tod[0] == 1
+}
+
+test "cia tod follows model power frequency on cia1 and cia2" {
+    let pal = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    let ntsc = Machine.new(model_for(.Ntsc), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    Machine.write(mut pal, 0xdc0b, 1)
+    Machine.write(mut pal, 0xdc0e, 0x80)
+    Machine.write(mut pal, 0xdc08, 0)
+    for w in pal.cia_writes { Cia.write(mut pal.cia1, w.0, w.1) }
+    pal.cia_writes.clear()
+    set_time(mut pal.cia2, 2, 0, 0, 0)
+    set_time(mut ntsc.cia1, 3, 0, 0, 0)
+    assert pal.cia1.tod_power_freq == 50
+    assert ntsc.cia1.tod_power_freq == 60
+
+    for _ in 0..985248 {
+        Cia.clock(mut pal.cia1)
+        Cia.clock(mut pal.cia2)
+    }
+    // 50 Hz divider on PAL: one full second.
+    assert Machine.read(mut pal, 0xdc09) == 1
+    assert Machine.read(mut pal, 0xdc08) == 0
+    // Default 60 Hz divider on PAL: 50 power ticks -> 8 tenths.
+    assert Machine.read(mut pal, 0xdd08) == 8
+    assert Machine.read(mut pal, 0xdd0b) == 2
+    for _ in 0..1022730 { Cia.clock(mut ntsc.cia1) }
+    assert Machine.read(mut ntsc, 0xdc09) == 1
+    assert Machine.read(mut ntsc, 0xdc08) == 0
+}
+
+test "cia tod read hours latches until tenths read" {
+    let c = Cia.new()
+    set_time(mut c, 1, 2, 3, 9)
+    assert Cia.read(mut c, 0x0b) == 1
+    ticks(mut c, 6)
+    assert c.tod[0] == 0 && c.tod[1] == 4
+    assert Cia.read(mut c, 9) == 3
+    assert Cia.read(mut c, 0x0a) == 2
+    assert Cia.read(mut c, 8) == 9
+    assert Cia.read(mut c, 9) == 4
+    assert Cia.read(mut c, 8) == 0
+}
+
+test "cia tod write hours stops until tenths written" {
+    let c = Cia.new()
+    set_time(mut c, 1, 0, 0, 0)
+    ticks(mut c, 3)
+    Cia.write(mut c, 0x0b, 5)
+    ticks(mut c, 20)
+    assert c.tod[3] == 5 && c.tod[0] == 0
+    Cia.write(mut c, 9, 7)
+    ticks(mut c, 20)
+    assert c.tod[0] == 0 && c.tod[1] == 7
+    Cia.write(mut c, 8, 2)
+    ticks(mut c, 5)
+    assert c.tod[0] == 2
+    ticks(mut c, 1)
+    assert c.tod[0] == 3
+}
+
+test "cia tod alarm raises irq and nmi" {
+    let c = Cia.new()
+    set_time(mut c, 3, 4, 5, 1)
+    Cia.write(mut c, 0x0f, 0x80)
+    Cia.write(mut c, 0x0b, 3)
+    Cia.write(mut c, 0x0a, 4)
+    Cia.write(mut c, 9, 5)
+    Cia.write(mut c, 8, 2)
+    Cia.write(mut c, 0x0f, 0)
+    assert c.tod[0] == 1 && !c.tod_stopped
+    Cia.write(mut c, 0x0d, 0x84)
+    ticks(mut c, 5)
+    assert (c.irq_pending & 4) == 0
+    ticks(mut c, 1)
+    assert (c.irq_pending & 4) != 0
+    assert Cia.irq_active(c)
+
+    // CIA2 alarm is delivered as NMI by the machine.
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    set_time(mut m.cia2, 1, 0, 0, 0)
+    Cia.write(mut m.cia2, 0x0f, 0x80)
+    Cia.write(mut m.cia2, 0x0b, 1)
+    Cia.write(mut m.cia2, 8, 1)
+    Cia.write(mut m.cia2, 0x0f, 0)
+    Cia.write(mut m.cia2, 0x0d, 0x84)
+    ticks(mut m.cia2, 6)
+    assert Cia.irq_active(m.cia2)
+    m.ram[0xfffa] = 0x00
+    m.ram[0xfffb] = 0xc0
+    m.cpu.pc = 0xc100
+    m.ram[0xc100] = 0xea
+    m.ram[1] = 0
+    Machine.step(mut m)?
+    assert m.cpu.pc == 0xc000
+}
+
+// Advance until Timer A underflows once.
+priv fn next_underflow(mut c: Cia) {
+    Cia.clock(mut c)
+    let n: u64 = 0
+    // Timer A underflow latch is cleared after each underflow detected here.
+    while (c.irq_pending & 1) == 0 && n < 1000 {
+        Cia.clock(mut c)
+        n = n + 1
+    }
+    c.irq_pending = c.irq_pending & 0xfe
+}
+
+test "cia serial output completes after 16 timer a underflows" {
+    let c = Cia.new()
+    Cia.write(mut c, 4, 3)
+    Cia.write(mut c, 5, 0)
+    Cia.write(mut c, 0x0d, 0x88)
+    Cia.write(mut c, 0x0e, 0x51)
+    Cia.write(mut c, 0x0c, 0xa5)
+    assert Cia.read(mut c, 0x0c) == 0xa5
+    // VICE raises the interrupt two cycles after the 15th underflow, which
+    // outputs the eighth bit; the 16th underflow ends the last bit.
+    for _ in 0..14 {
+        next_underflow(mut c)
+        assert (c.irq_pending & 8) == 0
+    }
+    next_underflow(mut c)
+    next_underflow(mut c)
+    for _ in 0..4 { Cia.clock(mut c) }
+    assert (c.irq_pending & 8) != 0
+    assert Cia.irq_active(c)
+    assert c.sr_bits == 0
+
+    // Input mode without external CNT/SP does not generate serial interrupts.
+    Cia.write(mut c, 0x0e, 0x11)
+    Cia.clock(mut c)
+    let _ = Cia.read(mut c, 0x0d)
+    Cia.write(mut c, 0x0c, 0x3c)
+    for _ in 0..40 { next_underflow(mut c) }
+    assert (c.irq_pending & 8) == 0
+    assert Cia.read(mut c, 0x0c) == 0x3c
+}
+
+test "sid osc3 changes with sawtooth and noise" {
+    let s = Sid.new(false, 985248, 48000)
+    Sid.write(mut s, 0xd40f, 0x40)
+    Sid.write(mut s, 0xd412, 0x20)
+    let first = Sid.read(mut s, 0xd41b)
+    let changed = false
+    for _ in 0..1000 {
+        Sid.clock(mut s)
+        if Sid.read(mut s, 0xd41b) != first { changed = true }
+    }
+    assert changed
+    Sid.write(mut s, 0xd412, 0x80)
+    let values = Vec.new<u8>()
+    for _ in 0..40 {
+        for _ in 0..64 { Sid.clock(mut s) }
+        let v = Sid.read(mut s, 0xd41b)
+        let seen = false
+        for x in values { if x == v { seen = true } }
+        if !seen { values.push(v) }
+    }
+    assert values.len() > 4
+}
+
+test "sid env3 rises during attack" {
+    let s = Sid.new(false, 985248, 48000)
+    // Start from a released envelope.
+    Sid.clock(mut s)
+    s.voices[2].env_counter = 0
+    Sid.write(mut s, 0xd413, 0x00)
+    Sid.write(mut s, 0xd414, 0xf0)
+    assert Sid.read(mut s, 0xd41c) == 0
+    Sid.write(mut s, 0xd412, 0x21)
+    for _ in 0..100 { Sid.clock(mut s) }
+    let early = Sid.read(mut s, 0xd41c)
+    for _ in 0..500 { Sid.clock(mut s) }
+    let later = Sid.read(mut s, 0xd41c)
+    assert early > 0
+    assert later > early
+}
+
+test "sid paddles and decaying bus" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    assert Machine.read(mut m, 0xd419) == 0xff
+    assert Machine.read(mut m, 0xd41a) == 0xff
+    Sid.write(mut m.sid, 0xd401, 0x5a)
+    assert Machine.read(mut m, 0xd400) == 0x5a
+    assert Machine.read(mut m, 0xd41f) == 0x5a
+    for _ in 0..0x01d00 { Sid.clock(mut m.sid) }
+    assert Machine.read(mut m, 0xd401) == 0
+}

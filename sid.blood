@@ -239,6 +239,9 @@ pub struct Sid {
     pub scale_factor: u32,
     pub clock_freq: u64,
     pub sampling_freq: u64,
+    // reSIDfp data bus: last transferred value decays to zero.
+    pub bus_value: u8
+    pub bus_ttl: u32
 }
 
 pub fn Sid.new(is_8580: bool, clock_freq: u64, sampling_freq: u64) -> Sid {
@@ -272,6 +275,8 @@ pub fn Sid.new(is_8580: bool, clock_freq: u64, sampling_freq: u64) -> Sid {
         scale_factor: scale,
         clock_freq: clock_freq,
         sampling_freq: sampling_freq,
+        bus_value: 0,
+        bus_ttl: 0,
     }
     reset_all(mut sid)
     update_mixing(mut sid)
@@ -307,6 +312,8 @@ priv fn build_env_dac(is_6581: bool) -> Vec<f64> {
 
 pub fn Sid.reset(mut sid: Sid) {
     sid.regs = [0; 32]
+    sid.bus_value = 0
+    sid.bus_ttl = 0
     reset_all(mut sid)
     reset_all_filter_state(mut sid)
     sid.ext_vlp = 0
@@ -354,16 +361,29 @@ priv fn reset_all_filter_state(mut sid: Sid) {
     sid.n_vgt = 0
 }
 
-pub fn Sid.read(sid: Sid, addr: u16) -> u8 {
-    match addr & 0x1f {
-        0x1c => 0
-        0x1d => 0
-        _ => sid.regs[(addr & 0x1f).to_u64()]
+pub fn Sid.read(mut sid: Sid, addr: u16) -> u8 {
+    // reSIDfp SID::read. No paddles are connected, so both read as $FF.
+    let reg = addr & 0x1f
+    if reg >= 0x19 && reg <= 0x1c {
+        sid.bus_value = match reg {
+            0x19 | 0x1a => 0xff
+            0x1b => ((sid.voices[2].osc3 >> 4) & 0xff).to_u8()
+            _ => sid.voices[2].env_counter
+        }
+        sid.bus_ttl = sid_bus_ttl(sid.model_8580)
+    } else {
+        // Reading a write-only or nonexistent register discharges the bus faster.
+        sid.bus_ttl = sid.bus_ttl / 2
     }
+    sid.bus_value
 }
+
+priv fn sid_bus_ttl(is_8580: bool) -> u32 { if is_8580 { 0xa2000 } else { 0x01d00 } }
 
 pub fn Sid.write(mut sid: Sid, addr: u16, v: u8) {
     let reg = (addr & 0x1f).to_u64()
+    sid.bus_value = v
+    sid.bus_ttl = sid_bus_ttl(sid.model_8580)
     sid.regs[reg] = v
     let voice_idx = reg / 7
     if reg < 21 {
@@ -1182,6 +1202,10 @@ priv fn voice_sync(mut sid: Sid) {
 }
 
 pub fn Sid.clock(mut sid: Sid) {
+    if sid.bus_ttl != 0 {
+        sid.bus_ttl = sid.bus_ttl - 1
+        if sid.bus_ttl == 0 { sid.bus_value = 0 }
+    }
     if sid.next_voice_sync > 0 {
         // Clock one cycle: waveform + envelope, then filter + output.
         for i in 0..3 {

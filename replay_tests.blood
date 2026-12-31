@@ -6,8 +6,9 @@ namespace bloodC64
 // After N frames the machine state is hashed: 64K RAM, color RAM,
 // VIC/SID/CIA registers, and the CPU registers.
 //
-// The expected hashes are bloodC64 self-baselines recorded at commit
-// 149043e (plus the CPU/CIA fixes in this working tree). They are not
+// The expected hashes are bloodC64 self-baselines, originally recorded at
+// 149043e and re-recorded when the TOD hash input changed to the four BCD
+// clock registers in the CIA TOD/serial and SID reads change. They are not
 // zinc64's hashes: zinc64 hashes a different state (visible RAM, the
 // framebuffer and audio samples) with Rust's DefaultHasher.
 
@@ -33,7 +34,10 @@ priv fn mix_cia(h: u64, c: Cia) -> u64 {
     let h = mix16(h, c.latch_b)
     let h = mix(h, c.cra)
     let h = mix(h, c.crb)
-    let h = mix16(h, c.tod_base)
+    let h = mix(h, c.tod[0])
+    let h = mix(h, c.tod[1])
+    let h = mix(h, c.tod[2])
+    let h = mix(h, c.tod[3])
     let h = mix(h, c.irq_mask)
     mix(h, c.irq_pending)
 }
@@ -69,48 +73,48 @@ priv fn replay(path: str, frames: u64) -> u64 needs { std.sys.Fs } fails { std.s
 test "replay MusicIrq" {
     provide { std.sys.Host } {
         let h = replay("testdata/MusicIrq.prg", 400)?
-        assert h == 13534223958376574739
+        assert h == 628993254739758683
     }
 }
 test "replay Scroll" {
     provide { std.sys.Host } {
         let h = replay("testdata/Scroll.prg", 400)?
-        assert h == 14341393860673420517
+        assert h == 12525784371029355637
     }
 }
 test "replay SimpleSplits" {
     provide { std.sys.Host } {
         let h = replay("testdata/SimpleSplits.prg", 400)?
-        assert h == 14005682820484142817
+        assert h == 9772651294399040145
     }
 }
 test "replay SineAndGraphics" {
     provide { std.sys.Host } {
         let h = replay("testdata/SineAndGraphics.prg", 400)?
-        assert h == 9130102721111667023
+        assert h == 11400899126212203143
     }
 }
 test "replay KoalaShower" {
     provide { std.sys.Host } {
         let h = replay("testdata/KoalaShower.prg", 400)?
-        assert h == 8080428832338577857
+        assert h == 12240975068317176045
     }
 }
 test "replay FloydSteinberg" {
     provide { std.sys.Host } {
         let h = replay("testdata/FloydSteinberg.prg", 400)?
-        assert h == 17891010916058483942
+        assert h == 15039479404212793726
     }
 }
 test "replay Message" {
     provide { std.sys.Host } {
         let h = replay("testdata/Message.prg", 400)?
-        assert h == 2255930503004697584
+        assert h == 13720245110792742816
     }
 }
 test "replay SID_Player" {
     provide { std.sys.Host } {
         let h = replay("testdata/SID_Player.prg", 400)?
-        assert h == 6392250027594815395
+        assert h == 13355013002440287203
     }
 }

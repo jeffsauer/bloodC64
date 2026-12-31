@@ -74,6 +74,14 @@ pub fn Machine.reset(mut m: Machine) {
     m.sid_samples.clear()
     Cia.reset(mut m.cia1)
     Cia.reset(mut m.cia2)
+    let power_freq: u64 = match m.model.standard {
+        .Pal => 50
+        .PalN => 50
+        .Ntsc => 60
+        .NtscOld => 60
+    }
+    Cia.set_timing(mut m.cia1, m.model.cpu_freq, power_freq)
+    Cia.set_timing(mut m.cia2, m.model.cpu_freq, power_freq)
     Sid.reset(mut m.sid)
     Vic.reset(mut m.vic)
     // $01 port: RAM+IO+BASIC+KERNAL (0x37), as after reset
@@ -85,7 +93,7 @@ pub fn Machine.reset(mut m: Machine) {
 
 priv fn io_read(mut m: Machine, addr: u16) -> u8 {
     if addr >= 0xd000 && addr <= 0xd02f { Vic.read(m.vic, addr) }
-    else if addr >= 0xd400 && addr <= 0xd41f { Sid.read(m.sid, addr) }
+    else if addr >= 0xd400 && addr <= 0xd41f { Sid.read(mut m.sid, addr) }
     else if addr >= 0xd800 && addr <= 0xdbff { m.color[(addr - 0xd800).to_u64() & 0x3ff] }
     else if addr >= 0xdc00 && addr <= 0xdcff {
         let v = Cia.read(mut m.cia1, addr)

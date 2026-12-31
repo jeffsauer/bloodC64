@@ -17,9 +17,28 @@ pub struct Cia {
     pub latch_b: u16
     pub cra: u8
     pub crb: u8
-    pub tod_base: u16
-    pub tod_alarm: u16
+    // TOD registers: tenths, seconds, minutes, hours (BCD, hour bit 7 = PM).
+    pub tod: [u8; 4]
+    pub tod_alarm: [u8; 4]
+    pub tod_latch: [u8; 4]
+    pub tod_latched: bool
+    pub tod_stopped: bool
+    pub tod_divider: u8
     pub tod_cnt: u64
+    pub tod_ticks: u64
+    pub tod_cpu_freq: u64
+    pub tod_power_freq: u64
+    pub tod_power_counter: u64
+    pub tod_power_ticks: u64
+    // Serial port (VICE ciacore.c sdr_delay pipeline).
+    pub sdr: u8
+    pub sr_bits: u8
+    pub shifter: u16
+    pub sdr_valid: bool
+    pub sdr_delay: u32
+    pub sdr_active: bool
+    pub sdr_force_finish: bool
+    pub cnt_out: bool
     pub irq_mask: u8
     pub irq_pending: u8
     pub base_cycles: u64
@@ -31,13 +50,20 @@ pub struct Cia {
 }
 
 pub fn Cia.new() -> Cia {
-    Cia { port_a: 0xff, port_b: 0xff, ddra: 0, ddrb: 0, timer_a: 0xffff, latch_a: 0xffff, timer_b: 0xffff, latch_b: 0xffff, cra: 0, crb: 0, tod_base: 0, tod_alarm: 0, tod_cnt: 0, irq_mask: 0, irq_pending: 0, base_cycles: 0, ta_state: 0, tb_state: 0, tat: 0, tbt: 0 }
+    Cia { port_a: 0xff, port_b: 0xff, ddra: 0, ddrb: 0, timer_a: 0xffff, latch_a: 0xffff, timer_b: 0xffff, latch_b: 0xffff, cra: 0, crb: 0, tod: [0, 0, 0, 1], tod_alarm: [0; 4], tod_latch: [0, 0, 0, 1], tod_latched: false, tod_stopped: true, tod_divider: 0, tod_cnt: 0, tod_ticks: 19704, tod_cpu_freq: 985248, tod_power_freq: 50, tod_power_counter: 0, tod_power_ticks: 0, sdr: 0, sr_bits: 0, shifter: 0, sdr_valid: false, sdr_delay: 0xf000, sdr_active: false, sdr_force_finish: false, cnt_out: true, irq_mask: 0, irq_pending: 0, base_cycles: 0, ta_state: 0, tb_state: 0, tat: 0, tbt: 0 }
 }
 
 pub fn Cia.reset(mut cia: Cia) {
     cia.port_a = 0xff; cia.port_b = 0xff; cia.ddra = 0; cia.ddrb = 0
     cia.timer_a = 0xffff; cia.latch_a = 0xffff; cia.timer_b = 0xffff; cia.latch_b = 0xffff
-    cia.cra = 0; cia.crb = 0; cia.tod_base = 0; cia.tod_alarm = 0; cia.tod_cnt = 0
+    cia.cra = 0; cia.crb = 0
+    // VICE reset: TOD starts stopped at 1:00:00.0 AM.
+    cia.tod = [0, 0, 0, 1]; cia.tod_alarm = [0; 4]; cia.tod_latch = [0, 0, 0, 1]
+    cia.tod_latched = false; cia.tod_stopped = true; cia.tod_divider = 0
+    cia.tod_cnt = 0; cia.tod_ticks = cia.tod_cpu_freq / cia.tod_power_freq
+    cia.tod_power_counter = 0; cia.tod_power_ticks = 0
+    cia.sdr = 0; cia.sr_bits = 0; cia.shifter = 0; cia.sdr_valid = false
+    cia.sdr_delay = 0xf000; cia.sdr_active = false; cia.sdr_force_finish = false; cia.cnt_out = true
     cia.irq_mask = 0; cia.irq_pending = 0
     cia.ta_state = 0; cia.tb_state = 0; cia.tat = 0; cia.tbt = 0
 }
@@ -98,6 +124,11 @@ pub fn Cia.clock(mut cia: Cia) {
     if under_a {
         cia.irq_pending = cia.irq_pending | 0x01
         cia.tat = (cia.tat ^ 1)
+        if (cia.cra & 0x40) != 0 && (cia.sr_bits != 0 || cia.sdr_valid) {
+            // Timer A underflows toggle CNT after a short delay in output mode.
+            let event: u32 = if (cia.sdr_delay & 0x44) != 0 { 0x20 } else { 0x02 }
+            sdr_schedule(mut cia, event)
+        }
     }
     let (nb, sb, under_b) = ciat_step(cia.timer_b, cia.latch_b, cia.tb_state)
     cia.timer_b = nb
@@ -111,15 +142,202 @@ pub fn Cia.clock(mut cia: Cia) {
         cia.irq_pending = cia.irq_pending | 0x02
         cia.tbt = (cia.tbt ^ 1)
     }
-    // TOD: 60 Hz divider (VICE ciacore: 60 Hz, PAL/NTSC difference ignored here).
+    if cia.sdr_active { sdr_tick(mut cia) }
     cia.tod_cnt = cia.tod_cnt + 1
-    if cia.tod_cnt >= 16465 {
+    if cia.tod_cnt >= cia.tod_ticks {
         cia.tod_cnt = 0
-        let v = ((cia.tod_base.to_u64() + 1) & 0x1fff).to_u16()
-        cia.tod_base = v
-        if v == cia.tod_alarm && (cia.irq_mask & 0x10) != 0 { cia.irq_pending = cia.irq_pending | 0x10 }
-        else { cia.irq_pending = cia.irq_pending & 0xef }
+        tod_power_tick(mut cia)
     }
+}
+
+// VICE cia1_set_timing / cia2_set_timing: power frequency is 50 Hz on PAL, 60 Hz on NTSC.
+pub fn Cia.set_timing(mut cia: Cia, cpu_freq: u64, power_freq: u64) {
+    cia.tod_cpu_freq = cpu_freq
+    cia.tod_power_freq = power_freq
+    cia.tod_ticks = cpu_freq / power_freq
+    cia.tod_power_counter = 0
+    cia.tod_power_ticks = 0
+    cia.tod_cnt = 0
+}
+
+priv fn tod_check_alarm(mut cia: Cia) {
+    if cia.tod[0] == cia.tod_alarm[0] && cia.tod[1] == cia.tod_alarm[1]
+        && cia.tod[2] == cia.tod_alarm[2] && cia.tod[3] == cia.tod_alarm[3] {
+        cia.irq_pending = cia.irq_pending | 0x04
+    }
+}
+
+// One power-line tick (VICE ciacore_inttod).
+pub fn Cia.tod_power_tick(mut cia: Cia) { tod_power_tick(mut cia) }
+
+priv fn tod_power_tick(mut cia: Cia) {
+    // Distribute fractional cycles so each second has exactly cpu_freq cycles.
+    let base = cia.tod_cpu_freq / cia.tod_power_freq
+    let target = (cia.tod_power_counter * cia.tod_cpu_freq) / cia.tod_power_freq
+    let next = base
+    if cia.tod_power_ticks < target { next = next + 1 }
+    else if cia.tod_power_ticks > target { next = next - 1 }
+    cia.tod_power_counter = cia.tod_power_counter + 1
+    if cia.tod_power_counter >= cia.tod_power_freq {
+        next = cia.tod_cpu_freq - cia.tod_power_ticks
+        cia.tod_power_counter = 0
+        cia.tod_power_ticks = 0
+    } else {
+        cia.tod_power_ticks = cia.tod_power_ticks + next
+    }
+    cia.tod_ticks = next
+
+    if cia.tod_stopped { return }
+    let limit: u8 = if (cia.cra & 0x80) != 0 { 4 } else { 5 }
+    if cia.tod_divider != limit {
+        cia.tod_divider = cia.tod_divider + 1
+        if cia.tod_divider > 5 { cia.tod_divider = 0 }
+        return
+    }
+    cia.tod_divider = 0
+
+    let ts = (cia.tod[0] + 1) & 0x0f
+    let ts2 = ts
+    if ts == 10 {
+        ts2 = 0
+        let sl = (cia.tod[1] & 0x0f) + 1
+        let sh = (cia.tod[1] >> 4) & 0x07
+        if sl == 10 {
+            sl = 0
+            sh = (sh + 1) & 0x07
+            if sh == 6 {
+                sh = 0
+                let ml = (cia.tod[2] & 0x0f) + 1
+                let mh = (cia.tod[2] >> 4) & 0x07
+                if ml == 10 {
+                    ml = 0
+                    mh = (mh + 1) & 0x07
+                    if mh == 6 {
+                        mh = 0
+                        let hl = cia.tod[3] & 0x0f
+                        let hh = (cia.tod[3] >> 4) & 1
+                        let pm = cia.tod[3] & 0x80
+                        if (hh == 1 && hl == 2) || (hh == 0 && hl == 9) {
+                            // 12 -> 01, 09 -> 10
+                            hl = hh
+                            hh = hh ^ 1
+                        } else {
+                            hl = (hl + 1) & 0x0f
+                            if hh == 1 && hl == 2 { pm = pm ^ 0x80 }
+                        }
+                        cia.tod[3] = hl | (hh << 4) | pm
+                    }
+                }
+                cia.tod[2] = ml | (mh << 4)
+            }
+        }
+        cia.tod[1] = sl | (sh << 4)
+    }
+    cia.tod[0] = ts2
+    tod_check_alarm(mut cia)
+}
+
+priv fn tod_write(mut cia: Cia, addr: u16, v: u8) {
+    let i = (addr & 0x0f).to_u64() - 8
+    let b = v
+    let alarm = (cia.crb & 0x80) != 0
+    if i == 3 {
+        b = b & 0x9f
+        // Writing hour 12 to the clock (not the alarm) flips AM/PM.
+        if (b & 0x1f) == 0x12 && !alarm { b = b ^ 0x80 }
+    } else if i == 0 {
+        b = b & 0x0f
+    } else {
+        b = b & 0x7f
+    }
+    let changed = false
+    if alarm {
+        changed = cia.tod_alarm[i] != b
+        cia.tod_alarm[i] = b
+    } else {
+        if i == 0 && cia.tod_stopped {
+            cia.tod_divider = 0
+            cia.tod_stopped = false
+        }
+        if i == 3 { cia.tod_stopped = true }
+        changed = cia.tod[i] != b
+        cia.tod[i] = b
+    }
+    if changed { tod_check_alarm(mut cia) }
+}
+
+priv fn sdr_schedule(mut cia: Cia, event: u32) {
+    cia.sdr_delay = cia.sdr_delay | event
+    cia.sdr_active = true
+}
+
+// VICE ciacore_intsdr: process events due now, then advance the delay line.
+priv fn sdr_tick(mut cia: Cia) {
+    if (cia.sdr_delay & 0x80000) != 0 {
+        if cia.sr_bits == 0 {
+            cia.sr_bits = 16
+            cia.shifter = cia.sdr.to_u64().to_u16() << 1
+        } else if cia.sr_bits == 1 {
+            cia.shifter = cia.shifter | cia.sdr.to_u64().to_u16()
+            cia.sr_bits = 17
+        } else {
+            cia.sdr_valid = true
+        }
+    }
+    let feed: u32 = 0
+    if (cia.sdr_delay & 0x04) != 0 {
+        let output_bit = false
+        if cia.sr_bits != 0 {
+            cia.sr_bits = cia.sr_bits - 1
+            output_bit = (cia.sr_bits & 1) != 0
+        }
+        if output_bit {
+            cia.cnt_out = false
+            if cia.sr_bits == 1 {
+                // IRQ is raised two cycles later.
+                feed = 0x200
+                if cia.sdr_valid {
+                    cia.shifter = cia.shifter | cia.sdr.to_u64().to_u16()
+                    cia.sdr_valid = false
+                    cia.sr_bits = 17
+                }
+            }
+        } else {
+            cia.shifter = (cia.shifter << 1) & 0xffff
+            cia.cnt_out = true
+        }
+    }
+    if (cia.sdr_delay & 0x800) != 0 {
+        cia.irq_pending = cia.irq_pending | 0x08
+    }
+    cia.sdr_delay = ((cia.sdr_delay | feed) << 1) & 0xffeeeeefu32
+    if cia.cnt_out { cia.sdr_delay = cia.sdr_delay | 0x1000 }
+    let cnt = cia.sdr_delay & 0xf000
+    cia.sdr_active = (cia.sdr_delay & 0xf0fff) != 0 || (cnt != 0 && cnt != 0xf000)
+}
+
+priv fn sdr_change_direction(mut cia: Cia, v: u8) {
+    if (cia.sr_bits > 1 && cia.sr_bits < 15) || (cia.sr_bits == 15 && (cia.sdr_delay & 0x4000) == 0) {
+        sdr_schedule(mut cia, 0x200)
+    }
+    if (v & 0x40) == 0 {
+        // Output to input.
+        let force = (cia.sdr_delay & 0x6000) != 0x6000
+        if !force && cia.sr_bits != 2 && (cia.sdr_delay & 0x03) == 0 && (cia.sdr_delay & 0x04) != 0 {
+            force = true
+        }
+        cia.sdr_force_finish = force
+    } else {
+        if !cia.cnt_out && cia.sr_bits != 0 { cia.shifter = (cia.shifter << 1) & 0xffff }
+        if cia.sdr_force_finish {
+            sdr_schedule(mut cia, 0x200)
+            cia.sdr_force_finish = false
+        }
+    }
+    cia.sr_bits = 0
+    cia.sdr_valid = false
+    cia.sdr_delay = cia.sdr_delay & 0x00ffff00u32
+    cia.cnt_out = true
 }
 
 pub fn Cia.read(mut cia: Cia, addr: u16) -> u8 {
@@ -132,8 +350,14 @@ pub fn Cia.read(mut cia: Cia, addr: u16) -> u8 {
         5 => ((cia.timer_a >> 8) & 0xff).to_u8()
         6 => (cia.timer_b & 0xff).to_u8()
         7 => ((cia.timer_b >> 8) & 0xff).to_u8()
-        8 => (cia.tod_base & 0xff).to_u8()
-        9 => ((cia.tod_base >> 8) & 0x1f).to_u8()
+        8 | 9 | 0x0a | 0x0b => {
+            // Reading hours latches the clock; reading tenths releases it.
+            if !cia.tod_latched { cia.tod_latch = cia.tod }
+            if (addr & 0x0f) == 8 { cia.tod_latched = false }
+            if (addr & 0x0f) == 0x0b { cia.tod_latched = true }
+            cia.tod_latch[(addr & 0x0f).to_u64() - 8]
+        }
+        0x0c => cia.sdr
         0x0d => { let v = cia.irq_pending | cia.irq_mask; cia.irq_pending = 0; v }
         0x0e => cia.cra
         0x0f => cia.crb
@@ -165,7 +389,13 @@ pub fn Cia.write(mut cia: Cia, addr: u16, v: u8) {
             cia.latch_b = (cia.latch_b & 0xff) | ((v.to_u64() << 8).to_u16())
             if (cia.tb_state & 0x200) != 0 || (cia.tb_state & 1) == 0 { cia.timer_b = cia.latch_b }
         }
-        8 => { cia.tod_alarm = (cia.tod_alarm & 0xff00) | v.to_u64().to_u16() }
+        8 | 9 | 0x0a | 0x0b => { tod_write(mut cia, addr, v) }
+        0x0c => {
+            // Output mode starts transmission after a delay. In input mode
+            // VICE only stores the byte; reception needs an external CNT/SP.
+            if (cia.cra & 0x40) != 0 { sdr_schedule(mut cia, 0x40000) }
+            cia.sdr = v
+        }
         0x0d => {
             // CIA ICR write (VICE ciacore.c): bit 7 set = set mask bits,
             // bit 7 clear = clear mask bits. Pending flags are not cleared by a write.
@@ -174,6 +404,7 @@ pub fn Cia.write(mut cia: Cia, addr: u16, v: u8) {
         }
         0x0e => {
             if (v & 1) != 0 && (cia.cra & 1) == 0 { cia.tat = 1 }
+            if ((v ^ cia.cra) & 0x40) != 0 { sdr_change_direction(mut cia, v) }
             // VICE ciat_set_ctrl: control bits, with PHI2IN inverted from CR bit 5.
             cia.ta_state = (cia.ta_state & (0x039 ^ 0xffff)) & 0xffff
             cia.ta_state = cia.ta_state | (((v.to_u64() & 0x039) ^ 0x020).to_u16())
