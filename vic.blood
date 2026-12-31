@@ -7,6 +7,28 @@ namespace bloodC64
 // Framebuffer: PAL 504x312, NTSC 520x263 (cycles_per_line*8 x lines).
 // Display area: x 92..412, y 51..251 (320x200, 40x25 cells, 8px each).
 
+// Scheduling a change at a character position within the line.
+// kind 0: video mode change (value = 0=text, 1=multicolor text,
+//         2=hires bitmap, 3=multicolor bitmap)
+// kind 1: screen base change (value = byte address)
+// kind 2: char base change (value = byte address)
+pub struct FgChange {
+    pub char_x: u64
+    pub kind: u8
+    pub value: u64
+}
+
+// Scheduling a change at a pixel position within the line (the border /
+// overscan region).
+// kind 0: idle background color change (value = color index)
+// kind 1: xsmooth color change (value = color index)
+// kind 2: background color change ($D021, value = color index)
+pub struct BgChange {
+    pub pixel_x: u64
+    pub kind: u8
+    pub value: u64
+}
+
 pub struct Vic {
     pub regs: [u8; 64]
     pub raster_y: u64
@@ -27,6 +49,27 @@ pub struct Vic {
     pub ycounter: u8
     pub idle_state: bool
     pub bad_line: bool
+    // Render-time state, carried across lines. The register state is NOT
+    // used directly for rendering: register writes schedule raster changes
+    // that are applied per-segment during render_text_line, and the carried
+    // state carries the final value from the previous line. This is VICE's
+    // raster-scheduled-changes model (src/raster/raster-changes.h).
+    pub render_mode: u8
+    pub render_idle_bg: u8
+    pub render_xsmooth_color: u8
+    pub render_bg_color: u8
+    pub render_border: u8
+    pub render_screen_base: u64
+    pub render_char_base: u64
+    // Foreground changes scheduled for this line (char positions).
+    pub fg_changes: Vec<FgChange>
+    // Background changes scheduled for this line (pixel positions).
+    pub bg_changes: Vec<BgChange>
+    // Border changes scheduled for this line (pixel positions).
+    pub border_changes: Vec<BgChange>
+    // Changes scheduled for the NEXT line (char/pixel position >= range).
+    pub next_line_fg: Vec<FgChange>
+    pub next_line_bg: Vec<BgChange>
 }
 
 pub fn Vic.new(move model: Model) -> Vic {
@@ -44,6 +87,18 @@ pub fn Vic.new(move model: Model) -> Vic {
         ycounter: 0,
         idle_state: false,
         bad_line: false,
+        render_mode: 0,
+        render_idle_bg: 0,
+        render_xsmooth_color: 0,
+        render_bg_color: 0,
+        render_border: 0,
+        render_screen_base: 0,
+        render_char_base: 0,
+        fg_changes: Vec.new<FgChange>(),
+        bg_changes: Vec.new<BgChange>(),
+        border_changes: Vec.new<BgChange>(),
+        next_line_fg: Vec.new<FgChange>(),
+        next_line_bg: Vec.new<BgChange>(),
     }
 }
 
@@ -58,6 +113,18 @@ pub fn Vic.reset(mut vic: Vic) {
     vic.ycounter = 0
     vic.idle_state = false
     vic.bad_line = false
+    vic.render_mode = 0
+    vic.render_idle_bg = 0
+    vic.render_xsmooth_color = 0
+    vic.render_bg_color = 0
+    vic.render_border = 0
+    vic.render_screen_base = 0
+    vic.render_char_base = 0
+    vic.fg_changes.clear()
+    vic.bg_changes.clear()
+    vic.border_changes.clear()
+    vic.next_line_fg.clear()
+    vic.next_line_bg.clear()
     vic.frame = Vec.filled<u8>(vic.model.frame_width * vic.model.screen_lines, 0)
 }
 
@@ -75,9 +142,124 @@ pub fn Vic.read(vic: Vic, addr: u16) -> u8 {
     }
 }
 
+// Compute the video mode (0=text, 1=multicolor text, 2=hires bitmap,
+// 3=multicolor bitmap) from the current registers, mirroring VICE vicii.c:
+// video_mode = (d011 & 0x60 | d016 & 0x10) >> 4.
+fn current_video_mode(regs: [u8; 64]) -> u8 {
+    (((regs[0x11] & 0x60).to_u64() | (regs[0x16] & 0x10).to_u64()) >> 4).to_u8()
+}
+
+// Raster character position for the current cycle within the line.
+// VICE: VICII_RASTER_CHAR(cycle) = cycle - 15.
+fn raster_char(cycle: u64) -> u64 {
+    if cycle < 16 { 0 } else { cycle - 16 }
+}
+
+// Raster pixel position for the current cycle within the line.
+// VICE: VICII_RASTER_X(cycle) = (cycle - 17) * 8 + screen_leftborderwidth.
+// screen_leftborderwidth == 0 for the PAL geometry used here (x 92..412,
+// 63 cycles/line, 8 px per cycle = 504 px total).
+fn raster_x(cycle: u64) -> u64 {
+    if cycle < 18 { 0 } else { (cycle - 18) * 8 }
+}
+
 pub fn Vic.write(mut vic: Vic, addr: u16, v: u8) {
     let reg = (addr & 0x3f).to_u64()
     if reg == 0x19 { vic.regs[0x19] = vic.regs[0x19] & v; return }
+    if reg == 0x18 {
+        // $D018: screen/char base base -> foreground pointer changes.
+        if vic.regs[0x18] == v { return }
+        vic.regs[0x18] = v
+        let cycle = vic.raster_cycle
+        let char_pos = raster_char(cycle)
+        let new_screen_base = (v >> 4).to_u64() * 1024
+        let new_char_base = ((v >> 1) & 7).to_u64() * 2048
+        // screen base change
+        if char_pos <= 0 {
+            vic.render_screen_base = new_screen_base
+        } else if char_pos < 40 {
+            vic.fg_changes.push(FgChange { char_x: char_pos, kind: 1, value: new_screen_base })
+        } else {
+            vic.next_line_fg.push(FgChange { char_x: char_pos, kind: 1, value: new_screen_base })
+        }
+        // char base change
+        if char_pos <= 0 {
+            vic.render_char_base = new_char_base
+        } else if char_pos < 40 {
+            vic.fg_changes.push(FgChange { char_x: char_pos, kind: 2, value: new_char_base })
+        } else {
+            vic.next_line_fg.push(FgChange { char_x: char_pos, kind: 2, value: new_char_base })
+        }
+        return
+    }
+    if reg == 0x11 || reg == 0x16 {
+        // $D011 / $D016: video mode, xsmooth, border flip-flops.
+        let old_mode = current_video_mode(vic.regs)
+        if reg == 0x11 { vic.regs[0x11] = v } else { vic.regs[0x16] = v }
+        let new_mode = current_video_mode(vic.regs)
+        if new_mode != old_mode {
+            let cycle = vic.raster_cycle
+            let char_pos = raster_char(cycle)
+            let pixel_pos = raster_x(cycle)
+            // Foreground change at char position (-1 from write position).
+            if char_pos <= 0 {
+                vic.render_mode = new_mode
+                // background idle color / xsmooth color take effect immediately too
+                let bg_val: u8 = if new_mode == 2 || new_mode == 3 { 0 } else { vic.regs[0x21] & 0x0f }
+                vic.render_idle_bg = bg_val
+                vic.render_xsmooth_color = if new_mode == 2 || new_mode == 3 { vic.regs[0x21] & 0x0f } else { vic.regs[0x21] & 0x0f }
+            } else if char_pos < 40 {
+                vic.fg_changes.push(FgChange { char_x: char_pos, kind: 0, value: new_mode.to_u64() })
+                // schedule background changes at the same position
+                let idle_val: u8 = if new_mode == 2 || new_mode == 3 { 0 } else { vic.regs[0x21] & 0x0f }
+                vic.bg_changes.push(BgChange { pixel_x: pixel_pos, kind: 0, value: idle_val.to_u64() })
+                let xsmooth_val: u8 = vic.regs[0x21] & 0x0f
+                vic.bg_changes.push(BgChange { pixel_x: pixel_pos, kind: 1, value: xsmooth_val.to_u64() })
+            } else {
+                vic.next_line_fg.push(FgChange { char_x: char_pos, kind: 0, value: new_mode.to_u64() })
+            }
+        }
+        return
+    }
+    if reg == 0x20 {
+        // $D020: border color -> border change.
+        if vic.regs[0x20] == v { return }
+        vic.regs[0x20] = v
+        let pixel_pos = raster_x(vic.raster_cycle)
+        if pixel_pos <= 0 {
+            vic.render_border = v & 0x0f
+        } else if pixel_pos < 504 {
+            vic.border_changes.push(BgChange { pixel_x: pixel_pos, kind: 3, value: (v & 0x0f).to_u64() })
+        } else {
+            vic.next_line_bg.push(BgChange { pixel_x: pixel_pos, kind: 3, value: (v & 0x0f).to_u64() })
+        }
+        return
+    }
+    if reg == 0x21 || reg == 0x22 || reg == 0x23 || reg == 0x24 {
+        // $D021-$D024: background colors. $D021 sets background_color +
+        // idle_background_color + xsmooth_color (background changes);
+        // $D022/$D023/$D024 set the extended background colors (used in
+        // text/multicolor mode for ink #1-3).
+        if vic.regs[reg] == v { return }
+        vic.regs[reg] = v
+        let pixel_pos = raster_x(vic.raster_cycle)
+        if reg == 0x21 {
+            if pixel_pos <= 0 {
+                vic.render_bg_color = v & 0x0f
+                vic.render_idle_bg = v & 0x0f
+                vic.render_xsmooth_color = v & 0x0f
+            } else if pixel_pos < 504 {
+                vic.bg_changes.push(BgChange { pixel_x: pixel_pos, kind: 2, value: (v & 0x0f).to_u64() })
+                if vic.render_mode != 2 && vic.render_mode != 3 {
+                    vic.bg_changes.push(BgChange { pixel_x: pixel_pos, kind: 0, value: (v & 0x0f).to_u64() })
+                    vic.bg_changes.push(BgChange { pixel_x: pixel_pos, kind: 1, value: (v & 0x0f).to_u64() })
+                }
+            } else {
+                vic.next_line_bg.push(BgChange { pixel_x: pixel_pos, kind: 2, value: (v & 0x0f).to_u64() })
+            }
+        }
+        return
+    }
     vic.regs[reg] = v
 }
 
@@ -106,17 +288,56 @@ priv fn vic_read(mut m: Machine, addr: u64) -> u8 {
 
 priv fn render_text_line(mut m: Machine, y: u64) {
     let display_enabled = (m.vic.regs[0x11] & 0x10) != 0
-    let border = m.vic.regs[0x20] & 0x0f
     let w = m.vic.model.frame_width
     let base_y = y * w
     let in_visible = y >= 16 && y <= 254
     let ysmooth = m.vic.regs[0x11] & 7
 
-    // Faithful VICE state machine (vicii.c / vicii-badline.c):
-    // Bad-line reset during the line: display enabled, line in the DMA
-    // range (0x30..0xf7), and the line's y-smooth bit matches the line
-    // number's low 3 bits. On a bad line: ycounter = 0, mem_counter =
-    // memptr, idle_state = false, bad_line = true, mem_counter_inc = 40.
+    // Merge next-line changes into the current line's change list.
+    // (VICE applies next_line changes at END of this line, so they apply
+    // to this line's render state starting from position 0.)
+    for c in m.vic.next_line_bg {
+        m.vic.bg_changes.push(BgChange { pixel_x: 0, kind: c.kind, value: c.value })
+    }
+    m.vic.next_line_bg.clear()
+    for c in m.vic.next_line_fg {
+        m.vic.fg_changes.push(FgChange { char_x: 0, kind: c.kind, value: c.value })
+    }
+    m.vic.next_line_fg.clear()
+
+    // Sort this line's changes by position (insertion sort).
+    let n_fg = m.vic.fg_changes.len()
+    for i in 1..n_fg {
+        let key = m.vic.fg_changes[i]
+        let j = i
+        while j > 0 && m.vic.fg_changes[j - 1].char_x > key.char_x {
+            m.vic.fg_changes[j] = m.vic.fg_changes[j - 1]
+            j = j - 1
+        }
+        m.vic.fg_changes[j] = key
+    }
+    let n_bg = m.vic.bg_changes.len()
+    for i in 1..n_bg {
+        let key = m.vic.bg_changes[i]
+        let j = i
+        while j > 0 && m.vic.bg_changes[j - 1].pixel_x > key.pixel_x {
+            m.vic.bg_changes[j] = m.vic.bg_changes[j - 1]
+            j = j - 1
+        }
+        m.vic.bg_changes[j] = key
+    }
+    let n_bd = m.vic.border_changes.len()
+    for i in 1..n_bd {
+        let key = m.vic.border_changes[i]
+        let j = i
+        while j > 0 && m.vic.border_changes[j - 1].pixel_x > key.pixel_x {
+            m.vic.border_changes[j] = m.vic.border_changes[j - 1]
+            j = j - 1
+        }
+        m.vic.border_changes[j] = key
+    }
+
+    // Bad-line reset during the line (VICE vicii-badline.c).
     if display_enabled && y >= 0x30 && y <= 0xf7 && (y & 7) == ysmooth {
         m.vic.mem_counter = m.vic.memptr
         m.vic.ycounter = 0
@@ -125,95 +346,110 @@ priv fn render_text_line(mut m: Machine, y: u64) {
         m.vic.mem_counter_inc = 40
     }
 
+    // Local render state: carried from the previous line (updated at line
+    // end), plus this line's scheduled changes applied below.
+    let cur_mode = m.vic.render_mode
+    let cur_idle_bg = m.vic.render_idle_bg
+    let cur_xsmooth_color = m.vic.render_xsmooth_color
+    let cur_bg_color = m.vic.render_bg_color
+    let cur_border = m.vic.render_border
+    let cur_screen_base = m.vic.render_screen_base
+    let cur_char_base = m.vic.render_char_base
+    let bg_i = 0
+    let border_i = 0
+    let fg_i = 0
     let idle = m.vic.idle_state
 
-    // Render the gfx region for this line (or idle/border).
-    if !display_enabled || y < 51 || y >= 251 {
-        for x in 0..w { m.vic.frame[base_y + x] = border }
-    } else if idle {
-        // Idle line: background only (idle_background_color). In text
-        // modes this is $D021; in bitmap/illegal modes, black.
-        let bitmap = (m.vic.regs[0x11] & 0x20) != 0
-        let idle_bg = if bitmap { 0 } else { m.vic.regs[0x21] & 0x0f }
-        for x in 0..w { m.vic.frame[base_y + x] = if x < 92 || x >= 412 { border } else { idle_bg } }
-    } else {
-        let cell_y = (y - 51) / 8
-        let cell_line = (y - 51) % 8
-        // Register semantics (VICE vicii.c: video_mode = (d011 & 0x60 |
-        // d016 & 0x10) >> 4):
-        //   $D011 bit 4 (0x10) = DE (display enable)
-        //   $D011 bit 5 (0x20) = BMM (bitmap mode)
-        //   $D011 bit 6 (0x40) = ECM (extended color mode)
-        //   $D016 bit 4 (0x10) = MCM (multicolor mode)
-        let bitmap = (m.vic.regs[0x11] & 0x20) != 0
-        let multicolor = (m.vic.regs[0x16] & 0x10) != 0
-        let screen_base = (m.vic.regs[0x18] >> 4).to_u64() * 1024
-        let char_base = ((m.vic.regs[0x18] >> 1) & 7).to_u64() * 2048
-        let bg = m.vic.regs[0x21] & 0x0f
-        let bg2 = m.vic.regs[0x22] & 0x0f
-        let bg3 = m.vic.regs[0x23] & 0x0f
-        // Bitmap addressing: j = ((memptr + byte_i) << 3) + ycounter
-        let memptr = m.vic.memptr
-        let ycounter = m.vic.ycounter.to_u64()
-        // Screen RAM vbuf fetch: start_char = (mem_counter + byte_i) & 0x3ff
-        let mem_counter = m.vic.mem_counter
-        let bitmap_base = ((m.vic.regs[0x18] & 0x0e).to_u64() << 10)
-        for x in 0..w {
+    // Render the whole line (border + gfx region) in one pass.
+    for x in 0..w {
+        // Apply background/border changes whose position <= x.
+        while bg_i < m.vic.bg_changes.len() && m.vic.bg_changes[bg_i].pixel_x <= x {
+            let c = m.vic.bg_changes[bg_i]
+            if c.kind == 0 { cur_idle_bg = c.value.to_u8() }
+            else if c.kind == 1 { cur_xsmooth_color = c.value.to_u8() }
+            else if c.kind == 2 { cur_bg_color = c.value.to_u8() }
+            else if c.kind == 3 { cur_border = c.value.to_u8() }
+            bg_i = bg_i + 1
+        }
+        while border_i < m.vic.border_changes.len() && m.vic.border_changes[border_i].pixel_x <= x {
+            cur_border = m.vic.border_changes[border_i].value.to_u8()
+            border_i = border_i + 1
+        }
+        // Apply foreground changes whose char position <= cell.
+        while fg_i < m.vic.fg_changes.len() && m.vic.fg_changes[fg_i].char_x * 8 + 92 <= x {
+            let c = m.vic.fg_changes[fg_i]
+            if c.kind == 0 { cur_mode = c.value.to_u8() }
+            else if c.kind == 1 { cur_screen_base = c.value }
+            else if c.kind == 2 { cur_char_base = c.value }
+            fg_i = fg_i + 1
+        }
+
+        // Render this pixel.
+        if !display_enabled || y < 51 || y >= 251 {
+            m.vic.frame[base_y + x] = cur_border
+        } else if idle {
             if x < 92 || x >= 412 {
-                m.vic.frame[base_y + x] = border
+                m.vic.frame[base_y + x] = cur_border
+            } else {
+                m.vic.frame[base_y + x] = cur_idle_bg
+            }
+        } else {
+            if x < 92 || x >= 412 {
+                m.vic.frame[base_y + x] = cur_border
             } else {
                 let cell_x = (x - 92) / 8
                 let bit = 7 - ((x - 92) % 8)
-                let pixel: u8 = bg
+                let pixel: u8 = cur_bg_color
+                let bitmap = cur_mode == 2 || cur_mode == 3
+                let multicolor = cur_mode == 1 || cur_mode == 3
                 if bitmap {
                     let byte_i = (x - 92) / 8
-                    let j = (((memptr + byte_i) << 3) + ycounter) & 0xffff
+                    let j = (((m.vic.memptr + byte_i) << 3) + m.vic.ycounter.to_u64()) & 0xffff
                     let in_high_bank = (j & 0x1000) != 0
+                    let bitmap_base = (m.vic.regs[0x18] & 0x0e).to_u64() << 10
                     let byte = vic_read(mut m, bitmap_base + (if in_high_bank { 0x1000 } else { 0 }) + (j & 0xfff))
-                    let vbuf_addr = screen_base + ((mem_counter + byte_i) & 0x3ff)
+                    let vbuf_addr = cur_screen_base + ((m.vic.mem_counter + byte_i) & 0x3ff)
                     let vbuf = vic_read(mut m, vbuf_addr)
                     let pixel_index = (x - 92) % 8
                     if multicolor {
-                        // Bitmap multicolor (vicii-draw.c _draw_mc_bitmap):
-                        // c[0] = bg, c[1] = vbuf >> 4, c[2] = vbuf & 0xf,
-                        // c[3] = cbuf (color RAM). Two pixels per pair.
                         let vbuf_hi = (vbuf & 0xf0) >> 4
                         let vbuf_lo = vbuf & 0x0f
-                        let c3 = m.color[(mem_counter + byte_i) & 0x3ff] & 0x0f
+                        let c3 = m.color[(m.vic.mem_counter + byte_i) & 0x3ff] & 0x0f
                         let pair_value = match pixel_index / 2 {
                             0 => (byte.to_u64() >> 6) & 3,
                             1 => (byte.to_u64() >> 4) & 3,
                             2 => (byte.to_u64() >> 2) & 3,
                             _ => byte.to_u64() & 3
                         }
-                        pixel = match pair_value { 0 => bg, 1 => vbuf_hi, 2 => vbuf_lo, _ => c3 }
+                        pixel = match pair_value { 0 => cur_bg_color, 1 => vbuf_hi, 2 => vbuf_lo, _ => c3 }
                     } else {
-                        // Bitmap hires (vicii-draw.c _draw_hires_bitmap):
-                        // byte = 8 pixels (1 bit each); fg = vbuf hi, bg = vbuf lo.
                         let bit_val = (byte.to_u64() >> bit) & 1
                         if bit_val != 0 { pixel = (vbuf & 0xf0) >> 4 } else { pixel = vbuf & 0x0f }
                     }
                 } else if multicolor {
-                    // Multicolor text mode: hires cell when color RAM bit 3 unset;
-                    // otherwise 4x2-bit pixels (0 -> bg, 1 -> $D022, 2 -> $D023,
-                    // 3 -> color RAM low 3 bits).
+                    let cell_y = (y - 51) / 8
+                    let cell_line = (y - 51) % 8
                     let color_ram = m.color[cell_y * 40 + cell_x]
-                    let code = vic_read(mut m, screen_base + cell_y * 40 + cell_x)
-                    let byte = vic_read(mut m, char_base + (code.to_u64() * 8 + cell_line))
+                    let code = vic_read(mut m, cur_screen_base + cell_y * 40 + cell_x)
+                    let byte = vic_read(mut m, cur_char_base + (code.to_u64() * 8 + cell_line))
                     if (color_ram & 0x08) != 0 {
                         let pixel_index = (x - 92) % 8
                         let value = (byte.to_u64() >> (6 - (pixel_index / 2) * 2)) & 3
                         let ink = color_ram & 0x07
-                        pixel = match value { 0 => bg, 1 => bg2, 2 => bg3, _ => ink }
+                        let bg2 = m.vic.regs[0x22] & 0x0f
+                        let bg3 = m.vic.regs[0x23] & 0x0f
+                        pixel = match value { 0 => cur_bg_color, 1 => bg2, 2 => bg3, _ => ink }
                     } else {
                         let ink = color_ram & 0x0f
-                        pixel = if (byte.to_u64() >> bit) & 1 != 0 { ink } else { bg }
+                        pixel = if (byte.to_u64() >> bit) & 1 != 0 { ink } else { cur_bg_color }
                     }
                 } else {
-                    let code = vic_read(mut m, screen_base + cell_y * 40 + cell_x)
+                    let cell_y = (y - 51) / 8
+                    let cell_line = (y - 51) % 8
+                    let code = vic_read(mut m, cur_screen_base + cell_y * 40 + cell_x)
                     let ink = m.color[cell_y * 40 + cell_x] & 0x0f
-                    let byte = vic_read(mut m, char_base + (code.to_u64() * 8 + cell_line))
-                    pixel = if (byte.to_u64() >> bit) & 1 != 0 { ink } else { bg }
+                    let byte = vic_read(mut m, cur_char_base + (code.to_u64() * 8 + cell_line))
+                    pixel = if (byte.to_u64() >> bit) & 1 != 0 { ink } else { cur_bg_color }
                 }
                 m.vic.frame[base_y + x] = pixel
             }
@@ -237,6 +473,19 @@ priv fn render_text_line(mut m: Machine, y: u64) {
         m.vic.bad_line = false
     }
 
+    // Carry the final render state forward for the next line, then clear
+    // this line's change list.
+    m.vic.render_mode = cur_mode
+    m.vic.render_idle_bg = cur_idle_bg
+    m.vic.render_xsmooth_color = cur_xsmooth_color
+    m.vic.render_bg_color = cur_bg_color
+    m.vic.render_border = cur_border
+    m.vic.render_screen_base = cur_screen_base
+    m.vic.render_char_base = cur_char_base
+    m.vic.fg_changes.clear()
+    m.vic.bg_changes.clear()
+    m.vic.border_changes.clear()
+
     // Sprites over the line
     render_sprites(mut m, y)
 }
@@ -249,6 +498,7 @@ priv fn render_sprites(mut m: Machine, y: u64) {
     let priority = m.vic.regs[0x1b]
     let screen_base = (m.vic.regs[0x18] >> 4).to_u64() * 1024
     let w = m.vic.model.frame_width
+    let gfx_x = 92
     for n in 0..8 {
         if (enabled.to_u64() >> n) & 1 == 0 { continue }
         let sx = m.vic.regs[n * 2].to_u64() + (if (m.vic.regs[0x10].to_u64() >> n) & 1 != 0 { 256 } else { 0 })
@@ -262,40 +512,67 @@ priv fn render_sprites(mut m: Machine, y: u64) {
         if data_line >= 21 { continue }
         let ptr = vic_read(mut m, screen_base + 0x3f8 + n)
         let data_base = ptr.to_u64() * 64
+        let d_base = data_base + data_line * 3
+        let d0 = vic_read(mut m, d_base)
+        let d1 = vic_read(mut m, d_base + 1)
+        let d2 = vic_read(mut m, d_base + 2)
         let is_multi = (multi.to_u64() >> n) & 1 != 0
-        let width: u64 = if x_exp { 48 } else { 24 }
-        // colors: sprite's own color for hires; mc colors for multicolor
+        let in_background = (priority.to_u64() >> n) & 1 != 0
         let hires_color = m.vic.regs[0x27 + n] & 0x0f
         let mc_color1 = m.vic.regs[0x25] & 0x0f
-        let mc_color2 = m.vic.regs[0x27 + n] & 0x0f
-        let mc_color3 = m.vic.regs[0x26] & 0x0f
+        let mc_color2 = m.vic.regs[0x26] & 0x0f
+        let width: u64 = if x_exp { 48 } else { 24 }
         for dx in 0..width {
-            let x = sx + dx
-            if x >= w { break }
+            let x = gfx_x + sx + dx
+            if x < 0 || x >= w { continue }
             let pixel: u8 = 0
-            let transparent = if is_multi {
-                // 12 logical pixels, 2 screen px each (4 px each when x-expanded)
-                let logical = if x_exp { dx / 4 } else { dx / 2 }
-                let byte = vic_read(mut m, data_base + data_line * 3 + (logical / 4))
-                let pair = (byte.to_u64() >> (6 - (logical % 4) * 2)) & 3
-                match pair {
-                    0 => true,
-                    1 => { pixel = mc_color1; false },
-                    2 => { pixel = mc_color2; false },
-                    _ => { pixel = mc_color3; false },
-                }
+            let drawn = if is_multi {
+                // 12 logical pixels (2 bits each); each logical px spans
+                // 2 screen px normally, 4 when x-expanded.
+                let lpp: u64 = if x_exp { 4 } else { 2 }
+                let logical = dx / lpp
+                if logical < 12 {
+                    let byte = match logical / 4 {
+                        0 => d0,
+                        1 => d1,
+                        _ => d2
+                    }
+                    let pair = (byte.to_u64() >> (6 - (logical % 4) * 2)) & 3
+                    if pair == 0 {
+                        false
+                    } else {
+                        if pair == 1 { pixel = mc_color1 }
+                        else if pair == 2 { pixel = hires_color }
+                        else { pixel = mc_color2 }
+                        true
+                    }
+                } else { false }
             } else {
-                // 24 logical pixels (1 bit), 2 screen px each when x-expanded
-                let logical = if x_exp { dx / 2 } else { dx }
-                let byte = vic_read(mut m, data_base + data_line * 3 + (logical / 8))
-                if (byte.to_u64() >> (7 - (logical % 8))) & 1 != 0 { pixel = hires_color; false } else { true }
+                // 24 logical pixels (1 bit each); each logical px spans
+                // 1 screen px normally, 2 when x-expanded.
+                let lpx: u64 = if x_exp { 2 } else { 1 }
+                let logical = dx / lpx
+                if logical < 24 {
+                    let byte = match logical / 8 {
+                        0 => d0,
+                        1 => d1,
+                        _ => d2
+                    }
+                    if (byte.to_u64() >> (7 - (logical % 8))) & 1 != 0 {
+                        pixel = hires_color
+                        true
+                    } else { false }
+                } else { false }
             }
-            if transparent { continue }
+            if !drawn { continue }
             let frame_idx = y * w + x
             if frame_idx >= m.vic.frame.len() { continue }
-            if (priority.to_u64() >> n) & 1 == 0 {
-                // Behind text: only draw over border/background (heuristic)
-                if m.vic.frame[frame_idx] != (m.vic.regs[0x20] & 0x0f) && m.vic.frame[frame_idx] != (m.vic.regs[0x21] & 0x0f) { continue }
+            if in_background {
+                // Behind text/gfx: only draw where the frame holds a
+                // background/border color (text ink hides the sprite).
+                let cur = m.vic.frame[frame_idx]
+                let is_bg_ish = cur == m.vic.render_bg_color || cur == m.vic.render_idle_bg || cur == m.vic.render_xsmooth_color || cur == m.vic.render_border
+                if !is_bg_ish { continue }
             }
             m.vic.frame[frame_idx] = pixel
         }
