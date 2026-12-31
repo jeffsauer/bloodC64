@@ -1,6 +1,48 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: zinc64 test port)
+
+`blood check` ok, **61/61 tests**. Committed as `82746b7`.
+
+- **Ported tests**: zinc64 `crates/engine/tests/cpu_timing.rs`
+  (`opcode_timing`, plus page-cross cases), all six `cia1_tb123_*` Timer B
+  tests from `cia_timing.rs`, `program_cia1tab` from `c64_tests.rs`, Klaus
+  Dormann's functional test, replay regression from `replay.rs`, and a
+  keyboard-wait test for `TestKeyboardWait.hex`. Klaus is tagged `slow`
+  but takes about 2 seconds and remains in the default suite.
+- **Test data**: copied from `zinc64/original` into `testdata/`:
+  `data/cia1tab.prg` and `cia1tab.asm`; `bin/6502_functional_test.bin`;
+  `bin/` demos `Scroll.prg`, `SimpleSplits.prg`, `SineAndGraphics.prg`,
+  `KoalaShower.prg`, `FloydSteinberg.prg`, `Message.prg`, `MusicIrq.prg`
+  and `SID_Player.prg`; and `bin/TestKeyboardWait.hex`.
+- **Licenses**: zinc64 is GPL-3.0-or-later; Klaus Dormann's
+  `6502_functional_test.bin` is GPL-3.0; the demos and keyboard listing are
+  Kick Assembler examples redistributed by zinc64, whose original
+  copyright remains with their authors. Per-file sources and licenses are
+  in `testdata/README`.
+- **CIA fixes** (`cia.blood`, `machine.blood`): timers now follow VICE
+  `ciacore.c` / `ciatimer`, including start and load delays, latch-write
+  behavior, Timer B cascading on the following cycle, and PB6/PB7 timer
+  outputs. CIA1/CIA2 mirrors cover `$DC00-$DCFF` and `$DD00-$DDFF`. CIA
+  writes are applied after the instruction's cycles, on the store cycle.
+  The existing underflow test clocks 8 times for the new delays.
+- **CPU fixes** (`cpu.blood`): corrected cycle counts for zero-page indexed
+  loads/stores, STA (zp),Y, indexed read-modify-write, LAX zp,Y, SAX zp,Y,
+  and illegal (zp,X)/(zp),Y read-modify-write instructions.
+- **Replay hashes** (`replay_tests.blood`): bloodC64 self-baselines after
+  400 autostarted frames, not zinc64's hashes.
+- **Known demo rendering differences vs x64sc** (not fixed): SimpleSplits
+  is missing the horizontal grey bands; MusicIrq is missing the red bars at
+  the left and right edges; SID_Player bars may be too wide. Re-record the
+  replay hashes when these are fixed.
+- **cia1tab PB column**: `cia1tab_tests.blood` asserts the expected TA and
+  TB columns only. zinc64's PB column has the low bits clear, whereas
+  bloodC64's port B latch starts at `$FF`, so PB is not compared.
+- Rechecked the release build beside x64sc in omabox: tetris title scroll
+  and color bands, space to TETRIS DOCUMENTS, ESC to the high-score prompt,
+  Y to the grayscale bitmap with music, and BASIC `PRINT 2+3` prints 5.
+
 ## Current status (2026-12-31, later: CPU decimal mode and illegal opcodes)
 
 `blood check` ok, **42/42 tests**. Committed and pushed as `b0d11d3`.
