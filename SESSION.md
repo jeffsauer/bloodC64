@@ -1,6 +1,39 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: VIC collisions, borders, cycle-exact)
+
+`blood check` ok, **94/94 tests**. Pushed as `177ccc8`, `e6f99eb`,
+`718c679`. Items #2, #4, #3 of the VICE parity review (in that order),
+following VICE `src/viciisc/`.
+
+- **Sprite collisions** (`177ccc8`): `$D01E` sprite-sprite and `$D01F`
+  sprite-background (multicolor `%01` counts as background), per pixel for
+  hires, multicolor, expanded and border sprites; clear on read, writes
+  ignored; `$D019` bits 2 (MMC) / 1 (MBC) only on 0 -> nonzero.
+- **Vertical scroll / borders / ECM** (`e6f99eb`): text and bitmap rows
+  from VC/RC with yscroll-driven badlines (`allow_bad_lines` latched on
+  line `$30`); RSEL 24/25-row vertical border flip-flop so the open
+  top/bottom border trick works, combined with the CSEL side borders; ECM
+  text and invalid modes 5/6/7 (black, fg mask kept); idle `$3FFF`/`$39FF`
+  fetch in open borders. VIC geometry now comes from `model.blood`.
+- **Cycle-exact VIC** (`718c679`): per-cycle viciisc sequencer (Phi1
+  g-access, Phi2 c-access, per-cycle border flip-flops, xsmooth pipeline,
+  per-cycle sprite DMA, shift and register sampling); badline (cycles
+  12-54) and sprite DMA BA/AEC stealing (CPU stalls on reads while BA is
+  low, writes continue); exact raster IRQ cycle; lightpen `$D013/$D014`
+  and `$D019` bit 3.
+- **PLA `$01` fix** (in `718c679`): LORAM/HIRAM/CHAREN bits were mapped
+  wrong, so `$01=$35` did not give I/O plus RAM vectors at `$FFFE/$FFFF`.
+  That broke SimpleSplits and MusicIrq.
+- Demos: SimpleSplits, MusicIrq, SID_Player now match x64sc (bloodC64
+  shows the full frame, so more border is visible).
+- Replay hashes: unchanged by steps 1-2; all 8 re-recorded in step 3
+  (cycle timing, BA stealing, sprite DMA, `$01` banking).
+- Speed: about 173 fps unthrottled in omabox (5.8 ms/frame vs 20 ms PAL).
+- Rechecked in omabox: tetris title scroll and bands, docs, Y bitmap,
+  joystick gameplay; BASIC.
+
 ## Current status (2026-12-31, later: keyboard, RESTORE, joysticks)
 
 `blood check` ok, **81/81 tests** (replay hashes unchanged). Committed and
