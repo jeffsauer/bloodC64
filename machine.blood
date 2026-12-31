@@ -64,6 +64,7 @@ pub struct Machine {
     pub d64_autostart_stage: u8
     pub d64_ready_row: u64
     pub d64_load_cycle: u64
+    pub cart: Cart
 }
 
 pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>, move chargen: Vec<u8>, sid_8580: bool) -> Machine {
@@ -77,7 +78,7 @@ pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>,
         model: model_for(standard), cpu: Cpu.new(), cycles: 0, irq_line: false, nmi_line: false, nmi_pending: false,
         keyboard: [false; 64], held: [false; 64], typed: [false; 64], queue: Vec.new(), queue_delay: 0, pending_prg: Vec.new(), pending_delay: 0, tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
         drive: Vec.new(), drive_name: "", joy1: 0x1f, joy_port1: 0x1f, restore_down: false, host_row: [-1; 256], host_col: [0; 256], host_flags: [0; 256], host_down: [false; 256], host_since: [0; 256], host_release: [false; 256], joy_keys: 0, joy_active_port: 2, shift_lock: false, host_events: Vec.new(), host_gap_until: 0, sid_samples: Vec.new(), warp: false, cia_writes: Vec.new(), in_cpu_step: false, step_bus_cycles: 0,
-        drive1541: Drive1541.new(model_for(standard).cpu_freq), d64_autostart_stage: 0, d64_ready_row: 0, d64_load_cycle: 0
+        drive1541: Drive1541.new(model_for(standard).cpu_freq), d64_autostart_stage: 0, d64_ready_row: 0, d64_load_cycle: 0, cart: Cart.none()
     }
     Machine.reset(mut m)
     m
@@ -112,6 +113,7 @@ pub fn Machine.reset(mut m: Machine) {
     Vic.reset(mut m.vic)
     // $01 port: RAM+IO+BASIC+KERNAL (0x37), as after reset
     m.ram[1] = 0x37
+    Cart.reset(mut m.cart)
     let cpu = m.cpu
     Cpu.reset(mut cpu, mut m)
     m.cpu = cpu
@@ -282,6 +284,8 @@ priv fn io_read(mut m: Machine, addr: u16) -> u8 {
             Cia.read(mut m.cia2, addr)
         }
     }
+    else if addr >= 0xde00 && addr <= 0xdeff { Cart.io1_read(mut m.cart, addr, 0xff) }
+    else if addr >= 0xdf00 && addr <= 0xdfff { Cart.io2_read(m.cart, addr, 0xff) }
     else { 0xff }
 }
 
@@ -306,6 +310,8 @@ priv fn io_write(mut m: Machine, addr: u16, v: u8) {
             m.cia_writes.push((addr, v))
         }
     }
+    else if addr >= 0xde00 && addr <= 0xdeff { Cart.io1_write(mut m.cart, addr, v) }
+    else if addr >= 0xdf00 && addr <= 0xdfff { Cart.io2_write(mut m.cart, addr, v) }
 }
 
 // Advance all chips by 1 clock cycle (VICE viciisc cycle-exact stepping).
@@ -321,22 +327,40 @@ pub fn Machine.tick_one_cycle(mut m: Machine) {
 
 priv fn read_raw(mut m: Machine, addr: u16) -> u8 {
     if addr == 0x0001 { return m.ram[1] }
-    let bank = m.ram[1]
-    // C64 PLA ($01: bit 0=LORAM, bit 1=HIRAM, bit 2=CHAREN):
-    //   $A000-$BFFF: BASIC when LORAM=1 && HIRAM=1
-    //   $D000-$DFFF: I/O when CHAREN=1 && (LORAM || HIRAM); CHARGEN when CHAREN=0 && (LORAM || HIRAM)
-    //   $E000-$FFFF: KERNAL when HIRAM=1
+    let cfg = (m.ram[1] & 7) | Cart.pla_bits(m.cart)
+    // C64 PLA (VICE c64meminit.c, 32 configs):
+    //   bit 0=LORAM, bit 1=HIRAM, bit 2=CHAREN, bit 3=!EXROM, bit 4=!GAME
+    //   0..7:   RAM / no cart
+    //   8..15:  8K game  (ROML at $8000 when LORAM && HIRAM)
+    //   16..23: Ultimax  ($0000-$0FFF RAM, $8000-$9FFF ROML, $D000-$DFFF IO, $E000-$FFFF ROMH, rest open bus)
+    //   24..31: 16K game (ROML at $8000 when LORAM && HIRAM, ROMH at $A000 when HIRAM)
+    if cfg >= 16 && cfg <= 23 {
+        if addr < 0x1000 { return m.ram[addr.to_u64()] }
+        if addr >= 0x8000 && addr <= 0x9fff { return Cart.roml_read(m.cart, addr) }
+        if addr >= 0xd000 && addr <= 0xdfff { return io_read(mut m, addr) }
+        if addr >= 0xe000 { return Cart.romh_read(m.cart, addr) }
+        return m.vic.last_bus
+    }
+    if addr >= 0x8000 && addr <= 0x9fff && cfg >= 8 && (cfg & 3) == 3 {
+        return Cart.roml_read(m.cart, addr)
+    }
+    if addr >= 0xa000 && addr <= 0xbfff {
+        if cfg >= 24 && (cfg & 2) != 0 {
+            return Cart.romh_read(m.cart, addr)
+        }
+        if cfg < 24 && (cfg & 3) == 3 {
+            return if m.basic.len() > 0 { m.basic[(addr - 0xa000).to_u64()] } else { m.ram[addr.to_u64()] }
+        }
+        return m.ram[addr.to_u64()]
+    }
     if addr >= 0xd000 && addr <= 0xdfff {
-        if (bank & 3) != 0 {
-            if (bank & 4) != 0 { return io_read(mut m, addr) }
+        if (cfg & 3) != 0 {
+            if (cfg & 4) != 0 { return io_read(mut m, addr) }
             return if m.chargen.len() > 0 { m.chargen[(addr - 0xd000).to_u64() & 0xfff] } else { m.ram[addr.to_u64()] }
         }
         return m.ram[addr.to_u64()]
     }
-    if addr >= 0xa000 && addr <= 0xbfff && (bank & 3) == 3 {
-        return if m.basic.len() > 0 { m.basic[(addr - 0xa000).to_u64()] } else { m.ram[addr.to_u64()] }
-    }
-    if addr >= 0xe000 && (bank & 2) != 0 {
+    if addr >= 0xe000 && (cfg & 2) != 0 {
         return if m.kernal.len() > 0 { m.kernal[(addr - 0xe000).to_u64()] } else { m.ram[addr.to_u64()] }
     }
     m.ram[addr.to_u64()]
@@ -366,11 +390,24 @@ pub fn Machine.write(mut m: Machine, addr: u16, v: u8) {
     if addr == 0x0001 {
         m.ram[1] = v
     } else {
-        let bank = m.ram[1]
-        if addr >= 0xd000 && addr <= 0xdfff && (bank & 4) != 0 && (bank & 3) != 0 {
+        let cfg = (m.ram[1] & 7) | Cart.pla_bits(m.cart)
+        if cfg >= 16 && cfg <= 23 {
+            // Ultimax: only $0000-$0FFF RAM, $D000-$DFFF IO, and ROML/ROMH hooks
+            if addr < 0x1000 { m.ram[addr.to_u64()] = v }
+            else if addr >= 0x8000 && addr <= 0x9fff { Cart.roml_write(mut m.cart, addr, v) }
+            else if addr >= 0xd000 && addr <= 0xdfff { io_write(mut m, addr, v) }
+            else if addr >= 0xe000 { Cart.romh_write(mut m.cart, addr, v) }
+        } else if addr >= 0xd000 && addr <= 0xdfff && (cfg & 4) != 0 && (cfg & 3) != 0 {
             io_write(mut m, addr, v)
         } else {
             m.ram[addr.to_u64()] = v
+            if m.cart.attached {
+                if addr >= 0x8000 && addr <= 0x9fff && cfg >= 8 && (cfg & 3) == 3 {
+                    Cart.roml_write(mut m.cart, addr, v)
+                } else if addr >= 0xa000 && addr <= 0xbfff && cfg >= 24 && (cfg & 2) != 0 {
+                    Cart.romh_write(mut m.cart, addr, v)
+                }
+            }
         }
     }
     if m.in_cpu_step {
@@ -437,7 +474,7 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
     // CIA2's interrupt output is wired to the CPU NMI line on the C64
     // (VICE c64cia2.c: cia2_set_nmi), not to IRQ. NMI is edge triggered:
     // a high-to-low transition of the (active low) line latches it.
-    let nmi_now = Cia.irq_active(m.cia2) || m.restore_down
+    let nmi_now = Cia.irq_active(m.cia2) || m.restore_down || Cart.nmi_active(m.cart)
     if nmi_now && !m.nmi_line { m.nmi_pending = true }
     m.nmi_line = nmi_now
     if m.nmi_pending {
@@ -530,7 +567,8 @@ priv fn Machine.tick_d64_autostart(mut m: Machine) {
         if r >= 0 {
             m.d64_ready_row = r.to_u64()
             m.d64_load_cycle = m.cycles
-            Machine.queue_text(mut m, "LOAD\"*\",8,1")
+            Machine.queue_text(mut m, "LOAD\"*\",8,1
+")
             m.queue_delay = m.cycles + 10000
             m.d64_autostart_stage = 2
         }
@@ -539,7 +577,8 @@ priv fn Machine.tick_d64_autostart(mut m: Machine) {
         if m.cycles < m.d64_load_cycle + 1500000 { return }
         let r = find_last_ready_row(m)
         if r >= 0 && r.to_u64() != m.d64_ready_row {
-            Machine.queue_text(mut m, "RUN")
+            Machine.queue_text(mut m, "RUN
+")
             m.queue_delay = m.cycles + 10000
             m.d64_autostart_stage = 0
         }
@@ -628,6 +667,24 @@ pub fn Machine.queue_text(mut m: Machine, text: str) {
             if shifted { m.queue.push((15u64, false)) }
         }
     }
+}
+
+pub fn Machine.attach_crt(mut m: Machine, data: [u8]) fails { std.Malformed } {
+    m.cart = Cart.from_crt(data)?
+    Machine.reset(mut m)
+}
+
+pub fn Machine.attach_crt_no_reset(mut m: Machine, data: [u8]) fails { std.Malformed } {
+    m.cart = Cart.from_crt(data)?
+}
+
+pub fn Machine.detach_cart(mut m: Machine) {
+    m.cart = Cart.none()
+    Machine.reset(mut m)
+}
+
+pub fn Machine.detach_cart_no_reset(mut m: Machine) {
+    m.cart = Cart.none()
 }
 
 pub fn Machine.attach_tape(mut m: Machine, data: Vec<u8>) {

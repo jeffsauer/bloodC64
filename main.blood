@@ -67,6 +67,14 @@ Available command-line options:
 	Attach and autostart tape/disk image <name>
 -autoload <Name>
 	Attach and autoload tape/disk image <name>
+-cartcrt <Name>
+	Attach CRT cartridge image
++cart
+	Disable default cartridge / detach cartridge
+-cartreset
+	Reset machine if a cartridge is attached or detached
++cartreset
+	Do not reset machine if a cartridge is attached or detached
 -1 <Name>
 	Attach <name> as a tape image
 -8 <Name>
@@ -279,6 +287,8 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         let autoload_path: str = ""
         let tape_path: str = ""
         let drive_path: str = ""
+        let cart_path: str = ""
+        let cart_reset: bool = true
         let kernal_path: str = "res/rom/kernal.bin"
         let basic_path: str = "res/rom/basic.bin"
         let chargen_path: str = "res/rom/chargen.bin"
@@ -333,6 +343,20 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                     if !need_arg(args, i) { return 1 }
                     i = i + 1
                     autoload_path = args[i]
+                }
+                "-cartcrt" => {
+                    if !need_arg(args, i) { return 1 }
+                    i = i + 1
+                    cart_path = args[i]
+                }
+                "+cart" => {
+                    cart_path = ""
+                }
+                "-cartreset" => {
+                    cart_reset = true
+                }
+                "+cartreset" => {
+                    cart_reset = false
                 }
                 "-1" => {
                     if !need_arg(args, i) { return 1 }
@@ -417,10 +441,19 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         if drive_path != "" {
             Machine.attach_drive(mut m, load_if_exists(drive_path)?, drive_path.clone())
         }
+        if cart_path != "" {
+            let data = load_if_exists(cart_path)?
+            if data.len() > 0 {
+                if cart_reset { Machine.attach_crt(mut m, data)? }
+                else { Machine.attach_crt_no_reset(mut m, data)? }
+            }
+        }
         if autostart_path != "" {
             let data = load_if_exists(autostart_path)?
             if data.len() > 0 {
-                if autostart_path.ends_with(".d64") || autostart_path.ends_with(".D64") {
+                if detect_kind(autostart_path) == .Crt {
+                    Machine.attach_crt(mut m, data)?
+                } else if autostart_path.ends_with(".d64") || autostart_path.ends_with(".D64") {
                     Machine.autostart_d64(mut m, data, autostart_path.clone())
                 } else if autostart_path.ends_with(".t64") || autostart_path.ends_with(".T64") {
                     Machine.autostart_t64(mut m, data)?

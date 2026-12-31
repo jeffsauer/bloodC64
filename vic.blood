@@ -54,6 +54,8 @@ pub struct Vic {
     pub sprite_background_collisions: u8
     // Lightpen ($D013/$D014 + $D019 bit 3, latched once per frame):
     pub lightpen_latched: bool
+    // Last byte fetched on VIC phi1 bus (used for Ultimax open-bus reads):
+    pub last_bus: u8
 }
 
 pub fn Vic.new(move model: Model) -> Vic {
@@ -98,6 +100,7 @@ pub fn Vic.new(move model: Model) -> Vic {
         sprite_sprite_collisions: 0,
         sprite_background_collisions: 0,
         lightpen_latched: false,
+        last_bus: 0xff,
     }
 }
 
@@ -141,6 +144,7 @@ pub fn Vic.reset(mut vic: Vic) {
     vic.sprite_sprite_collisions = 0
     vic.sprite_background_collisions = 0
     vic.lightpen_latched = false
+    vic.last_bus = 0xff
 }
 
 pub fn Vic.read(mut vic: Vic, addr: u16) -> u8 {
@@ -253,10 +257,16 @@ pub fn Vic.write(mut vic: Vic, addr: u16, v: u8) {
 priv fn vic_read(mut m: Machine, vic_addr: u64) -> u8 {
     let bank = ((m.cia2.port_a ^ 3) & 3).to_u64()
     let a = vic_addr & 0x3fff
-    if (bank == 0 || bank == 2) && a >= 0x1000 && a < 0x2000 && m.chargen.len() >= 4096 {
-        return m.chargen[a - 0x1000]
+    let v: u8 = if Cart.is_ultimax(m.cart) {
+        if a >= 0x3000 { Cart.vic_romh_read(m.cart, a) }
+        else { m.ram[bank * 16384 + a] }
+    } else if (bank == 0 || bank == 2) && a >= 0x1000 && a < 0x2000 && m.chargen.len() >= 4096 {
+        m.chargen[a - 0x1000]
+    } else {
+        m.ram[bank * 16384 + a]
     }
-    m.ram[bank * 16384 + a]
+    m.vic.last_bus = v
+    v
 }
 
 // VICE viciisc/vicii-cycle.c sprite helpers:

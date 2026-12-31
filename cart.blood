@@ -1,0 +1,751 @@
+namespace bloodC64
+
+// C64 Expansion Port Cartridge emulation and CRT file parser, following
+// VICE src/crt.c and src/c64/cart/ (c64cart.c, c64cartmem.c, c64-generic.c,
+// simonsbasic.c, ocean.c, funplay.c, supergames.c, gs.c, dinamic.c,
+// magicdesk.c, easyflash.c).
+//
+// PLA control lines:
+//   exrom_low = true  -> !EXROM is active (pulled low, bit 3 = 1 in VICE mem_config)
+//   game_low  = true  -> !GAME  is active (pulled low, bit 4 = 1 in VICE mem_config)
+//
+//   exrom_low=false, game_low=false -> RAM / cart off  (VICE CMODE_RAM,     configs 0..7)
+//   exrom_low=true,  game_low=false -> 8K Game         (VICE CMODE_8KGAME,  configs 8..15)
+//   exrom_low=false, game_low=true  -> Ultimax         (VICE CMODE_ULTIMAX, configs 16..23)
+//   exrom_low=true,  game_low=true  -> 16K Game        (VICE CMODE_16KGAME, configs 24..31)
+
+@derive(Copy, Eq, Show)
+pub enum CartKind {
+    None,
+    Generic8k,
+    Generic16k,
+    GenericUltimax,
+    SimonsBasic,
+    Ocean,
+    FunPlay,
+    SuperGames,
+    System3,
+    Dinamic,
+    MagicDesk,
+    EasyFlash,
+}
+
+pub struct CrtHeader {
+    pub header_len: u32
+    pub version: u16
+    pub hw_type: u16
+    pub exrom: u8
+    pub game: u8
+    pub subtype: u8
+    pub name: str
+}
+
+pub struct CrtChip {
+    pub packet_len: u32
+    pub chip_type: u16
+    pub bank: u16
+    pub load_addr: u16
+    pub size: u16
+    pub data: Vec<u8>
+}
+
+pub struct CrtImage {
+    pub header: CrtHeader
+    pub chips: Vec<CrtChip>
+}
+
+priv fn be16(data: [u8], off: u64) -> u16 {
+    ((data[off].to_u64() << 8) | data[off + 1].to_u64()).to_u16()
+}
+
+priv fn be32(data: [u8], off: u64) -> u32 {
+    ((data[off].to_u64() << 24)
+        | (data[off + 1].to_u64() << 16)
+        | (data[off + 2].to_u64() << 8)
+        | data[off + 3].to_u64()).to_u32()
+}
+
+// Parse a VICE/CCS64 .CRT file (header + CHIP packets).
+pub fn crt_parse(data: [u8]) -> CrtImage fails { std.Malformed } {
+    if data.len() < 0x40 { fail std.Malformed { at: 0 } }
+    // Signature: "C64 CARTRIDGE   " (16 bytes)
+    let sig: [u8; 16] = [
+        0x43, 0x36, 0x34, 0x20, 0x43, 0x41, 0x52, 0x54,
+        0x52, 0x49, 0x44, 0x47, 0x45, 0x20, 0x20, 0x20,
+    ]
+    for i in 0..16 {
+        if data[i] != sig[i] { fail std.Malformed { at: i } }
+    }
+    let header_len = be32(data, 0x10)
+    if header_len < 0x40 || header_len.to_u64() > data.len() {
+        fail std.Malformed { at: 0x10 }
+    }
+    let version = be16(data, 0x14)
+    let hw_type = be16(data, 0x16)
+    let exrom = data[0x18]
+    let game = data[0x19]
+    let subtype = data[0x1a]
+    let name_bytes = std.bytes.Bytes.new()
+    for i in 0..32 {
+        let c = data[0x20 + i]
+        if c == 0 { break }
+        name_bytes.push_byte(c)
+    }
+    let name = name_bytes.to_str() ?? ""
+    let header = CrtHeader { header_len, version, hw_type, exrom, game, subtype, name }
+
+    let chips: Vec<CrtChip> = Vec.new()
+    let pos = header_len.to_u64()
+    while pos + 16 <= data.len() {
+        // "CHIP"
+        if data[pos] != 0x43 || data[pos + 1] != 0x48 || data[pos + 2] != 0x49 || data[pos + 3] != 0x50 {
+            fail std.Malformed { at: pos }
+        }
+        let packet_len = be32(data, pos + 4)
+        if packet_len < 16 || pos + packet_len.to_u64() > data.len() {
+            fail std.Malformed { at: pos + 4 }
+        }
+        let chip_type = be16(data, pos + 8)
+        let bank = be16(data, pos + 10)
+        let load_addr = be16(data, pos + 12)
+        let size = be16(data, pos + 14)
+        if 16 + size.to_u64() > packet_len.to_u64() {
+            fail std.Malformed { at: pos + 14 }
+        }
+        let payload = Vec.filled<u8>(size.to_u64(), 0)
+        for i in 0..size.to_u64() {
+            payload[i] = data[pos + 16 + i]
+        }
+        chips.push(CrtChip { packet_len, chip_type, bank, load_addr, size, data: payload })
+        pos = pos + packet_len.to_u64()
+    }
+    CrtImage { header, chips }
+}
+
+// AM29F040 in-memory flash state machine for EasyFlash ROML / ROMH chips.
+@derive(Copy)
+pub struct FlashChip {
+    pub state: u8
+}
+
+priv fn FlashChip.new() -> FlashChip {
+    FlashChip { state: 0 }
+}
+
+priv fn flash_read(f: FlashChip, mem: [u8], bank: u64, offset: u64) -> u8 {
+    if f.state == 7 {
+        // Autoselect mode (AMD AM29F040B: manufacturer 0x01, device 0xA4)
+        match offset & 3 {
+            0 => 0x01
+            1 => 0xa4
+            2 => 0x00
+            _ => 0xff
+        }
+    } else {
+        let idx = bank * 8192 + (offset & 0x1fff)
+        if idx < mem.len() { mem[idx] } else { 0xff }
+    }
+}
+
+priv fn flash_write(mut f: FlashChip, mut mem: Vec<u8>, bank: u64, offset: u64, v: u8) {
+    let a = offset & 0x7ff
+    if v == 0xf0 && f.state != 3 {
+        f.state = 0
+        return
+    }
+    match f.state {
+        0 => {
+            if a == 0x555 && v == 0xaa { f.state = 1 }
+        }
+        1 => {
+            if a == 0x2aa && v == 0x55 { f.state = 2 } else { f.state = 0 }
+        }
+        2 => {
+            if a == 0x555 {
+                if v == 0xa0 { f.state = 3 }
+                else if v == 0x80 { f.state = 4 }
+                else if v == 0x90 { f.state = 7 }
+                else { f.state = 0 }
+            } else {
+                f.state = 0
+            }
+        }
+        3 => {
+            // Byte program: NOR flash can only clear bits (AND)
+            let idx = bank * 8192 + (offset & 0x1fff)
+            if idx < mem.len() {
+                mem[idx] = mem[idx] & v
+            }
+            f.state = 0
+        }
+        4 => {
+            if a == 0x555 && v == 0xaa { f.state = 5 } else { f.state = 0 }
+        }
+        5 => {
+            if a == 0x2aa && v == 0x55 { f.state = 6 } else { f.state = 0 }
+        }
+        6 => {
+            if v == 0x30 {
+                // Sector erase: 64KB sector (8 consecutive 8KB banks)
+                let sec_base = (bank & 0x38) * 8192
+                let end = sec_base + 65536
+                for i in sec_base..end {
+                    if i < mem.len() { mem[i] = 0xff }
+                }
+            } else if a == 0x555 && v == 0x10 {
+                // Chip erase: all 512KB
+                for i in 0..mem.len() { mem[i] = 0xff }
+            }
+            f.state = 0
+        }
+        7 => {
+            // Autoselect exits on 0xF0 (handled above)
+            if a == 0x555 && v == 0xaa { f.state = 1 }
+        }
+        _ => { f.state = 0 }
+    }
+}
+
+pub struct Cart {
+    pub attached: bool
+    pub kind: CartKind
+    pub hw_type: u16
+    pub name: str
+    pub exrom_low: bool
+    pub game_low: bool
+    pub roml: Vec<u8>
+    pub romh: Vec<u8>
+    pub roml_banks: u64
+    pub romh_banks: u64
+    pub roml_bank: u64
+    pub romh_bank: u64
+    pub bank_mask: u8
+    pub ocean_512k: bool
+    pub reg0: u8
+    pub reg2: u8
+    pub latched: bool
+    pub ef_jumper: u8
+    pub ef_ram: Vec<u8>
+    pub flash_lo: FlashChip
+    pub flash_hi: FlashChip
+    pub nmi_line: bool
+}
+
+pub fn Cart.none() -> Cart {
+    Cart {
+        attached: false,
+        kind: .None,
+        hw_type: 0,
+        name: "",
+        exrom_low: false,
+        game_low: false,
+        roml: Vec.new(),
+        romh: Vec.new(),
+        roml_banks: 0,
+        romh_banks: 0,
+        roml_bank: 0,
+        romh_bank: 0,
+        bank_mask: 0,
+        ocean_512k: false,
+        reg0: 0,
+        reg2: 0,
+        latched: false,
+        ef_jumper: 0,
+        ef_ram: Vec.new(),
+        flash_lo: FlashChip.new(),
+        flash_hi: FlashChip.new(),
+        nmi_line: false,
+    }
+}
+
+pub fn Cart.pla_bits(c: Cart) -> u8 {
+    if !c.attached { return 0 }
+    let e: u8 = if c.exrom_low { 8 } else { 0 }
+    let g: u8 = if c.game_low { 16 } else { 0 }
+    e | g
+}
+
+pub fn Cart.is_ultimax(c: Cart) -> bool {
+    c.attached && !c.exrom_low && c.game_low
+}
+
+pub fn Cart.nmi_active(c: Cart) -> bool {
+    c.attached && c.nmi_line
+}
+
+// Helper: set CMODE (0=8K, 1=16K, 2=RAM, 3=Ultimax) matching VICE c64cartsystem.h
+priv fn set_cmode(mut c: Cart, mode: u8) {
+    match mode & 3 {
+        0 => { c.exrom_low = true; c.game_low = false }   // CMODE_8KGAME
+        1 => { c.exrom_low = true; c.game_low = true }    // CMODE_16KGAME
+        2 => { c.exrom_low = false; c.game_low = false }  // CMODE_RAM
+        _ => { c.exrom_low = false; c.game_low = true }   // CMODE_ULTIMAX
+    }
+}
+
+// EasyFlash mode lookup table (VICE easyflash.c easyflash_memconfig):
+// index = (jumper << 3) | (reg02 & 0x07)
+// returns CMODE: 0=8K, 1=16K, 2=RAM, 3=Ultimax
+priv fn easyflash_mode(jumper: u8, reg02: u8) -> u8 {
+    let idx = ((jumper & 1).to_u64() << 3) | (reg02 & 7).to_u64()
+    match idx {
+        0 => 3
+        1 => 3
+        2 => 1
+        3 => 1
+        4 => 2
+        5 => 3
+        6 => 0
+        7 => 1
+        8 => 2
+        9 => 3
+        10 => 0
+        11 => 1
+        12 => 2
+        13 => 3
+        14 => 0
+        _ => 1
+    }
+}
+
+priv fn copy_slice(mut dst: Vec<u8>, dst_off: u64, src: [u8], src_off: u64, len: u64) {
+    for i in 0..len {
+        if dst_off + i < dst.len() && src_off + i < src.len() {
+            dst[dst_off + i] = src[src_off + i]
+        }
+    }
+}
+
+// Attach a parsed CRT image and initialize cartridge ROM/state.
+pub fn Cart.from_crt(data: [u8]) -> Cart fails { std.Malformed } {
+    let img = crt_parse(data)?
+    let h = img.header
+    let c = Cart.none()
+    c.hw_type = h.hw_type
+    c.name = h.name.clone()
+
+    match h.hw_type {
+        0 => {
+            // Generic cartridge: 8K, 16K, or Ultimax (VICE c64-generic.c)
+            let roml = Vec.filled<u8>(8192, 0xff)
+            let romh = Vec.filled<u8>(8192, 0xff)
+            let has_hi = false
+            let has_ultimax_addr = false
+            for ch in img.chips {
+                if ch.load_addr == 0x8000 {
+                    if ch.size <= 0x2000 {
+                        copy_slice(mut roml, 0, ch.data, 0, ch.size.to_u64())
+                    } else if ch.size <= 0x4000 {
+                        copy_slice(mut roml, 0, ch.data, 0, 8192)
+                        copy_slice(mut romh, 0, ch.data, 8192, ch.size.to_u64() - 8192)
+                        has_hi = true
+                    } else {
+                        fail std.Malformed { at: 0 }
+                    }
+                } else if ch.load_addr == 0xa000 {
+                    if ch.size > 0x2000 { fail std.Malformed { at: 0 } }
+                    copy_slice(mut romh, 0, ch.data, 0, ch.size.to_u64())
+                    has_hi = true
+                } else if ch.load_addr >= 0xe000 {
+                    let off = (ch.load_addr - 0xe000).to_u64()
+                    if off + ch.size.to_u64() > 8192 { fail std.Malformed { at: 0 } }
+                    copy_slice(mut romh, off, ch.data, 0, ch.size.to_u64())
+                    has_ultimax_addr = true
+                } else {
+                    fail std.Malformed { at: 0 }
+                }
+            }
+            c.roml = roml
+            c.romh = romh
+            c.roml_banks = 1
+            c.romh_banks = 1
+            // Determine generic subtype from header EXROM/GAME and chip addresses
+            if (h.exrom != 0 && h.game == 0) || has_ultimax_addr {
+                c.kind = .GenericUltimax
+            } else if (h.exrom == 0 && h.game == 0) || has_hi {
+                c.kind = .Generic16k
+            } else {
+                c.kind = .Generic8k
+            }
+        }
+        4 => {
+            // Simons' BASIC (VICE simonsbasic.c)
+            let roml = Vec.filled<u8>(8192, 0xff)
+            let romh = Vec.filled<u8>(8192, 0xff)
+            for ch in img.chips {
+                if ch.load_addr == 0x8000 && ch.size == 0x2000 {
+                    copy_slice(mut roml, 0, ch.data, 0, 8192)
+                } else if ch.load_addr == 0xa000 && ch.size == 0x2000 {
+                    copy_slice(mut romh, 0, ch.data, 0, 8192)
+                } else if ch.load_addr == 0x8000 && ch.size == 0x4000 {
+                    copy_slice(mut roml, 0, ch.data, 0, 8192)
+                    copy_slice(mut romh, 0, ch.data, 8192, 8192)
+                } else {
+                    fail std.Malformed { at: 0 }
+                }
+            }
+            c.roml = roml
+            c.romh = romh
+            c.roml_banks = 1
+            c.romh_banks = 1
+            c.kind = .SimonsBasic
+        }
+        5 => {
+            // Ocean type 1 (VICE ocean.c): up to 64 banks x 8K
+            let roml = Vec.filled<u8>(64 * 8192, 0xff)
+            let total: u64 = 0
+            let max_bank: u64 = 0
+            for ch in img.chips {
+                if ch.bank > 63 || (ch.load_addr != 0x8000 && ch.load_addr != 0xa000) || ch.size != 0x2000 {
+                    fail std.Malformed { at: 0 }
+                }
+                let b = ch.bank.to_u64()
+                copy_slice(mut roml, b * 8192, ch.data, 0, 8192)
+                total = total + 8192
+                if b > max_bank { max_bank = b }
+            }
+            let nbanks = total / 8192
+            let mask: u8 = if nbanks > 0 { ((nbanks - 1) & 0x3f).to_u8() } else { 0 }
+            c.roml = roml
+            c.roml_banks = 64
+            c.bank_mask = mask
+            c.ocean_512k = (total == 524288)
+            c.kind = .Ocean
+        }
+        7 => {
+            // Fun Play / Power Play (VICE funplay.c): 16 banks x 8K
+            // Note: CRT chip.bank stores the raw IO1 register byte.
+            let roml = Vec.filled<u8>(16 * 8192, 0xff)
+            for ch in img.chips {
+                let b = (((ch.bank.to_u64() >> 3) & 7) | ((ch.bank.to_u64() & 1) << 3))
+                if b > 15 || ch.load_addr != 0x8000 || ch.size != 0x2000 {
+                    fail std.Malformed { at: 0 }
+                }
+                copy_slice(mut roml, b * 8192, ch.data, 0, 8192)
+            }
+            c.roml = roml
+            c.roml_banks = 16
+            c.bank_mask = 0x0f
+            c.kind = .FunPlay
+        }
+        8 => {
+            // Super Games (VICE supergames.c): 4 banks x 16K (ROML + ROMH)
+            let roml = Vec.filled<u8>(4 * 8192, 0xff)
+            let romh = Vec.filled<u8>(4 * 8192, 0xff)
+            for ch in img.chips {
+                if ch.bank > 3 { fail std.Malformed { at: 0 } }
+                let b = ch.bank.to_u64()
+                if ch.load_addr == 0x8000 && ch.size == 0x4000 {
+                    copy_slice(mut roml, b * 8192, ch.data, 0, 8192)
+                    copy_slice(mut romh, b * 8192, ch.data, 8192, 8192)
+                } else if ch.load_addr == 0x8000 && ch.size == 0x2000 {
+                    copy_slice(mut roml, b * 8192, ch.data, 0, 8192)
+                } else if ch.load_addr == 0xa000 && ch.size == 0x2000 {
+                    copy_slice(mut romh, b * 8192, ch.data, 0, 8192)
+                } else {
+                    fail std.Malformed { at: 0 }
+                }
+            }
+            c.roml = roml
+            c.romh = romh
+            c.roml_banks = 4
+            c.romh_banks = 4
+            c.bank_mask = 0x03
+            c.kind = .SuperGames
+        }
+        15 => {
+            // C64 Games System / System 3 (VICE gs.c): up to 64 banks x 8K
+            let roml = Vec.filled<u8>(64 * 8192, 0xff)
+            for ch in img.chips {
+                if ch.bank > 63 || ch.load_addr != 0x8000 || ch.size != 0x2000 {
+                    fail std.Malformed { at: 0 }
+                }
+                copy_slice(mut roml, ch.bank.to_u64() * 8192, ch.data, 0, 8192)
+            }
+            c.roml = roml
+            c.roml_banks = 64
+            c.bank_mask = 0x3f
+            c.kind = .System3
+        }
+        17 => {
+            // Dinamic (VICE dinamic.c): 16 banks x 8K
+            let roml = Vec.filled<u8>(16 * 8192, 0xff)
+            for ch in img.chips {
+                if ch.bank > 15 || ch.load_addr != 0x8000 || ch.size != 0x2000 {
+                    fail std.Malformed { at: 0 }
+                }
+                copy_slice(mut roml, ch.bank.to_u64() * 8192, ch.data, 0, 8192)
+            }
+            c.roml = roml
+            c.roml_banks = 16
+            c.bank_mask = 0x0f
+            c.kind = .Dinamic
+        }
+        19 => {
+            // Magic Desk / Domark / HES Australia (VICE magicdesk.c): up to 128 banks x 8K
+            let roml = Vec.filled<u8>(128 * 8192, 0xff)
+            let last_bank: u64 = 0
+            for ch in img.chips {
+                if ch.bank >= 128 || (ch.load_addr != 0x8000 && ch.load_addr != 0xa000) || ch.size != 0x2000 {
+                    fail std.Malformed { at: 0 }
+                }
+                let b = ch.bank.to_u64()
+                copy_slice(mut roml, b * 8192, ch.data, 0, 8192)
+                if b > last_bank { last_bank = b }
+            }
+            let mask: u8 =
+                if last_bank >= 64 { 0x7f }
+                else if last_bank >= 32 { 0x3f }
+                else if last_bank >= 16 { 0x1f }
+                else if last_bank >= 8 { 0x0f }
+                else if last_bank >= 4 { 0x07 }
+                else { 0x03 }
+            c.roml = roml
+            c.roml_banks = 128
+            c.bank_mask = mask
+            c.kind = .MagicDesk
+        }
+        32 => {
+            // EasyFlash (VICE easyflash.c): 64 banks x 8K ROML + 64 banks x 8K ROMH + 256B RAM at $DF00
+            let roml = Vec.filled<u8>(64 * 8192, 0xff)
+            let romh = Vec.filled<u8>(64 * 8192, 0xff)
+            for ch in img.chips {
+                if ch.bank >= 64 { fail std.Malformed { at: 0 } }
+                let b = ch.bank.to_u64()
+                if ch.size == 0x2000 {
+                    if ch.load_addr == 0x8000 {
+                        copy_slice(mut roml, b * 8192, ch.data, 0, 8192)
+                    } else if ch.load_addr == 0xa000 || ch.load_addr == 0xe000 {
+                        copy_slice(mut romh, b * 8192, ch.data, 0, 8192)
+                    } else {
+                        fail std.Malformed { at: 0 }
+                    }
+                } else if ch.size == 0x4000 && ch.load_addr == 0x8000 {
+                    copy_slice(mut roml, b * 8192, ch.data, 0, 8192)
+                    copy_slice(mut romh, b * 8192, ch.data, 8192, 8192)
+                } else {
+                    fail std.Malformed { at: 0 }
+                }
+            }
+            c.roml = roml
+            c.romh = romh
+            c.roml_banks = 64
+            c.romh_banks = 64
+            c.bank_mask = 0x3f
+            c.ef_ram = Vec.filled<u8>(256, 0)
+            c.ef_jumper = 0
+            c.kind = .EasyFlash
+        }
+        _ => {
+            fail std.Malformed { at: 0x16 }
+        }
+    }
+
+    c.attached = true
+    Cart.reset(mut c)
+    c
+}
+
+// Reset cartridge banking, latches, and EXROM/GAME lines (VICE *_config_init).
+pub fn Cart.reset(mut c: Cart) {
+    if !c.attached { return }
+    c.roml_bank = 0
+    c.romh_bank = 0
+    c.reg0 = 0
+    c.reg2 = 0
+    c.latched = false
+    c.nmi_line = false
+    c.flash_lo.state = 0
+    c.flash_hi.state = 0
+    match c.kind {
+        .None => { set_cmode(mut c, 2) }
+        .Generic8k => { set_cmode(mut c, 0) }
+        .Generic16k => { set_cmode(mut c, 1) }
+        .GenericUltimax => { set_cmode(mut c, 3) }
+        .SimonsBasic => { set_cmode(mut c, 1) }
+        .Ocean => {
+            if c.ocean_512k { set_cmode(mut c, 0) } else { set_cmode(mut c, 1) }
+        }
+        .FunPlay => { set_cmode(mut c, 0) }
+        .SuperGames => { set_cmode(mut c, 1) }
+        .System3 => { set_cmode(mut c, 0) }
+        .Dinamic => { set_cmode(mut c, 0) }
+        .MagicDesk => { set_cmode(mut c, 0) }
+        .EasyFlash => {
+            // VICE easyflash_config_init: write 0 to $DE00 and $DE02 -> Ultimax (jumper=0)
+            let mode = easyflash_mode(c.ef_jumper, 0)
+            set_cmode(mut c, mode)
+        }
+    }
+}
+
+pub fn Cart.roml_read(c: Cart, addr: u16) -> u8 {
+    if !c.attached { return 0xff }
+    let off = (addr & 0x1fff).to_u64()
+    if c.kind == .EasyFlash {
+        return flash_read(c.flash_lo, c.roml, c.roml_bank, off)
+    }
+    let idx = c.roml_bank * 8192 + off
+    if idx < c.roml.len() { c.roml[idx] } else { 0xff }
+}
+
+pub fn Cart.romh_read(c: Cart, addr: u16) -> u8 {
+    if !c.attached { return 0xff }
+    let off = (addr & 0x1fff).to_u64()
+    if c.kind == .Ocean {
+        // VICE ocean_romh_read: 128K/256K Ocean carts mirror roml_bank at $A000
+        let idx = c.roml_bank * 8192 + off
+        return if idx < c.roml.len() { c.roml[idx] } else { 0xff }
+    }
+    if c.kind == .EasyFlash {
+        return flash_read(c.flash_hi, c.romh, c.romh_bank, off)
+    }
+    let idx = c.romh_bank * 8192 + off
+    if idx < c.romh.len() { c.romh[idx] } else { 0xff }
+}
+
+// VIC-II Ultimax fetch from ROMH ($3000-$3FFF -> ROMH $1000-$1FFF).
+pub fn Cart.vic_romh_read(c: Cart, vic_addr: u64) -> u8 {
+    let off = 0x1000 + (vic_addr & 0x0fff)
+    if c.kind == .EasyFlash {
+        return flash_read(c.flash_hi, c.romh, c.romh_bank, off)
+    }
+    let idx = c.romh_bank * 8192 + off
+    if idx < c.romh.len() { c.romh[idx] } else { 0xff }
+}
+
+pub fn Cart.roml_write(mut c: Cart, addr: u16, v: u8) {
+    if !c.attached { return }
+    if c.kind == .EasyFlash {
+        let off = (addr & 0x1fff).to_u64()
+        flash_write(mut c.flash_lo, mut c.roml, c.roml_bank, off, v)
+    }
+}
+
+pub fn Cart.romh_write(mut c: Cart, addr: u16, v: u8) {
+    if !c.attached { return }
+    if c.kind == .EasyFlash {
+        let off = (addr & 0x1fff).to_u64()
+        flash_write(mut c.flash_hi, mut c.romh, c.romh_bank, off, v)
+    }
+}
+
+// IO1 ($DE00-$DEFF) read. Returns open_bus if the cartridge does not drive IO1.
+pub fn Cart.io1_read(mut c: Cart, addr: u16, open_bus: u8) -> u8 {
+    if !c.attached { return open_bus }
+    match c.kind {
+        .SimonsBasic => {
+            // VICE simon_io1_read: switches to 8K mode, returns 0
+            set_cmode(mut c, 0)
+            0
+        }
+        .System3 => {
+            // VICE gs_io1_read: bank = addr & 0x3f, returns 0
+            c.roml_bank = (addr & 0x3f).to_u64()
+            0
+        }
+        .Dinamic => {
+            // VICE dinamic_io1_read: $DE00-$DE0F selects bank = addr & 0x0f, returns 0
+            let lo = addr & 0xff
+            if lo <= 0x0f {
+                c.roml_bank = lo.to_u64()
+                c.romh_bank = lo.to_u64()
+            }
+            0
+        }
+        _ => open_bus
+    }
+}
+
+// IO1 ($DE00-$DEFF) write.
+pub fn Cart.io1_write(mut c: Cart, addr: u16, v: u8) {
+    if !c.attached { return }
+    match c.kind {
+        .SimonsBasic => {
+            // VICE simon_io1_store: switches to 16K mode
+            set_cmode(mut c, 1)
+        }
+        .Ocean => {
+            // VICE ocean_io1_store: bank = value & io1_mask & 0x3f
+            c.reg0 = v
+            c.roml_bank = (v & c.bank_mask & 0x3f).to_u64()
+        }
+        .FunPlay => {
+            // VICE funplay_io1_store
+            c.reg0 = v
+            let b = (((v.to_u64() >> 3) & 7) | ((v.to_u64() & 1) << 3))
+            c.roml_bank = b
+            if (v & 0xc6) == 0x00 {
+                set_cmode(mut c, 0) // 8K
+            } else if (v & 0xc6) == 0x86 {
+                set_cmode(mut c, 2) // RAM / off
+            }
+        }
+        .System3 => {
+            // VICE gs_io1_store: bank = addr & 0x3f
+            c.reg0 = v
+            c.roml_bank = (addr & 0x3f).to_u64()
+        }
+        .MagicDesk => {
+            // VICE magicdesk_io1_store: bank = v & bank_mask, bit 7 disables ROM
+            c.reg0 = v & (0x80 | c.bank_mask)
+            c.roml_bank = (v & c.bank_mask).to_u64()
+            if (v & 0x80) != 0 {
+                set_cmode(mut c, 2) // RAM / off
+            } else {
+                set_cmode(mut c, 0) // 8K
+            }
+        }
+        .EasyFlash => {
+            // VICE easyflash_io1_store:
+            // (addr & 2) == 0 -> $DE00 bank register (6 bits)
+            // (addr & 2) != 0 -> $DE02 mode/control register
+            if (addr & 2) == 0 {
+                c.reg0 = v & 0x3f
+            } else {
+                c.reg2 = v & 0x87
+                let mode = easyflash_mode(c.ef_jumper, c.reg2)
+                set_cmode(mut c, mode)
+            }
+            c.roml_bank = c.reg0.to_u64()
+            c.romh_bank = c.reg0.to_u64()
+        }
+        _ => ()
+    }
+}
+
+// IO2 ($DF00-$DFFF) read.
+pub fn Cart.io2_read(c: Cart, addr: u16, open_bus: u8) -> u8 {
+    if !c.attached { return open_bus }
+    match c.kind {
+        .EasyFlash => {
+            let idx = (addr & 0xff).to_u64()
+            if idx < c.ef_ram.len() { c.ef_ram[idx] } else { 0xff }
+        }
+        _ => open_bus
+    }
+}
+
+// IO2 ($DF00-$DFFF) write.
+pub fn Cart.io2_write(mut c: Cart, addr: u16, v: u8) {
+    if !c.attached { return }
+    match c.kind {
+        .SuperGames => {
+            // VICE supergames_io2_store: latched once bit 3 is set until reset
+            if !c.latched {
+                c.reg0 = v
+                let b = (v & 3).to_u64()
+                c.roml_bank = b
+                c.romh_bank = b
+                let rom_on = ((v >> 2) & 1) == 0
+                c.latched = ((v >> 3) & 1) != 0
+                if rom_on { set_cmode(mut c, 1) } else { set_cmode(mut c, 2) }
+            }
+        }
+        .EasyFlash => {
+            let idx = (addr & 0xff).to_u64()
+            if idx < c.ef_ram.len() { c.ef_ram[idx] = v }
+        }
+        _ => ()
+    }
+}
