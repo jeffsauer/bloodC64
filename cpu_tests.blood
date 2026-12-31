@@ -121,3 +121,384 @@ test "bit sets zero flag from a and operand" {
     assert Cpu.get_flag(m.cpu, 0x80)
     assert Cpu.get_flag(m.cpu, 0x40)
 }
+
+// Run one opcode at $0200 with the given registers, then copy the CPU back.
+priv fn cpu_run1(mut m: Machine, op: u8, b1: u8, b2: u8) {
+    Machine.inject(mut m, 0x0200, op)
+    Machine.inject(mut m, 0x0201, b1)
+    Machine.inject(mut m, 0x0202, b2)
+    m.cpu.pc = 0x0200
+    let cpu = m.cpu
+    let _ = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+}
+
+// Decimal ADC, NMOS flags as VICE 6510core.c ADC computes them:
+// Z from the binary sum, N and V from the result before the high-nibble fix.
+test "decimal adc nmos flags" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    // SED / CLC / LDA #$45 / ADC #$55 -> $00, C=1, N=1, V=1, Z=0
+    m.cpu.p = 0x24 | 0x08
+    m.cpu.a = 0x45
+    Cpu.set_flag(mut m.cpu, 1, false)
+    cpu_run1(mut m, 0x69, 0x55, 0)
+    assert m.cpu.a == 0x00
+    assert Cpu.get_flag(m.cpu, 1)
+    assert Cpu.get_flag(m.cpu, 0x80)
+    assert Cpu.get_flag(m.cpu, 0x40)
+    assert !Cpu.get_flag(m.cpu, 2)
+
+    // 45 + 55 + 1 = 01, same N/V/C
+    m.cpu.a = 0x45
+    Cpu.set_flag(mut m.cpu, 1, true)
+    cpu_run1(mut m, 0x69, 0x55, 0)
+    assert m.cpu.a == 0x01
+    assert Cpu.get_flag(m.cpu, 1)
+
+    // 99 + 01 = 00, C=1, N=1
+    m.cpu.a = 0x99
+    Cpu.set_flag(mut m.cpu, 1, false)
+    cpu_run1(mut m, 0x69, 0x01, 0)
+    assert m.cpu.a == 0x00
+    assert Cpu.get_flag(m.cpu, 1)
+    assert Cpu.get_flag(m.cpu, 0x80)
+
+    // 09 + 01 = 10
+    m.cpu.a = 0x09
+    Cpu.set_flag(mut m.cpu, 1, false)
+    cpu_run1(mut m, 0x69, 0x01, 0)
+    assert m.cpu.a == 0x10
+    assert !Cpu.get_flag(m.cpu, 1)
+
+    // 79 + 00 + 1 = 80, N=1, V=1, C=0
+    m.cpu.a = 0x79
+    Cpu.set_flag(mut m.cpu, 1, true)
+    cpu_run1(mut m, 0x69, 0x00, 0)
+    assert m.cpu.a == 0x80
+    assert !Cpu.get_flag(m.cpu, 1)
+    assert Cpu.get_flag(m.cpu, 0x80)
+    assert Cpu.get_flag(m.cpu, 0x40)
+
+    // Z comes from the binary sum: 00 + 00 = 00, Z=1
+    m.cpu.a = 0x00
+    Cpu.set_flag(mut m.cpu, 1, false)
+    cpu_run1(mut m, 0x69, 0x00, 0)
+    assert m.cpu.a == 0x00
+    assert Cpu.get_flag(m.cpu, 2)
+}
+
+// Decimal SBC: N, V, Z and C come from the binary subtraction.
+test "decimal sbc nmos flags" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    m.cpu.p = 0x24 | 0x08
+    // 50 - 25, C=1 -> 25
+    m.cpu.a = 0x50
+    Cpu.set_flag(mut m.cpu, 1, true)
+    cpu_run1(mut m, 0xe9, 0x25, 0)
+    assert m.cpu.a == 0x25
+    assert Cpu.get_flag(m.cpu, 1)
+
+    // 50 - 25 with borrow -> 24
+    m.cpu.a = 0x50
+    Cpu.set_flag(mut m.cpu, 1, false)
+    cpu_run1(mut m, 0xe9, 0x25, 0)
+    assert m.cpu.a == 0x24
+
+    // 00 - 01, C=1 -> 99, C=0, N=1 (binary $FF)
+    m.cpu.a = 0x00
+    Cpu.set_flag(mut m.cpu, 1, true)
+    cpu_run1(mut m, 0xe9, 0x01, 0)
+    assert m.cpu.a == 0x99
+    assert !Cpu.get_flag(m.cpu, 1)
+    assert Cpu.get_flag(m.cpu, 0x80)
+
+    // 10 - 01 -> 09
+    m.cpu.a = 0x10
+    Cpu.set_flag(mut m.cpu, 1, true)
+    cpu_run1(mut m, 0xe9, 0x01, 0)
+    assert m.cpu.a == 0x09
+    assert Cpu.get_flag(m.cpu, 1)
+
+    // 00 - 99 with borrow -> 00, binary result $66 so Z clear, C clear
+    m.cpu.a = 0x00
+    Cpu.set_flag(mut m.cpu, 1, false)
+    cpu_run1(mut m, 0xe9, 0x99, 0)
+    assert m.cpu.a == 0x00
+    assert !Cpu.get_flag(m.cpu, 2)
+    assert !Cpu.get_flag(m.cpu, 1)
+}
+
+test "slo sre rla rra combine with a" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    // SLO $10: mem $40 -> $80, A $01 | $80 = $81
+    Machine.inject(mut m, 0x10, 0x40)
+    m.cpu.a = 0x01
+    cpu_run1(mut m, 0x07, 0x10, 0)
+    assert m.ram[0x10] == 0x80
+    assert m.cpu.a == 0x81
+    assert !Cpu.get_flag(m.cpu, 1)
+
+    // SRE $10: mem $03 -> $01, A $0f ^ $01 = $0e, C=1
+    Machine.inject(mut m, 0x10, 0x03)
+    m.cpu.a = 0x0f
+    cpu_run1(mut m, 0x47, 0x10, 0)
+    assert m.ram[0x10] == 0x01
+    assert m.cpu.a == 0x0e
+    assert Cpu.get_flag(m.cpu, 1)
+
+    // RLA $10: mem $40, C=1 -> $81, A $ff & $81 = $81
+    Machine.inject(mut m, 0x10, 0x40)
+    m.cpu.a = 0xff
+    Cpu.set_flag(mut m.cpu, 1, true)
+    cpu_run1(mut m, 0x27, 0x10, 0)
+    assert m.ram[0x10] == 0x81
+    assert m.cpu.a == 0x81
+
+    // RRA $10: mem $02, C=0 -> $01, A $01 + $01 = $02
+    Machine.inject(mut m, 0x10, 0x02)
+    m.cpu.a = 0x01
+    Cpu.set_flag(mut m.cpu, 1, false)
+    m.cpu.p = m.cpu.p & 0xf7
+    cpu_run1(mut m, 0x67, 0x10, 0)
+    assert m.ram[0x10] == 0x01
+    assert m.cpu.a == 0x02
+}
+
+test "dcp is cmp and isc is sbc" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    // DCP $10: mem $05 -> $04, A $04 -> Z, C, A unchanged
+    Machine.inject(mut m, 0x10, 0x05)
+    m.cpu.a = 0x04
+    cpu_run1(mut m, 0xc7, 0x10, 0)
+    assert m.ram[0x10] == 0x04
+    assert m.cpu.a == 0x04
+    assert Cpu.get_flag(m.cpu, 2)
+    assert Cpu.get_flag(m.cpu, 1)
+
+    // ISC $10: mem $04 -> $05, A $10 - $05 = $0b with C=1
+    Machine.inject(mut m, 0x10, 0x04)
+    m.cpu.a = 0x10
+    Cpu.set_flag(mut m.cpu, 1, true)
+    cpu_run1(mut m, 0xe7, 0x10, 0)
+    assert m.ram[0x10] == 0x05
+    assert m.cpu.a == 0x0b
+}
+
+test "anc alr arr sbx lax sax" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    m.cpu.a = 0xff
+    cpu_run1(mut m, 0x0b, 0x80, 0)
+    assert m.cpu.a == 0x80
+    assert Cpu.get_flag(m.cpu, 1)
+
+    m.cpu.a = 0x03
+    cpu_run1(mut m, 0x4b, 0xff, 0)
+    assert m.cpu.a == 0x01
+    assert Cpu.get_flag(m.cpu, 1)
+
+    // ARR binary: A=$ff & $ff, C=0 -> $7f, C from bit 6
+    m.cpu.a = 0xff
+    m.cpu.p = 0x24
+    cpu_run1(mut m, 0x6b, 0xff, 0)
+    assert m.cpu.a == 0x7f
+    assert Cpu.get_flag(m.cpu, 1)
+    assert !Cpu.get_flag(m.cpu, 0x40)
+
+    // SBX: (A & X) - imm
+    m.cpu.a = 0xff
+    m.cpu.x = 0x0f
+    cpu_run1(mut m, 0xcb, 0x01, 0)
+    assert m.cpu.x == 0x0e
+    assert Cpu.get_flag(m.cpu, 1)
+
+    Machine.inject(mut m, 0x10, 0x5a)
+    cpu_run1(mut m, 0xa7, 0x10, 0)
+    assert m.cpu.a == 0x5a
+    assert m.cpu.x == 0x5a
+
+    m.cpu.a = 0xf0
+    m.cpu.x = 0x3c
+    cpu_run1(mut m, 0x87, 0x10, 0)
+    assert m.ram[0x10] == 0x30
+}
+
+test "ane lxa use vice constants" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    // ANE: (A | $EF) & X & imm
+    m.cpu.a = 0x00
+    m.cpu.x = 0xff
+    cpu_run1(mut m, 0x8b, 0xff, 0)
+    assert m.cpu.a == 0xef
+
+    // LXA: (A | $EE) & imm
+    m.cpu.a = 0x00
+    cpu_run1(mut m, 0xab, 0xff, 0)
+    assert m.cpu.a == 0xee
+    assert m.cpu.x == 0xee
+}
+
+test "brk pushes pc plus two and sets b" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    Machine.inject(mut m, 0xfffe, 0x00)
+    Machine.inject(mut m, 0xffff, 0x40)
+    m.cpu.sp = 0xff
+    m.cpu.p = 0x24
+    cpu_run1(mut m, 0x00, 0xea, 0)
+    assert m.cpu.pc == 0x4000
+    // stack: PCH, PCL, P. SP ends at $FC.
+    assert m.ram[0x01ff] == 0x02
+    assert m.ram[0x01fe] == 0x02
+    assert (m.ram[0x01fd] & 0x10) != 0
+    assert m.cpu.sp == 0xfc
+    assert Cpu.get_flag(m.cpu, 4)
+}
+
+test "opcode 89 is a two byte nop" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    m.cpu.a = 0x00
+    m.cpu.p = 0x24
+    let c = cpu_step_cycles(mut m, 0x89, 0x00)
+    assert m.cpu.pc == 0x0202
+    assert c == 2
+    assert !Cpu.get_flag(m.cpu, 2)
+}
+
+priv fn cpu_step_cycles(mut m: Machine, op: u8, b1: u8) -> u64 {
+    Machine.inject(mut m, 0x0200, op)
+    Machine.inject(mut m, 0x0201, b1)
+    m.cpu.pc = 0x0200
+    let cpu = m.cpu
+    let c = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    c
+}
+
+test "decimal arr and rra isc honor decimal" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    // ARR decimal: A=$00 & $00, carry set -> result $80, N from old carry.
+    m.cpu.p = 0x24 | 0x08 | 0x01
+    m.cpu.a = 0x00
+    cpu_run1(mut m, 0x6b, 0x00, 0)
+    assert m.cpu.a == 0x80
+    assert Cpu.get_flag(m.cpu, 0x80)
+
+    // RRA decimal: mem $02, C=0 -> $01; A $45 + $01 = $46 decimal.
+    Machine.inject(mut m, 0x10, 0x02)
+    m.cpu.p = 0x24 | 0x08
+    m.cpu.a = 0x45
+    cpu_run1(mut m, 0x67, 0x10, 0)
+    assert m.ram[0x10] == 0x01
+    assert m.cpu.a == 0x46
+
+    // ISC decimal: mem $00 -> $01; A $50 - $01 with C=1 -> $49.
+    Machine.inject(mut m, 0x10, 0x00)
+    m.cpu.p = 0x24 | 0x08 | 0x01
+    m.cpu.a = 0x50
+    cpu_run1(mut m, 0xe7, 0x10, 0)
+    assert m.ram[0x10] == 0x01
+    assert m.cpu.a == 0x49
+}
+
+test "unofficial sbc eb dcp db isc fb" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    m.cpu.a = 0x10
+    m.cpu.p = 0x25
+    cpu_run1(mut m, 0xeb, 0x01, 0)
+    assert m.cpu.a == 0x0f
+    assert !m.cpu.jam
+
+    // DCP abs,Y $DB
+    Machine.inject(mut m, 0x20, 0x05)
+    m.cpu.a = 0x04
+    m.cpu.y = 0
+    cpu_run1(mut m, 0xdb, 0x20, 0x00)
+    assert m.ram[0x20] == 0x04
+    assert m.cpu.a == 0x04
+    assert Cpu.get_flag(m.cpu, 2)
+    assert !m.cpu.jam
+
+    // ISC abs,Y $FB
+    Machine.inject(mut m, 0x20, 0x04)
+    m.cpu.a = 0x10
+    Cpu.set_flag(mut m.cpu, 1, true)
+    cpu_run1(mut m, 0xfb, 0x20, 0x00)
+    assert m.ram[0x20] == 0x05
+    assert m.cpu.a == 0x0b
+    assert !m.cpu.jam
+}
+
+test "jam opcodes halt" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    cpu_run1(mut m, 0x02, 0, 0)
+    assert m.cpu.jam
+}
+
+test "sha shy shx tas las" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    // SHA abs,Y $9F at $2000, Y=0: A & X & ($20+1)
+    m.cpu.a = 0xff
+    m.cpu.x = 0xff
+    m.cpu.y = 0
+    cpu_run1(mut m, 0x9f, 0x00, 0x20)
+    assert m.ram[0x2000] == 0x21
+
+    // SHY abs,X $9C: Y & (high+1)
+    m.cpu.y = 0xff
+    m.cpu.x = 0
+    cpu_run1(mut m, 0x9c, 0x00, 0x20)
+    assert m.ram[0x2000] == 0x21
+
+    // SHX abs,Y $9E: X & (high+1)
+    m.cpu.x = 0xff
+    m.cpu.y = 0
+    cpu_run1(mut m, 0x9e, 0x00, 0x20)
+    assert m.ram[0x2000] == 0x21
+
+    // TAS $9B: stores A & X & (high+1), SP = A & X
+    m.cpu.a = 0xff
+    m.cpu.x = 0x0f
+    m.cpu.y = 0
+    cpu_run1(mut m, 0x9b, 0x00, 0x20)
+    assert m.ram[0x2000] == 0x01
+    assert m.cpu.sp == 0x0f
+
+    // LAS abs,Y $BB: SP &= mem, A = X = SP
+    Machine.inject(mut m, 0x2000, 0x3c)
+    m.cpu.sp = 0xff
+    m.cpu.y = 0
+    cpu_run1(mut m, 0xbb, 0x00, 0x20)
+    assert m.cpu.sp == 0x3c
+    assert m.cpu.a == 0x3c
+    assert m.cpu.x == 0x3c
+}
+
+test "nop variants lengths and cycles" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    assert cpu_step_cycles(mut m, 0x1a, 0) == 2
+    assert m.cpu.pc == 0x0201
+    assert cpu_step_cycles(mut m, 0x80, 0x11) == 2
+    assert m.cpu.pc == 0x0202
+    assert cpu_step_cycles(mut m, 0x04, 0x10) == 3
+    assert m.cpu.pc == 0x0202
+    assert cpu_step_cycles(mut m, 0x14, 0x10) == 4
+    assert m.cpu.pc == 0x0202
+    Machine.inject(mut m, 0x0200, 0x0c)
+    Machine.inject(mut m, 0x0201, 0x00)
+    Machine.inject(mut m, 0x0202, 0x20)
+    m.cpu.pc = 0x0200
+    let cpu = m.cpu
+    let c = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    assert c == 4
+    assert m.cpu.pc == 0x0203
+    Machine.inject(mut m, 0x0200, 0x1c)
+    Machine.inject(mut m, 0x0201, 0xff)
+    Machine.inject(mut m, 0x0202, 0x20)
+    m.cpu.pc = 0x0200
+    m.cpu.x = 1
+    let cpu = m.cpu
+    let c = Cpu.step(mut cpu, mut m)
+    m.cpu = cpu
+    assert c == 5
+    assert m.cpu.pc == 0x0203
+}
