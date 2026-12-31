@@ -61,6 +61,11 @@ pub struct Vic {
     pub render_border: u8
     pub render_screen_base: u64
     pub render_char_base: u64
+    pub render_xsmooth: u8
+    pub render_csel_left: bool
+    pub render_csel_right: bool
+    pub next_left_csel: u8
+    pub next_right_csel: u8
     // Foreground changes scheduled for this line (char positions).
     pub fg_changes: Vec<FgChange>
     // Background changes scheduled for this line (pixel positions).
@@ -100,6 +105,11 @@ pub fn Vic.new(move model: Model) -> Vic {
         render_border: 0,
         render_screen_base: 0,
         render_char_base: 0,
+        render_xsmooth: 0,
+        render_csel_left: true,
+        render_csel_right: true,
+        next_left_csel: 2,
+        next_right_csel: 2,
         fg_changes: Vec.new<FgChange>(),
         bg_changes: Vec.new<BgChange>(),
         border_changes: Vec.new<BgChange>(),
@@ -127,6 +137,11 @@ pub fn Vic.reset(mut vic: Vic) {
     vic.render_border = 0
     vic.render_screen_base = 0
     vic.render_char_base = 0
+    vic.render_xsmooth = 0
+    vic.render_csel_left = true
+    vic.render_csel_right = true
+    vic.next_left_csel = 2
+    vic.next_right_csel = 2
     vic.fg_changes.clear()
     vic.bg_changes.clear()
     vic.border_changes.clear()
@@ -172,6 +187,41 @@ fn raster_x(cycle: u64) -> u64 {
     if cycle < 18 { 0 } else { (cycle - 18) * 8 }
 }
 
+
+// Schedule $D016 xsmooth and CSEL like VICE d016_store / check_lateral_border.
+priv fn vic_schedule_d016(mut vic: Vic, v: u8) {
+    let cycle = vic.raster_cycle
+    let old_xs = vic.regs[0x16] & 7
+    let xs = v & 7
+    if xs != old_xs {
+        // Foreground change at VICII_RASTER_CHAR(cycle) - 1.
+        let ch = raster_char(cycle)
+        let pos: u64 = if ch == 0 { 0 } else { ch - 1 }
+        if pos == 0 {
+            vic.render_xsmooth = xs
+        } else if pos < 40 {
+            vic.fg_changes.push(FgChange { char_x: pos, kind: 3, value: xs.to_u64() })
+        } else {
+            vic.next_line_fg.push(FgChange { char_x: pos, kind: 3, value: xs.to_u64() })
+        }
+    }
+    let old_csel = (vic.regs[0x16] & 8) != 0
+    let csel = (v & 8) != 0
+    if csel != old_csel {
+        let bit: u8 = if csel { 1 } else { 0 }
+        if cycle <= 17 {
+            vic.render_csel_left = csel
+        } else {
+            vic.next_left_csel = bit
+        }
+        if cycle <= 56 {
+            vic.render_csel_right = csel
+        } else {
+            vic.next_right_csel = bit
+        }
+    }
+}
+
 pub fn Vic.write(mut vic: Vic, addr: u16, v: u8) {
     let reg = (addr & 0x3f).to_u64()
     if reg == 0x19 {
@@ -207,6 +257,9 @@ pub fn Vic.write(mut vic: Vic, addr: u16, v: u8) {
     }
     if reg == 0x11 || reg == 0x16 {
         // $D011 / $D016: video mode, xsmooth, border flip-flops.
+        if reg == 0x16 {
+            vic_schedule_d016(mut vic, v)
+        }
         let old_mode = current_video_mode(vic.regs)
         if reg == 0x11 { vic.regs[0x11] = v } else { vic.regs[0x16] = v }
         let new_mode = current_video_mode(vic.regs)
@@ -362,6 +415,12 @@ priv fn render_text_line(mut m: Machine, y: u64) {
     let cur_border = m.vic.render_border
     let cur_screen_base = m.vic.render_screen_base
     let cur_char_base = m.vic.render_char_base
+    let cur_xsmooth = m.vic.render_xsmooth
+    // xsmooth_color as it stands at the left edge of the display.
+    // The left fine-scroll gap is painted with this, not with the
+    // background color at the end of the line (a later $D021 write
+    // must not recolor the gap).
+    let left_xsmooth_color = m.vic.render_xsmooth_color
     let bg_i = 0
     let border_i = 0
     let fg_i = 0
@@ -391,9 +450,11 @@ priv fn render_text_line(mut m: Machine, y: u64) {
             if c.kind == 0 { cur_mode = c.value.to_u8() }
             else if c.kind == 1 { cur_screen_base = c.value }
             else if c.kind == 2 { cur_char_base = c.value }
+            else if c.kind == 3 { cur_xsmooth = c.value.to_u8() }
             fg_i = fg_i + 1
         }
 
+        if x == 92 { left_xsmooth_color = cur_xsmooth_color }
         // Render this pixel.
         if !display_enabled || y < 51 || y >= 251 {
             m.vic.frame[base_y + x] = cur_border
@@ -512,6 +573,7 @@ priv fn render_text_line(mut m: Machine, y: u64) {
     m.vic.render_border = cur_border
     m.vic.render_screen_base = cur_screen_base
     m.vic.render_char_base = cur_char_base
+    m.vic.render_xsmooth = cur_xsmooth
     m.vic.fg_changes.clear()
     m.vic.bg_changes.clear()
     m.vic.border_changes.clear()
@@ -529,8 +591,45 @@ priv fn render_text_line(mut m: Machine, y: u64) {
         if c.kind == 0 { m.vic.render_mode = c.value.to_u8() }
         else if c.kind == 1 { m.vic.render_screen_base = c.value }
         else if c.kind == 2 { m.vic.render_char_base = c.value }
+        else if c.kind == 3 { m.vic.render_xsmooth = c.value.to_u8() }
     }
     m.vic.next_line_fg.clear()
+
+    // Horizontal fine scroll. Graphics are drawn unshifted, then moved
+    // right by xsmooth (VICE GFX_PTR = left border + xsmooth). The gap
+    // on the left is the background. Sprites are not shifted.
+    if display_enabled && y >= 51 && y < 251 && !idle {
+        let xs = cur_xsmooth.to_u64()
+        if xs > 0 {
+            // Copy the rightmost pixels before the in-place shift overwrites them.
+            for k in 1..(xs + 1) {
+                let src = 412 - k
+                let dst = 412 + xs - k
+                if dst < w && src >= 92 {
+                    m.vic.frame[base_y + dst] = m.vic.frame[base_y + src]
+                    if base_y + dst < m.vic.fg_mask.len() {
+                        m.vic.fg_mask[base_y + dst] = m.vic.fg_mask[base_y + src]
+                    }
+                }
+            }
+            let x: u64 = 411
+            while x >= 92 {
+                let src = x - xs
+                let dst_i = base_y + x
+                if src >= 92 {
+                    m.vic.frame[dst_i] = m.vic.frame[base_y + src]
+                    if dst_i < m.vic.fg_mask.len() && base_y + src < m.vic.fg_mask.len() {
+                        m.vic.fg_mask[dst_i] = m.vic.fg_mask[base_y + src]
+                    }
+                } else {
+                    m.vic.frame[dst_i] = left_xsmooth_color
+                    if dst_i < m.vic.fg_mask.len() { m.vic.fg_mask[dst_i] = 0 }
+                }
+                if x == 92 { break }
+                x = x - 1
+            }
+        }
+    }
 
     // Sprites over the line
     render_sprites(mut m, y)
@@ -541,8 +640,21 @@ priv fn render_text_line(mut m: Machine, y: u64) {
     if y < 51 || y >= 251 || (m.vic.regs[0x11] & 0x10) == 0 {
         for x in 0..bw { m.vic.frame[y * bw + x] = bcol }
     } else {
-        for x in 0..92 { m.vic.frame[y * bw + x] = bcol }
-        for x in 412..bw { m.vic.frame[y * bw + x] = bcol }
+        let left_end: u64 = if m.vic.render_csel_left { 92 } else { 99 }
+        let right_start: u64 = if m.vic.render_csel_right { 412 } else { 403 }
+        for x in 0..left_end { m.vic.frame[y * bw + x] = bcol }
+        for x in right_start..bw { m.vic.frame[y * bw + x] = bcol }
+    }
+    // Late CSEL writes (left after cycle 17, right after cycle 56) belong
+    // to the next line. Apply them only after this line's border is painted,
+    // matching VICE which applies next_line changes after the line is drawn.
+    if m.vic.next_left_csel != 2 {
+        m.vic.render_csel_left = m.vic.next_left_csel == 1
+        m.vic.next_left_csel = 2
+    }
+    if m.vic.next_right_csel != 2 {
+        m.vic.render_csel_right = m.vic.next_right_csel == 1
+        m.vic.next_right_csel = 2
     }
 }
 
