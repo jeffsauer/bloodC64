@@ -1,6 +1,35 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: keyboard, RESTORE, joysticks)
+
+`blood check` ok, **81/81 tests** (replay hashes unchanged). Committed and
+pushed as `04eb5da`. Item #2 from the VICE parity review.
+
+- **Held keys** (`machine.blood`, `keymap.blood`, `gui.blood`): host key
+  down/up set and clear the 8x8 matrix using VICE's `sdl_sym.vkm` symbolic
+  map (host-shifted symbols such as `"` become the C64 key plus virtual
+  SHIFT; `=`, `+`, `*` are deshifted). `queue_text` is only for paste and
+  autostart. Quick taps are held 120000 cycles so the KERNAL scan sees
+  them; a repeated key waits, then leaves a gap so the release is seen.
+- **Matrix scan**: CIA1 port A/B reads do VICE's bidirectional scan with
+  ghosting, ANDed with the joystick lines.
+- **Keys**: arrows are CRSR (left/up add SHIFT); F1/F3/F5/F7, F2/F4/F6/F8
+  as SHIFT+; Home = CLR/HOME; Backspace/Delete = DEL; Insert = INST;
+  Esc = RUN/STOP; Tab = C=; Left Ctrl = CTRL; End = left arrow;
+  PgDn = up arrow; Caps Lock = shift lock; PgUp = RESTORE.
+- **RESTORE**: edge-triggered NMI, combined with CIA2's NMI.
+  RUN/STOP+RESTORE returns to READY.
+- **Joysticks**: numpad (VICE keyset 1): KP8/2/4/6, diagonals KP7/9/1/3,
+  fire KP0 or KP.; default port 2; `-joyport 1|2`; Alt+J swaps ports.
+  No gamepad: `pkg/ui` does not expose gamepad events.
+- **`hostkeys.c`**: Linux `pkg/ui` delivers no key-up events and printable
+  keys only as text, so this wraps the Wayland `wl_keyboard` listener to
+  track press and release (the original listener still runs).
+- Tests: `input_tests.blood`.
+- Verified in omabox: BASIC typing, cursor editing, RUN/STOP+RESTORE;
+  tetris playable with the port 2 numpad joystick (fire starts the game).
+
 ## Current status (2026-12-31, later: CIA TOD, serial port, SID reads)
 
 `blood check` ok, **70/70 tests**. Committed and pushed as `7c2a8bc`.
