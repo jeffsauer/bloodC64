@@ -1,6 +1,23 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: smooth horizontal scroll)
+
+`blood check` ok, **26/26 tests**. Committed and pushed as `6e8a037`.
+
+- **Title logo motion not smooth** (`vic.blood`): `$D016` xsmooth (bits
+  0-2) was ignored, so the REMEMBER logo and the line under "proudly
+  presents" jumped 0/8 px instead of easing back and forth. Implemented
+  fine X scroll plus CSEL (bit 3) 38-column borders; motion now moves
+  1-3 px per frame with the same momentum as x64sc.
+- **Red/brown dash at the left edge** (between TETRIS +DOCS and (C) 1987):
+  the title writes `$D016` at cycle 62 of raster 154 to switch 38 -> 40
+  columns for the next line. bloodC64 applied the pending CSEL change before
+  painting line 154, exposing the xsmooth gap (x 92-98). Pending left/right
+  CSEL changes now apply after the current line's border is painted, and
+  the gap is filled with the xsmooth color, matching VICE.
+- Verified side by side with x64sc in omabox on `tetris.prg`.
+
 ## Current status (2026-12-31, later: sprite X origin)
 
 `blood check` ok, **26/26 tests**, lint only pre-existing warnings.
