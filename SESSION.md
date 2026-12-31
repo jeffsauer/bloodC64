@@ -1,6 +1,45 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: tetris title bands fixed)
+
+Everything builds: `blood check` ok, **26/26 tests**, `blood build` ok,
+`blood lint` only pre-existing warnings. The tetris title screen now
+matches the VICE golden: all 4 text bands render as text ("PROUDLY
+PRESENTS" orange, docs/highscore scroller green, "(C) 1987 BY MIRRORSOFT
+LIMITED" white, red scroller). Verified in an omabox box with
+`-autostart tetris.prg`. Committed and pushed as `3b88e63`.
+
+Root causes (the earlier "unresolved" note below is resolved):
+
+- **Sprite priority by color, not mask.** The title uses an inverted
+  charset at `$2000` (space = solid $FF) with black text on black; letter
+  strokes are background holes and the multicolor gradient sprites behind
+  the text show through them (the user's "text acts as a mask" hint was
+  right). `render_sprites` treated any pixel matching bg/border color as
+  background, so black text let the sprites paint the whole band. Fix:
+  per-pixel `fg_mask` in `vic.blood` with VICE `gfx_msk` rules (hires: bit
+  set; multicolor: pairs 10/11; MC text uses color RAM bit 3); background-
+  priority sprites draw only where the mask is clear.
+- **Raster IRQ gated on `$D019` instead of `$D01A`.** The raster handler at
+  `$1b72` (starts at line 0, waits for `$6a`, then `$D018=$18` and moves the
+  sprites through the bands) was not run on time. Fix: latch raster pending
+  on the compare line, assert IRQ when `$D019 & $D01A`; `$D019` reads return
+  flags with bits 4-6 set and bit 7 = IRQ asserted; writes ack the 1 bits.
+  Closed border is repainted after sprites (VICE
+  `raster_line_draw_borders`), removing sprite bars in the right border.
+- **CIA `$DC0D` write replaced the mask.** Bit 7 set now enables the written
+  bits, bit 7 clear disables them (`ciacore.c`). The title writes `$01` to
+  disable the timer IRQ; previously that enabled it and the timer IRQ ran
+  the raster handler at drifting lines (~70% of frames broken).
+  `loader_tests.blood` timer test now enables with `$81` and checks `$01`
+  disables.
+
+Known remaining (not visible on this screen): idle-line foreground mask is
+left clear; xsmooth does not shift graphics. REMEMBER clipped at the left
+is the logo's own scroll (golden shows the same). A thin blue line under the
+REMEMBER logo in the bloodC64 render is worth comparing against VICE.
+
 ## Current status (2026-12-31, end of session)
 
 Everything builds: `blood check` ok, **26/26 tests**, `blood build` ok.
