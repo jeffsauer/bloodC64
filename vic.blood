@@ -579,7 +579,10 @@ priv fn render_sprites(mut m: Machine, y: u64) {
         let mc_color2 = m.vic.regs[0x26] & 0x0f
         let width: u64 = if x_exp { 48 } else { 24 }
         for dx in 0..width {
-            let x = gfx_x + sx + dx
+            // VICE vicii_sprite_offset(): sprite X is relative to the
+            // left display edge minus 24, so register X=24 is the first
+            // display pixel. gfx_x is that display edge (92).
+            let x = gfx_x + sx + dx - 24
             if x < 0 || x >= w { continue }
             let pixel: u8 = 0
             let drawn = if is_multi {
