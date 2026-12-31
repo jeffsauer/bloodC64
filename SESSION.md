@@ -1,6 +1,22 @@
 # bloodC64 — Session notes (2026-12-31)
 
 
+## Current status (2026-12-31, later: keyboard on tetris title / RMW write-back)
+
+`blood check` ok, **27/27 tests**. Committed and pushed as `88bb12c`.
+
+- **Space did nothing on the tetris title** (`cpu.blood`): the keyboard
+  matrix was fine. The title polls `$DC01` for space in its main loop,
+  while the raster IRQ handler acknowledges with `INC $D019`. A real 6502
+  read-modify-write writes the original value back before the result; that
+  first write is what clears the IRQ flag. bloodC64 wrote only the result
+  (bit 0 clear), so the IRQ stayed pending, re-fired right after RTI, and
+  the main loop never ran. Added the dummy write-back to the memory forms
+  of INC/DEC/ASL/LSR/ROL/ROR and the illegal RMW opcodes, as VICE does.
+  New test in `cpu_tests.blood`.
+- Verified in omabox: space goes from the title to TETRIS DOCUMENTS, same
+  as x64sc; BASIC typing still works. The title responds to space only.
+
 ## Current status (2026-12-31, later: smooth horizontal scroll)
 
 `blood check` ok, **26/26 tests**. Committed and pushed as `6e8a037`.
