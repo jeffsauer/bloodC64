@@ -81,3 +81,43 @@ test "inc d019 acknowledges raster irq (rmw dummy write)" {
     m.cpu = cpu
     assert (m.vic.irq_pending & 1) == 0
 }
+
+// BIT sets Z when A AND the operand is zero (VICE 6510core.c BIT).
+// Tetris's raster IRQ handler does LDA #$01 / BIT $D019 / BNE play:
+// with Z left unchanged from LDA #$01, BNE was always taken, the
+// handler never reached the KERNAL path that reads $DC0D, and a
+// pending CIA1 timer IRQ re-entered forever after the high-score Y.
+test "bit sets zero flag from a and operand" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    // LDA #$01 / BIT $10 / BNE +2 / LDA #$55 / STA $11
+    Machine.inject(mut m, 0x0200, 0xa9)
+    Machine.inject(mut m, 0x0201, 0x01)
+    Machine.inject(mut m, 0x0202, 0x24)
+    Machine.inject(mut m, 0x0203, 0x10)
+    Machine.inject(mut m, 0x0204, 0xd0)
+    Machine.inject(mut m, 0x0205, 0x02)
+    Machine.inject(mut m, 0x0206, 0xa9)
+    Machine.inject(mut m, 0x0207, 0x55)
+    Machine.inject(mut m, 0x0208, 0x85)
+    Machine.inject(mut m, 0x0209, 0x11)
+    Machine.inject(mut m, 0x0010, 0x00)
+    m.cpu.pc = 0x0200
+    for _ in 0..5 {
+        let cpu = m.cpu
+        let _ = Cpu.step(mut cpu, mut m)
+        m.cpu = cpu
+    }
+    assert m.ram[0x11] == 0x55
+    // BIT with a matching bit leaves Z clear and sets N and V from the operand.
+    Machine.inject(mut m, 0x0010, 0xc1)
+    m.cpu.pc = 0x0200
+    m.ram[0x11] = 0
+    for _ in 0..5 {
+        let cpu = m.cpu
+        let _ = Cpu.step(mut cpu, mut m)
+        m.cpu = cpu
+    }
+    assert m.ram[0x11] == 1
+    assert Cpu.get_flag(m.cpu, 0x80)
+    assert Cpu.get_flag(m.cpu, 0x40)
+}

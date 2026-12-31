@@ -23,9 +23,6 @@ pub struct Cia {
     pub irq_mask: u8
     pub irq_pending: u8
     pub base_cycles: u64
-    // Timer A/B prescaler dividers (CRA/CRB bit 5 clear: count phi2/256).
-    pub presc_a: u8 = 0
-    pub presc_b: u8 = 0
 }
 
 pub fn Cia.new() -> Cia {
@@ -57,13 +54,11 @@ pub fn Cia.clock(mut cia: Cia) {
     // latch $00FF, i.e. a 65536-cycle IRQ period (~15 Hz) for the
     // keyboard scan and cursor blink; counting every cycle made
     // the IRQ (and cursor) run 256x too fast.
-    let (na, under_a) = if (cia.cra & 1) != 0 && (cia.cra & 0x20) == 0 {
-        cia.presc_a = if cia.presc_a == 255 { 0 } else { cia.presc_a + 1 }
-        if cia.presc_a == 0 { timer_tick(mut cia, cia.timer_a, cia.latch_a, true, (cia.cra & 8) != 0, false) }
-        else { (cia.timer_a, false) }
-    } else {
-        timer_tick(mut cia, cia.timer_a, cia.latch_a, (cia.cra & 1) != 0, (cia.cra & 8) != 0, false)
-    }
+    // Timer A counts phi2 when CRA bit 5 (INMODE) is clear; bit 5 set
+    // counts CNT pulses, which are not modelled. (The CIA has no
+    // prescaler: the old phi2/256 divider only compensated for the
+    // register map putting the DDR writes into the timer A latch.)
+    let (na, under_a) = timer_tick(mut cia, cia.timer_a, cia.latch_a, (cia.cra & 1) != 0 && (cia.cra & 0x20) == 0, (cia.cra & 8) != 0, false)
     cia.timer_a = na
     if under_a {
         cia.irq_pending = cia.irq_pending | 0x01
@@ -75,13 +70,9 @@ pub fn Cia.clock(mut cia: Cia) {
     let b_started = (cia.crb & 1) != 0
     let b_input = if (cia.crb & 8) != 0 { under_a } else { true }
     if b_started && b_input {
-        let (nb, under_b) = if (cia.crb & 0x20) == 0 && (cia.crb & 8) == 0 {
-            cia.presc_b = if cia.presc_b == 255 { 0 } else { cia.presc_b + 1 }
-            if cia.presc_b == 0 { timer_tick(mut cia, cia.timer_b, cia.latch_b, true, (cia.crb & 2) != 0, false) }
-            else { (cia.timer_b, false) }
-        } else {
+        let (nb, under_b) = if (cia.crb & 0x20) == 0 || (cia.crb & 8) != 0 {
             timer_tick(mut cia, cia.timer_b, cia.latch_b, true, (cia.crb & 2) != 0, false)
-        }
+        } else { (cia.timer_b, false) }
         cia.timer_b = nb
         if under_b {
             cia.irq_pending = cia.irq_pending | 0x02
@@ -104,12 +95,14 @@ pub fn Cia.read(mut cia: Cia, addr: u16) -> u8 {
     match addr & 0x0f {
         0 => { let v = cia.port_a | cia.ddra; cia.irq_pending = cia.irq_pending & 0x7f; v }
         1 => { let v = cia.port_b | cia.ddrb; cia.irq_pending = cia.irq_pending & 0x7f; v }
-        2 => (cia.timer_a & 0xff).to_u8()
-        3 => ((cia.timer_a >> 8) & 0xff).to_u8()
-        4 => (cia.timer_b & 0xff).to_u8()
-        5 => ((cia.timer_b >> 8) & 0xff).to_u8()
-        6 => (cia.tod_base & 0xff).to_u8()
-        7 => ((cia.tod_base >> 8) & 0x1f).to_u8()
+        2 => cia.ddra
+        3 => cia.ddrb
+        4 => (cia.timer_a & 0xff).to_u8()
+        5 => ((cia.timer_a >> 8) & 0xff).to_u8()
+        6 => (cia.timer_b & 0xff).to_u8()
+        7 => ((cia.timer_b >> 8) & 0xff).to_u8()
+        8 => (cia.tod_base & 0xff).to_u8()
+        9 => ((cia.tod_base >> 8) & 0x1f).to_u8()
         0x0d => { let v = cia.irq_pending | cia.irq_mask; cia.irq_pending = 0; v }
         0x0e => cia.cra
         0x0f => cia.crb
@@ -121,21 +114,20 @@ pub fn Cia.write(mut cia: Cia, addr: u16, v: u8) {
     match addr & 0x0f {
         0 => { cia.port_a = v }
         1 => { cia.port_b = v }
-        2 => { cia.latch_a = (cia.latch_a & 0xff00) | v.to_u64().to_u16(); if (cia.cra & 1) != 0 { cia.timer_a = cia.latch_a } }
-        3 => { cia.latch_a = (cia.latch_a & 0xff) | ((v.to_u64() << 8).to_u16()); if (cia.cra & 1) != 0 { cia.timer_a = cia.latch_a } }
-        4 => { cia.latch_b = (cia.latch_b & 0xff00) | v.to_u64().to_u16(); if (cia.crb & 1) != 0 { cia.timer_b = cia.latch_b } }
-        5 => { cia.latch_b = (cia.latch_b & 0xff) | ((v.to_u64() << 8).to_u16()); if (cia.crb & 1) != 0 { cia.timer_b = cia.latch_b } }
-        6 => { cia.tod_alarm = (cia.tod_alarm & 0xff00) | v.to_u64().to_u16() }
-        7 => { cia.tod_alarm = (cia.tod_alarm & 0xff) | ((v.to_u64() << 8).to_u16()) }
-        8 => { cia.ddra = v }
-        9 => { cia.ddrb = v }
+        2 => { cia.ddra = v }
+        3 => { cia.ddrb = v }
+        4 => { cia.latch_a = (cia.latch_a & 0xff00) | v.to_u64().to_u16(); if (cia.cra & 1) != 0 { cia.timer_a = cia.latch_a } }
+        5 => { cia.latch_a = (cia.latch_a & 0xff) | ((v.to_u64() << 8).to_u16()); if (cia.cra & 1) != 0 { cia.timer_a = cia.latch_a } }
+        6 => { cia.latch_b = (cia.latch_b & 0xff00) | v.to_u64().to_u16(); if (cia.crb & 1) != 0 { cia.timer_b = cia.latch_b } }
+        7 => { cia.latch_b = (cia.latch_b & 0xff) | ((v.to_u64() << 8).to_u16()); if (cia.crb & 1) != 0 { cia.timer_b = cia.latch_b } }
+        8 => { cia.tod_alarm = (cia.tod_alarm & 0xff00) | v.to_u64().to_u16() }
         0x0d => {
             // CIA ICR write (VICE ciacore.c): bit 7 set = set mask bits,
             // bit 7 clear = clear mask bits. Pending flags are not cleared by a write.
             if (v & 0x80) != 0 { cia.irq_mask = cia.irq_mask | (v & 0x7f) }
             else { cia.irq_mask = cia.irq_mask & (v ^ 0x7f) }
         }
-        0x0e => { cia.cra = v; if (v & 0x10) != 0 { cia.timer_a = cia.latch_a; cia.presc_a = 0 } }
+        0x0e => { cia.cra = v; if (v & 0x10) != 0 { cia.timer_a = cia.latch_a; } }
         0x0f => { cia.crb = v; if (v & 0x10) != 0 { cia.timer_b = cia.latch_b } }
         _ => ()
     }

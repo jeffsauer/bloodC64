@@ -25,6 +25,7 @@ pub struct Machine {
     pub cycles: u64
     pub irq_line: bool
     pub nmi_line: bool
+    pub nmi_pending: bool // latched on a falling edge of the CIA2 NMI line
     pub keyboard: [bool; 64]
     pub queue: Vec<(u64, bool)>
     pub queue_delay: u64 // cycles before queued keys start draining
@@ -48,7 +49,7 @@ pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>,
     let m = Machine {
         ram, color, basic, kernal, chargen,
         vic, sid: Sid.new(sid_8580, model_for(standard).cpu_freq, 48000u64), cia1: Cia.new(), cia2: Cia.new(),
-        model: model_for(standard), cpu: Cpu.new(), cycles: 0, irq_line: false, nmi_line: false,
+        model: model_for(standard), cpu: Cpu.new(), cycles: 0, irq_line: false, nmi_line: false, nmi_pending: false,
         keyboard: [false; 64], queue: Vec.new(), queue_delay: 0, pending_prg: Vec.new(), pending_delay: 0, tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
         drive: Vec.new(), drive_name: "", joy1: 0x1f, sid_samples: Vec.new(), warp: false
     }
@@ -62,6 +63,7 @@ pub fn Machine.reset(mut m: Machine) {
     m.cycles = 0
     m.irq_line = false
     m.nmi_line = false
+    m.nmi_pending = false
     m.keyboard = [false; 64]
     m.queue.clear()
     m.tape_pos = 0
@@ -193,8 +195,27 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
     let cycles = Cpu.step(mut cpu, mut m)
     m.cpu = cpu
     // Interrupts: poll after instruction (simplified vs VICE alarm system)
+    // CIA2's interrupt output is wired to the CPU NMI line on the C64
+    // (VICE c64cia2.c: cia2_set_nmi), not to IRQ. NMI is edge triggered:
+    // a high-to-low transition of the (active low) line latches it.
+    let nmi_now = Cia.irq_active(m.cia2)
+    if nmi_now && !m.nmi_line { m.nmi_pending = true }
+    m.nmi_line = nmi_now
+    if m.nmi_pending {
+        m.nmi_pending = false
+        let pc = m.cpu.pc
+        Machine.write(mut m, (0x100 + m.cpu.sp.to_u64()).to_u16(), ((pc >> 8) & 0xff).to_u8())
+        m.cpu.sp = (m.cpu.sp.to_u64() + 255).to_u8()
+        Machine.write(mut m, (0x100 + m.cpu.sp.to_u64()).to_u16(), (pc & 0xff).to_u8())
+        m.cpu.sp = (m.cpu.sp.to_u64() + 255).to_u8()
+        Machine.write(mut m, (0x100 + m.cpu.sp.to_u64()).to_u16(), (m.cpu.p & 0xef) | 0x20)
+        m.cpu.sp = (m.cpu.sp.to_u64() + 255).to_u8()
+        Cpu.set_flag(mut m.cpu, 4, true)
+        m.cpu.pc = Machine.read16(mut m, 0xfffa)
+        cycles = cycles + 7
+    }
     if !Cpu.get_flag(m.cpu, 4) {
-        if m.irq_line || Cia.irq_active(m.cia1) || Cia.irq_active(m.cia2) || Vic.irq_active(m.vic) {
+        if m.irq_line || Cia.irq_active(m.cia1) || Vic.irq_active(m.vic) {
             let pc = m.cpu.pc
             Machine.write(mut m, (0x100 + m.cpu.sp.to_u64()).to_u16(), ((pc >> 8) & 0xff).to_u8())
             m.cpu.sp = (m.cpu.sp.to_u64() + 255).to_u8()
@@ -204,7 +225,8 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
             m.cpu.sp = (m.cpu.sp.to_u64() + 255).to_u8()
             Cpu.set_flag(mut m.cpu, 4, true)
             m.cpu.pc = Machine.read16(mut m, 0xfffe)
-            if Vic.irq_active(m.vic) { m.vic.irq_pending = m.vic.irq_pending & 0xfe }
+            // VIC IRQ flags stay latched until a $D019 write acknowledges them
+            // (VICE vicii-irq.c). Taking the interrupt does not clear them.
             cycles = cycles + 7
         }
     }

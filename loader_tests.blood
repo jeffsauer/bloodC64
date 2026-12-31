@@ -112,9 +112,10 @@ test "sid sync resets next voice accumulator" {
 
 test "cia timer underflow sets irq" {
     let cia = Cia.new()
-    Cia.write(mut cia, 0xdc0e, 0x21)
-    Cia.write(mut cia, 0xdc02, 1)
-    Cia.write(mut cia, 0xdc03, 0)
+    Cia.write(mut cia, 0xdc0e, 0x11) // start, count phi2
+    // Timer A latch is $DC04/$DC05 (VICE cia.h CIA_TAL/CIA_TAH).
+    Cia.write(mut cia, 0xdc04, 1)
+    Cia.write(mut cia, 0xdc05, 0)
     // ICR bit 7 set enables the selected mask bits (VICE ciacore.c).
     // Writing $01 would clear timer A from the mask, not enable it.
     Cia.write(mut cia, 0xdc0d, 0x81)

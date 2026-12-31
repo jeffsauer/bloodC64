@@ -216,6 +216,8 @@ pub fn Cpu.step(mut cpu: Cpu, mut m: Machine) -> u64 {
             let v = Machine.read(mut m, addr)
             Cpu.set_flag(mut cpu, 0x80, (v & 0x80) != 0)
             Cpu.set_flag(mut cpu, 0x40, (v & 0x40) != 0)
+            // Z is set when A AND the operand is zero (VICE 6510core.c BIT).
+            Cpu.set_flag(mut cpu, 0x02, (v & cpu.a) == 0)
             cycles = if op == 0x24 { 3 } else if op == 0x89 { 2 } else { 4 }
         }
         0xC0 | 0xC4 | 0xCC => {

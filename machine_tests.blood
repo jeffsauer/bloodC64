@@ -56,3 +56,43 @@ test "vic border and display" {
     assert m.vic.regs[0x20] == 6
     assert Vic.is_bad_line(m.vic) == false
 }
+
+// CIA2's interrupt output drives NMI on the C64, not IRQ (VICE
+// c64cia2.c cia2_set_nmi). Tetris plays samples from a CIA2 timer A
+// NMI handler; delivering it as IRQ sent it to the raster IRQ handler,
+// which never reads $DD0D, and the main loop never reached the code
+// that turns the display back on after the high-score prompt.
+test "cia2 timer interrupt triggers nmi, not irq" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    Machine.inject(mut m, 0x0001, 0x37)
+    // SEI / JMP $0201
+    Machine.inject(mut m, 0x0200, 0x78)
+    Machine.inject(mut m, 0x0201, 0x4c)
+    Machine.inject(mut m, 0x0202, 0x01)
+    Machine.inject(mut m, 0x0203, 0x02)
+    // NMI handler $0300: INC $10 / LDA $DD0D / RTI
+    Machine.inject(mut m, 0x0300, 0xe6)
+    Machine.inject(mut m, 0x0301, 0x10)
+    Machine.inject(mut m, 0x0302, 0xad)
+    Machine.inject(mut m, 0x0303, 0x0d)
+    Machine.inject(mut m, 0x0304, 0xdd)
+    Machine.inject(mut m, 0x0305, 0x40)
+    // IRQ handler $0400: INC $11 / RTI
+    Machine.inject(mut m, 0x0400, 0xe6)
+    Machine.inject(mut m, 0x0401, 0x11)
+    Machine.inject(mut m, 0x0402, 0x40)
+    Machine.inject(mut m, 0xfffa, 0x00)
+    Machine.inject(mut m, 0xfffb, 0x03)
+    Machine.inject(mut m, 0xfffe, 0x00)
+    Machine.inject(mut m, 0xffff, 0x04)
+    m.cpu.pc = 0x0200
+    m.cpu.sp = 0xff
+    // CIA2 timer A: latch 64, enable timer A interrupt, start continuous.
+    Machine.write(mut m, 0xdd04, 0x40)
+    Machine.write(mut m, 0xdd05, 0x00)
+    Machine.write(mut m, 0xdd0d, 0x81)
+    Machine.write(mut m, 0xdd0e, 0x11)
+    for _ in 0..20000 { Machine.step(mut m)? }
+    assert m.ram[0x10] > 0
+    assert m.ram[0x11] == 0
+}

@@ -347,11 +347,10 @@ priv fn vic_read(mut m: Machine, addr: u64) -> u8 {
     // (VICE vicii_set_chargen_addr_options(0x7000, 0x1000)); the rest
     // goes to RAM/BASIC/KERNAL by CPU address.
     let cpu = ((~m.cia2.port_a & 3).to_u64() * 16384) + addr
+    // The VIC-II sees character ROM at $1000/$9000 and RAM everywhere
+    // else, including under BASIC and KERNAL (those ROMs are CPU-only).
     if (cpu & 0x7000) == 0x1000 { m.chargen[(cpu - 0x1000) & 0xfff] }
-    else if cpu < 0xa000 { m.ram[cpu] }
-    else if cpu < 0xc000 { if m.basic.len() > 0 { m.basic[cpu - 0xa000] } else { m.ram[cpu] } }
-    else if cpu < 0xe000 { m.ram[cpu] }
-    else { if m.kernal.len() > 0 { m.kernal[cpu - 0xe000] } else { m.ram[cpu] } }
+    else { m.ram[cpu] }
 }
 
 priv fn render_text_line(mut m: Machine, y: u64) {
@@ -549,7 +548,11 @@ priv fn render_text_line(mut m: Machine, y: u64) {
 
     // End-of-line state update (vicii.c, only for visible lines).
     if in_visible {
-        if !m.vic.idle_state {
+        // VCBASE advances by 40 only after the last raster line of a
+        // character row (RC == 7). Earlier lines reload VC from VCBASE,
+        // so the video matrix and bitmap row stay put for 8 lines.
+        // (VICE vicii-cycle.c: vcbase is updated when rc == 7.)
+        if !m.vic.idle_state && m.vic.ycounter == 7 {
             m.vic.mem_counter = (m.vic.mem_counter + m.vic.mem_counter_inc) & 0x3ff
         }
         m.vic.mem_counter_inc = 40
@@ -761,7 +764,14 @@ pub fn Vic.tick(mut m: Machine, cycles: u64) {
             m.vic.mem_counter = 0
             m.vic.mem_counter_inc = 0
             m.vic.ycounter = 0
-            m.vic.idle_state = false
+            // VICE does not clear idle state at the start of the frame
+            // (viciisc/vicii-cycle.c vicii_cycle_start_of_frame resets vcbase
+            // but leaves idle_state). The previous frame ends idle, so RC
+            // must not advance, and VCBASE must not advance, before the
+            // first bad line. Clearing idle here made bitmap rows start one
+            // character row late: Tetris's picture lost the tops of the
+            // letters and showed stray bars at the bottom.
+            m.vic.idle_state = true
             m.vic.bad_line = false
         }
         render_text_line(mut m, m.vic.raster_y)
