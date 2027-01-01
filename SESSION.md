@@ -1,5 +1,33 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2026-12-31, evening: 1541 drive, cartridges)
+
+`blood check` ok, **110/110 tests** (8 replay hashes unchanged). Pushed as
+`869c665`, `bb42228` (1541), `7fedffa` (cartridges) and merge `7c8472f`.
+
+- **True 1541 drive** (`869c665`, tests `bb42228`), following VICE: drive
+  6502 reusing `Cpu` (`is_drive` bus), 2 KB RAM, VICE's 1541 DOS ROM
+  (`res/rom/dos1541.bin`); shared 6522 VIA core (`via.blood`); VIA1 + IEC
+  wired-AND bus with ATNA XOR and ATN CA1 IRQ; VIA2 with stepper/spindle,
+  GCR head (`gcr.blood`, D64 -> GCR, zone byte rates), 10-bit SYNC detector
+  (a lone `$FF` data byte is not SYNC; that was the track 17 READ ERROR 23),
+  byte-ready -> SO; lockstep 1.0 MHz vs PAL via 16.16 sync factor with
+  catch-up on CIA2 `$DD00/$DD02` access.
+- CLI: `-8 <d64>` attaches; `-autostart` handles `.d64` (LOAD"*",8,1 + RUN),
+  `.t64`, `.prg`, `.crt`.
+- TETRIS1.D64: `LOAD"$",8` directory matches x64sc; autostart reaches the
+  title and plays. Speed 216 fps with drive vs 222 without.
+- Not yet: writing back to the .d64 file, G64/NIB/D71/D81, 1571/1581,
+  units 9-11, fast loaders needing sub-instruction timing.
+- **Cartridges** (`7fedffa`, `cart.blood`, `cart_tests.blood`): CRT parser;
+  full 32-config PLA with GAME/EXROM incl. Ultimax open-bus holes and VIC
+  ROMH fetch; reset/NMI hooks; `-cartcrt`, `+cart`, `-cartreset`. Types:
+  generic 8K/16K/Ultimax, Simons' BASIC, Ocean, Fun Play, Super Games,
+  System 3, Dinamic, Magic Desk, EasyFlash (RAM + AM29F040 flash). Not yet:
+  Action Replay, Final Cartridge (freezers).
+- Synthetic 8K CRT screen matches x64sc byte for byte.
+- `bloodC64.opcode_timing` needs `--timeout='bloodC64.opcode_timing=120'`
+  under load.
 
 ## Current status (2026-12-31, later: VIC collisions, borders, cycle-exact)
 
