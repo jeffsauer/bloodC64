@@ -56,7 +56,6 @@ pub fn gui_draw_chooser(c: GuiChrome, mut v: ui.View<GuiMsg>) {
 
                 v.row("fc_crumbs", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
                     v.button_styled("fc_up", "Up", btn_st, .ChooserUp)
-                    v.button_styled("fc_root", "/", crumb_st, .ChooserCrumb { depth: 0 })
                     let parts = fc_crumbs(fc.dir)
                     for i in 0..parts.len() {
                         v.text("sep_${i}", "/", dim)
@@ -78,6 +77,15 @@ pub fn gui_draw_chooser(c: GuiChrome, mut v: ui.View<GuiMsg>) {
                     v.text("pl_lbl", "Path:", dim)
                     v.col("path_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                         v.field("fc_path_field", "Path", fc.path_text, ui.FieldSpec { style: field_st }, { move next => .ChooserPathChanged { path: next } })
+                        v.on_input { move event =>
+                            match event.kind {
+                                .Focus => .Send(.ChooserPathFocus { on: true })
+                                .Blur => .Send(.ChooserPathFocus { on: false })
+                                .Down { .. } => .Send(.ChooserPathFocus { on: true })
+                                .Text { text } => .Send(.ChooserPathText { text: text.clone() })
+                                _ => .Pass
+                            }
+                        }
                     }
                     v.button_styled("fc_go", "Go", btn_st, .ChooserGo)
                 }
@@ -91,14 +99,18 @@ pub fn gui_draw_chooser(c: GuiChrome, mut v: ui.View<GuiMsg>) {
                                 let it = fc.items[ix]
                                 let selected = fc.sel >= 0 && fc.sel.to_u64() == ix
                                 let label = if it.is_dir { "[${it.name}]" } else { " ${it.name}" }
-                                v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: 21.0 }, style: if selected { row_sel } else { row_st } }) { mut v =>
-                                    v.text("nm", label, if selected { mono_sel } else { mono })
-                                    v.on_click(.ChooserClick { ix })
-                                }
+                                v.button_box("row_${r}", label, .Fill, .Fixed { pt: 21.0 }, if selected { row_sel } else { row_st }, .ChooserClick { ix })
                             }
                         }
                         if fc.items.len() == 0 {
                             v.text("empty", "  (empty)", dim)
+                        }
+                        v.on_input { move event =>
+                            match event.kind {
+                                .Text { text } => .Send(.Text { text: text.clone() })
+                                .Down { .. } => .Take
+                                _ => .Pass
+                            }
                         }
                     }
                     v.col("fc_preview", ui.Box { w: .Fill, h: .Fill, style: box_st }) { mut v =>
@@ -110,10 +122,10 @@ pub fn gui_draw_chooser(c: GuiChrome, mut v: ui.View<GuiMsg>) {
                                 let l = fc.preview.lines[i]
                                 let psel = l.entry >= 0 && l.entry == fc.psel
                                 v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 19.0 }, style: if psel { row_sel } else { row_st } }) { mut v =>
-                                    v.text("pv", l.text, if psel { mono_sel } else { mono })
                                     if l.entry >= 0 {
                                         v.on_click(.ChooserPreviewClick { entry: l.entry })
                                     }
+                                    v.text("pv", l.text, if psel { mono_sel } else { mono })
                                 }
                             }
                         }
@@ -147,6 +159,15 @@ pub fn gui_draw_chooser(c: GuiChrome, mut v: ui.View<GuiMsg>) {
                         v.text("sv_lbl", "Filename:", dim)
                         v.col("sv_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                             v.field("fc_save_field", "Filename", fc.save_name, ui.FieldSpec { style: field_st }, { move next => .ChooserSaveName { name: next } })
+                            v.on_input { move event =>
+                                match event.kind {
+                                    .Focus => .Send(.ChooserSaveFocus { on: true })
+                                    .Blur => .Send(.ChooserSaveFocus { on: false })
+                                    .Down { .. } => .Send(.ChooserSaveFocus { on: true })
+                                    .Text { text } => .Send(.ChooserSaveText { text: text.clone() })
+                                    _ => .Pass
+                                }
+                            }
                         }
                     }
                 }
@@ -170,4 +191,3 @@ pub fn gui_draw_chooser(c: GuiChrome, mut v: ui.View<GuiMsg>) {
         }
     }
 }
-

@@ -21,6 +21,7 @@ pub struct GuiMeter {
     pub status: GuiStatus = GuiStatus {}
     pub pending_actions: Vec<Action> = Vec.new<Action>()
     pub pending_notice: str = ""
+    pub pending_typeahead: str = ""
 }
 
 pub struct GuiState {
@@ -128,6 +129,15 @@ priv fn poll_host_keys(s: GuiState, mut m: Machine, discard: bool) -> bool needs
     loop {
         let e = HostKeys.blood_hk_next()
         if e == 0 { break }
+        if discard && s.chrome.dialog is .Chooser {
+            let sym = ((e >> 8) & 0xffffff).to_u32()
+            let pressed = (e >> 63) & 1 == 1
+            if pressed && sym >= 32 && sym < 127 {
+                std.sync.Shared.with_mutex<GuiMeter, ()>(s.meter) { mut mt =>
+                    mt.pending_typeahead.push_byte(sym.to_u8())
+                }
+            }
+        }
         if !discard {
             let code = e & 0xff
             let sym = ((e >> 8) & 0xffffff).to_u32()
@@ -603,6 +613,8 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
                 let start = if last.len() > 0 && fc_is_dir(last) { last.clone() } else { "".clone() }
                 s.chrome.chooser = FileChooser.open(pp, start, last, games)
                 s.chrome.dialog = .Chooser
+                s.chrome.chooser.path_focused = false
+                s.chrome.chooser.save_focused = false
                 s.chrome.open_menu = .None
                 s.chrome.open_submenu = .None
                 chooser_handled = true
@@ -619,9 +631,23 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
                     .PageDown => FileChooser.move_sel(mut s.chrome.chooser, fc_rows().to_i64())
                     .Home => FileChooser.move_sel(mut s.chrome.chooser, 0 - 1000000)
                     .End => FileChooser.move_sel(mut s.chrome.chooser, 1000000)
-                    .Backspace => FileChooser.up(mut s.chrome.chooser)
+                    .Backspace => {
+                        if s.chrome.chooser.path_focused {
+                            let t = s.chrome.chooser.path_text
+                            if t.len() > 0 { s.chrome.chooser.path_text = t[0..t.len() - 1].clone() }
+                        } else if s.chrome.chooser.save_focused {
+                            let t = s.chrome.chooser.save_name
+                            if t.len() > 0 { s.chrome.chooser.save_name = t[0..t.len() - 1].clone() }
+                        } else {
+                            FileChooser.up(mut s.chrome.chooser)
+                        }
+                    }
                     .Enter => {
-                        if !(FileChooser.activate(mut s.chrome.chooser)) {
+                        let typed = std.text.trim(s.chrome.chooser.path_text)
+                        if typed.len() > 0 && typed != s.chrome.chooser.dir {
+                            let f = FileChooser.apply_path(mut s.chrome.chooser)
+                            if f.len() > 0 { ui.Cmds.send(mut cmds, .ChooserSubmit { autostart: false }) }
+                        } else if !(FileChooser.activate(mut s.chrome.chooser)) {
                             let auto = s.chrome.chooser.purpose is .Smart
                             ui.Cmds.send(mut cmds, .ChooserSubmit { autostart: auto })
                         }
@@ -643,6 +669,9 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
             if s.chrome.dialog is .Chooser {
                 let dbl = s.chrome.chooser.last_click == ix.to_i64() && now_ns - s.chrome.chooser.last_click_ns < 500000000
                 FileChooser.select(mut s.chrome.chooser, ix)
+                s.chrome.chooser.path_focused = false
+                s.chrome.chooser.save_focused = false
+                ui.Cmds.focus(mut cmds, ui.key("root").child("chooser_overlay").child("chooser_center").child("chooser_panel").child("fc_body").child("fc_list"))
                 s.chrome.chooser.last_click = ix.to_i64()
                 s.chrome.chooser.last_click_ns = now_ns
                 if dbl {
@@ -691,6 +720,39 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
             if s.chrome.dialog is .Chooser {
                 let f = FileChooser.apply_path(mut s.chrome.chooser)
                 if f.len() > 0 { ui.Cmds.send(mut cmds, .ChooserSubmit { autostart: false }) }
+            }
+            chooser_handled = true
+        }
+        .ChooserPathFocus { on } => {
+            if s.chrome.dialog is .Chooser {
+                s.chrome.chooser.path_focused = on
+                if on { s.chrome.chooser.save_focused = false }
+            }
+            chooser_handled = true
+        }
+        .ChooserPointer { x, y } => {
+            if s.chrome.dialog is .Chooser {
+                let save = s.chrome.chooser.purpose is .SaveSettings
+                let path_top = if save { 286.0 } else { 308.0 }
+                let path_bot = if save { 316.0 } else { 340.0 }
+                let in_x = x >= 340.0 && x <= 1260.0
+                if in_x && y >= path_top && y <= path_bot {
+                    s.chrome.chooser.path_focused = true
+                    s.chrome.chooser.save_focused = false
+                } else if save && in_x && y >= 762.0 && y <= 798.0 {
+                    s.chrome.chooser.save_focused = true
+                    s.chrome.chooser.path_focused = false
+                } else {
+                    s.chrome.chooser.path_focused = false
+                    s.chrome.chooser.save_focused = false
+                }
+            }
+            chooser_handled = true
+        }
+        .ChooserSaveFocus { on } => {
+            if s.chrome.dialog is .Chooser {
+                s.chrome.chooser.save_focused = on
+                if on { s.chrome.chooser.path_focused = false }
             }
             chooser_handled = true
         }
@@ -806,6 +868,7 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
             let _ = poll_host_keys(s, mut m, true)
             Machine.release_all_keys(mut m)
         }
+        ui.Cmds.focus(mut cmds, ui.key("root").child("chooser_overlay").child("chooser_center").child("chooser_panel").child("fc_body").child("fc_list"))
     }
     if chooser_handled { return cmds }
 
@@ -831,6 +894,24 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
 
     match msg {
         .Tick => {
+            if s.chrome.dialog is .Chooser {
+                let typed = std.sync.Shared.with_mutex<GuiMeter, str>(s.meter) { mut mt =>
+                    let t = mt.pending_typeahead.clone()
+                    mt.pending_typeahead = ""
+                    t
+                }
+                if s.chrome.chooser.path_focused {
+                    s.chrome.chooser.path_text.push(typed)
+                } else if s.chrome.chooser.save_focused {
+                    s.chrome.chooser.save_name.push(typed)
+                } else {
+                    for ch in typed.chars() {
+                        let t = ""
+                        t.push_byte(ch.to_u8())
+                        FileChooser.type_char(mut s.chrome.chooser, t)
+                    }
+                }
+            }
             if !s.chrome.has_modal_open() {
                 ui.Cmds.focus(mut cmds, screen_id)
             }

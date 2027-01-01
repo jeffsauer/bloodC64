@@ -55,6 +55,11 @@ pub enum GuiMsg {
     ChooserHiddenToggle
     ChooserSubmit { autostart: bool }
     ChooserNoop
+    ChooserPathFocus { on: bool }
+    ChooserSaveFocus { on: bool }
+    ChooserPointer { x: f32, y: f32 }
+    ChooserPathText { text: str }
+    ChooserSaveText { text: str }
     SetVolume { vol: u64 }
     ToggleMute
 }
