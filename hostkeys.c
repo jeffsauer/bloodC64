@@ -193,11 +193,42 @@ uint32_t blood_hk_alt(void) {
 // 40 ms of 48 kHz mono s16.
 #define HK_AUDIO_TARGET_BYTES (48000 * 2 * 40 / 1000)
 
+#include <stdio.h>
+#include <sys/stat.h>
+
 static int hk_audio_fd = -1;
+static char hk_audio_path[512];
+
+// The audio FIFO lives outside the working directory, so sound works
+// even when bloodC64 runs from a read-only directory:
+// $XDG_RUNTIME_DIR/bloodC64-<pid>.fifo, or /tmp if that is unset.
+static void hk_audio_remove(void) {
+    if (hk_audio_path[0]) unlink(hk_audio_path);
+}
+
+// mode: 0 = GUI (pw-cat --latency 20ms), otherwise console defaults.
+void blood_hk_audio_start(uint32_t mode) {
+    if (hk_audio_path[0]) return;
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    struct stat st;
+    if (!dir || !dir[0] || stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) dir = "/tmp";
+    snprintf(hk_audio_path, sizeof hk_audio_path, "%s/bloodC64-%d.fifo", dir, (int)getpid());
+    unlink(hk_audio_path);
+    if (mkfifo(hk_audio_path, 0600) != 0) { hk_audio_path[0] = 0; return; }
+    atexit(hk_audio_remove);
+    char cmd[1200];
+    snprintf(cmd, sizeof cmd,
+             "nohup pw-cat %s--rate 48000 --channels 1 --format s16 --raw -p '%s' >/dev/null 2>&1 &",
+             mode == 0 ? "--latency 20ms " : "", hk_audio_path);
+    int rc = system(cmd);
+    (void)rc;
+}
 
 static void hk_audio_open(void) {
     if (hk_audio_fd >= 0) return;
-    hk_audio_fd = open("sid.fifo", O_RDWR | O_NONBLOCK);
+    if (!hk_audio_path[0]) blood_hk_audio_start(0);
+    if (!hk_audio_path[0]) return;
+    hk_audio_fd = open(hk_audio_path, O_RDWR | O_NONBLOCK);
 }
 
 static uint64_t hk_audio_queued(void) {

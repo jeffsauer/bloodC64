@@ -118,6 +118,7 @@ extern service HostKeys {
     fn blood_hk_shift() -> u32 = "blood_hk_shift"
     fn blood_hk_seen() -> u32 = "blood_hk_seen"
     fn blood_hk_audio_write(p: [u8]) = "blood_hk_audio_write"
+    fn blood_hk_audio_start(mode: u32) = "blood_hk_audio_start"
 }
 
 // Drain Wayland key press/release events from hostkeys.c.
@@ -714,10 +715,8 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
 }
 
 pub fn gui_main(move machine: Machine, res: Resources, config_path: str) -> u8 needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc, std.sys.Stdio } fails { std.NotFound, std.sys.IoError } {
-    let cmd: std.sys.Command = std.sys.command("/bin/sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --latency 20ms --rate 48000 --channels 1 --format s16 --raw -p sid.fifo >/dev/null 2>&1 &")
-    let _ = std.sys.Process.run_status(cmd)?
+    // FIFO in $XDG_RUNTIME_DIR (or /tmp), removed on exit.
+    HostKeys.blood_hk_audio_start(0u32)
     HostKeys.blood_hk_audio_write([])
     let state = GuiState.new(machine, res, config_path)
     for _ in 0..20 {
