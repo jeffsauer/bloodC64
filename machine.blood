@@ -944,3 +944,21 @@ pub fn Machine.apply_joy_keys(mut m: Machine) {
         m.joy_port1 = 0x1f
     }
 }
+
+// Release every held host key, queued key, and joystick input so opening a
+// menu or dialog never leaves a key stuck down in the C64 matrix.
+pub fn Machine.release_all_keys(mut m: Machine) {
+    for i in 0..256 {
+        m.host_down[i] = false
+        m.host_release[i] = false
+        m.host_row[i] = -1
+    }
+    m.host_events.clear()
+    m.queue.clear()
+    m.typed = [false; 64]
+    m.held = [false; 64]
+    m.keyboard = [false; 64]
+    m.joy_keys = 0
+    Machine.set_restore(mut m, false)
+    Machine.apply_joy_keys(mut m)
+}

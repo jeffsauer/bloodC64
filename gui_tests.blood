@@ -19,7 +19,6 @@ test "gui texture conversion preserves palette and integer pixel blocks" {
             assert out[at + 3] == 255
         }
     }
-    // Reusing the buffer replaces the previous frame.
     gui_rgba(frame.view_of(), 2, 2, 1, 1, mut out)
     assert out.len() == 16
     assert out[0] == 0 && out[1] == 0 && out[2] == 0
@@ -36,4 +35,67 @@ test "gui texture scale covers the window and is bounded" {
     assert gui_texture_scale(1373.0, 504) == 3
     assert gui_texture_scale(1030.0, 312) == 4
     assert gui_texture_scale(7680.0, 504) == 4
+}
+
+priv fn test_draw_chrome(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    gui_draw_shell(c, mut v) { mut v =>
+        v.rect("dummy_vic", ui.Box { w: .Fill, h: .Fill })
+    }
+}
+
+priv fn test_on_chrome(mut c: GuiChrome, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> {
+    let (_, next) = gui_on_chrome(mut c, move msg, move cmds)
+    next
+}
+
+test "gui menubar opens dropdown, dialog takes focus, and keys do not leak to c64" {
+    let c = GuiChrome {}
+    let w = ui.Scene.open<GuiMsg>(64, 800.0, 620.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+
+    // Open File menu via menubar button.
+    let file_btn = ui.key("root").child("chrome").child("menubar").child("menu_file")
+    w.input_with(mut c, .Activate { id: file_btn }, test_draw_chrome, test_on_chrome)
+    assert c.open_menu is .Some(0u64)
+    assert c.has_modal_open()
+
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+
+    // Open Smart attach dialog from File menu.
+    let attach_btn = ui.key("root").child("menu_overlay").child("menu_pos").child("menu_panel").child("mi_attach")
+    w.input_with(mut c, .Activate { id: attach_btn }, test_draw_chrome, test_on_chrome)
+    assert c.open_menu is .None
+    assert c.dialog is .AttachPath { .. }
+    assert c.has_modal_open()
+
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+
+    // Sending text while dialog is open must not reach the C64 handler.
+    let before_text = c.c64_text_received
+    w.input_with(mut c, .Commit { text: "abc" }, test_draw_chrome, test_on_chrome)
+    assert c.c64_text_received == before_text
+
+    // Escape closes the dialog.
+    w.input_with(mut c, .Key { key: .Escape, mods: ui.Mods {} }, test_draw_chrome, test_on_chrome)
+    assert c.dialog is .None
+    assert !c.has_modal_open()
+}
+
+test "machine release_all_keys clears held keys and joystick state" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), true)
+    m.host_down[30] = true
+    m.host_row[30] = 1
+    m.host_col[30] = 2
+    Machine.rebuild_keys(mut m)
+    m.joy_keys = 0x15
+    Machine.apply_joy_keys(mut m)
+    assert m.keyboard[1 * 8 + 2]
+    assert m.joy1 != 0x1f
+    Machine.release_all_keys(mut m)
+    assert !m.keyboard[1 * 8 + 2]
+    assert !m.host_down[30]
+    assert m.joy_keys == 0
+    assert m.joy1 == 0x1f
+    assert m.joy_port1 == 0x1f
 }

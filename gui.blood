@@ -1,9 +1,17 @@
 namespace bloodC64
 
-// GUI: pkg/ui window painting the VIC framebuffer, keyboard input
-// into the C64 keyboard matrix, tick loop running one frame per
-// frame_ns (derived from the model, as VICE vsync does). Replaces
-// VICE's SDL/GTK frontends (src/arch/sdl, src/arch/gtk3ui).
+// GUI: pkg/ui window painting the VIC framebuffer, VICE-style menubar,
+// in-window dialogs, keyboard focus gate, and tick loop running one
+// frame per frame_ns (derived from the model, as VICE vsync does).
+
+pub const MENUBAR_H: f32 = 28.0
+
+@derive(Eq)
+pub enum GuiDialog {
+    None
+    About
+    AttachPath { path: str }
+}
 
 @derive(Eq)
 pub enum GuiMsg {
@@ -13,6 +21,13 @@ pub enum GuiMsg {
     Paste
     Copy
     Focus
+    ToggleMenu { ix: u64 }
+    CloseMenus
+    OpenAbout
+    OpenAttachPath
+    AttachPathChanged { path: str }
+    CloseDialog
+    Quit
 }
 
 // Cached texture and reusable conversion buffer.
@@ -25,19 +40,27 @@ pub struct GuiScreen {
     pub pace: bool = false
 }
 
-// `draw` receives GuiState by view (read-only), so the machine and
-// its next-frame deadline live behind shared mutexes: `gui_draw`
-// advances the machine itself, which is what keeps the screen
-// updating without waiting for a mouse-focus `.On` event.
+// UI-only chrome state (kept separate so headless tests can drive it directly).
+pub struct GuiChrome {
+    pub open_menu: Option<u64> = .None
+    pub dialog: GuiDialog = .None
+    pub c64_keys_received: u64 = 0
+    pub c64_text_received: u64 = 0
+    pub quit_requested: bool = false
+}
+
+pub fn GuiChrome.has_modal_open(c: GuiChrome) -> bool {
+    c.open_menu is .Some(_) || !(c.dialog is .None)
+}
+
 pub struct GuiState {
     pub machine: std.sync.Shared<std.sync.Mutex<Machine>>
     pub next_frame: std.sync.Shared<std.sync.Mutex<u64>>
     pub frame_ns: u64
     pub host_handle: u64 = 0
-    pub host_keys: bool = false // hostkeys.c saw Wayland key events
-    // Uploaded VIC framebuffer texture. Kept across draws and replaced in place
-    // so a busy playfield is one image, not one triangle pair per color run.
+    pub host_keys: bool = false
     pub screen_image: std.sync.Shared<std.sync.Mutex<GuiScreen>>
+    pub chrome: GuiChrome = GuiChrome {}
 }
 
 pub fn GuiState.new(move machine: Machine) -> GuiState {
@@ -56,12 +79,6 @@ pub fn GuiState.new(move machine: Machine) -> GuiState {
     }
 }
 
-// x64sc default palette, as written by -exitscreenshot.
-// Internal 6569r5 even-line colors (TOBIAS_COLORS), with the
-// default VICIIColorSaturation=1250 and VICIIColorContrast=1250.
-// Blue #2C3DEC and light blue #7385FF match the READY screen
-// captured from x64sc. The previous table used the simplified
-// YUV formulas without VICE's default saturation/contrast.
 pub fn vic_palette(index: u8) -> ui.Color {
     match index {
         0 => ui.Color.srgb(0, 0, 0, 1.0)
@@ -83,8 +100,6 @@ pub fn vic_palette(index: u8) -> ui.Color {
     }
 }
 
-// A paste is BASIC source when its first non-blank character is a
-// digit (a line number). Single keystrokes and RUN etc. are typed.
 priv fn is_basic_paste(text: str) -> bool {
     for c: u32 in text.chars() {
         if c == 32 || c == 10 || c == 13 { continue }
@@ -93,10 +108,6 @@ priv fn is_basic_paste(text: str) -> bool {
     false
 }
 
-// Route text arriving from typing or a paste: numbered (multi-line)
-// BASIC source is tokenized and loaded as a .prg; anything else is
-// typed through the keyboard matrix. Returns true when a .prg was
-// loaded, so the caller can auto-LIST for visual confirmation.
 priv fn handle_pasted_text(s: GuiState, text: str) -> bool {
     std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m =>
         if text.len() > 1 && is_basic_paste(text) {
@@ -121,28 +132,27 @@ extern service HostKeys {
     fn blood_hk_audio_write(p: [u8]) = "blood_hk_audio_write"
 }
 
-// Drain host key press/release events recorded by hostkeys.c.
-// Returns true once the host has delivered key events this way.
-priv fn poll_host_keys(mut m: Machine) -> bool needs { HostKeys } {
+priv fn poll_host_keys(mut m: Machine, discard: bool) -> bool needs { HostKeys } {
     loop {
         let e = HostKeys.blood_hk_next()
         if e == 0 { break }
-        let code = e & 0xff
-        let sym = ((e >> 8) & 0xffffff).to_u32()
-        let base = ((e >> 32) & 0xffffff).to_u32()
-        let pressed = (e >> 63) & 1 == 1
-        let alt = HostKeys.blood_hk_alt() != 0
-        let shift = HostKeys.blood_hk_shift() != 0
-        Machine.host_key_shift(mut m, code, sym, base, pressed, alt, shift)
+        if !discard {
+            let code = e & 0xff
+            let sym = ((e >> 8) & 0xffffff).to_u32()
+            let base = ((e >> 32) & 0xffffff).to_u32()
+            let pressed = (e >> 63) & 1 == 1
+            let alt = HostKeys.blood_hk_alt() != 0
+            let shift = HostKeys.blood_hk_shift() != 0
+            Machine.host_key_shift(mut m, code, sym, base, pressed, alt, shift)
+        }
     }
     HostKeys.blood_hk_seen() != 0
 }
 
-priv fn gui_paint(s: GuiState, mut v: ui.View<GuiMsg>) needs { ui.WindowHost } {
-    std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => gui_paint_locked(s, mut m, mut v) }
+priv fn gui_paint(s: GuiState, mut v: ui.View<GuiMsg>, chrome_h: f32) needs { ui.WindowHost } {
+    std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => gui_paint_locked(s, mut m, mut v, chrome_h) }
 }
 
-// Palette bytes matching vic_palette, for the uploaded RGBA texture.
 priv fn vic_rgb(index: u8) -> (u8, u8, u8) {
     match index {
         0 => (0u8, 0u8, 0u8)
@@ -164,16 +174,12 @@ priv fn vic_rgb(index: u8) -> (u8, u8, u8) {
     }
 }
 
-// Smallest integer enlargement covering the displayed size, capped so large
-// and high-DPI windows do not create unbounded textures. The UI samples images
-// linearly; enlarging first keeps C64 pixel edges sharp.
 priv fn gui_texture_scale(box: f32, native: u64) -> u64 {
     let k: u64 = 1
     while k < 4 && (native * k).to_f32() < box { k = k + 1 }
     k
 }
 
-// Convert indexed VIC pixels to RGBA at an integer multiple of the native size.
 priv fn gui_rgba(frame: [u8], w: u64, h: u64, kx: u64, ky: u64, mut out: Vec<u8>) {
     let pal = Vec.with_capacity<u8>(64 * kx)
     for c in 0..16 {
@@ -205,17 +211,15 @@ priv fn gui_rgba(frame: [u8], w: u64, h: u64, kx: u64, ky: u64, mut out: Vec<u8>
     }
 }
 
-priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>) needs { ui.WindowHost } {
+priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>, chrome_h: f32) needs { ui.WindowHost } {
     let frame = m.vic.frame
     let w = m.model.frame_width
     let h = m.model.screen_lines
     let vw = v.width()
-    let vh = v.height()
+    let vh_all = v.height()
+    let vh = if vh_all > chrome_h { vh_all - chrome_h } else { 1.0 }
     let box_w = if vw < vh * (4.0 / 3.0) { vw } else { vh * (4.0 / 3.0) }
     let box_h = box_w * 0.75
-    // One texture upload instead of two triangles per horizontal color run.
-    // DOH's detailed gameplay background otherwise creates tens of thousands
-    // of triangles on every draw. VICE also presents its framebuffer as a texture.
     if s.host_handle != 0 {
         let kx = gui_texture_scale(box_w, w)
         let ky = gui_texture_scale(box_h, h)
@@ -231,7 +235,8 @@ priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>) ne
             screen.id
         }
         if id != 0 {
-            v.col("screen_fit", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+            let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)) })
+            v.col("screen_fit", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: bg_st }) { mut v =>
                 v.image("vic", ui.Size { w: box_w, h: box_h }, ui.ImageId { raw: id.to_u32() })
             }
             return
@@ -262,8 +267,6 @@ priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>) ne
     v.tris(tris)
 }
 
-// Ctrl+C: the visible screen text (25 rows of screen RAM at $0400,
-// PETSCII -> ASCII, trailing spaces trimmed, blank rows skipped).
 priv fn screen_text(mut m: Machine) -> str {
     let out = Vec.new<u8>()
     for row in 0..25 {
@@ -294,10 +297,6 @@ priv fn petscii_to_ascii(c: u8) -> u8 {
     }
 }
 
-// Stream SID samples to pw-cat through the sid.fifo kept open in
-// hostkeys.c. The write is non-blocking, and audio already queued in
-// the FIFO beyond ~40 ms is dropped there, so sound stays close to
-// the picture instead of lagging behind it.
 priv fn stream_samples(chunk: Vec<i16>) needs { HostKeys } {
     if chunk.len() == 0 { return }
     let raw: Vec<u8> = Vec.new()
@@ -308,13 +307,204 @@ priv fn stream_samples(chunk: Vec<i16>) needs { HostKeys } {
     HostKeys.blood_hk_audio_write(raw.view_of())
 }
 
+pub fn gui_draw_menubar(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(36, 38, 44, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(58, 62, 70, 1.0))
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let item_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 4.0)
+        radius: 4.0
+        color: .Some(ui.Color.srgb(230, 232, 238, 1.0))
+        hover_bg: .Some(ui.Color.srgb(62, 66, 76, 1.0))
+        pressed_bg: .Some(ui.Color.srgb(76, 82, 96, 1.0))
+    })
+    let active_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 4.0)
+        radius: 4.0
+        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        bg: .Some(ui.Color.srgb(56, 98, 178, 1.0))
+        hover_bg: .Some(ui.Color.srgb(64, 108, 192, 1.0))
+    })
+    v.row("menubar", ui.Box { w: .Fill, h: .Fixed { pt: MENUBAR_H }, gap: 2.0, align: .Center, style: bar_st }) { mut v =>
+        let f_st = if c.open_menu is .Some(0u64) { active_st } else { item_st }
+        let h_st = if c.open_menu is .Some(1u64) { active_st } else { item_st }
+        v.button_styled("menu_file", "File", f_st, .ToggleMenu { ix: 0u64 })
+        v.button_styled("menu_help", "Help", h_st, .ToggleMenu { ix: 1u64 })
+    }
+}
+
+priv fn draw_menu_item(mut v: ui.View<GuiMsg>, key: str, label: str, shortcut: str, enabled: bool, move msg: GuiMsg) {
+    let row_st = if enabled {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 5.0)
+            radius: 4.0
+            color: .Some(ui.Color.srgb(232, 234, 240, 1.0))
+            hover_bg: .Some(ui.Color.srgb(56, 98, 178, 1.0))
+            pressed_bg: .Some(ui.Color.srgb(48, 86, 160, 1.0))
+        })
+    } else {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 5.0)
+            radius: 4.0
+            color: .Some(ui.Color.srgb(122, 126, 136, 1.0))
+        })
+    }
+    let sc_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(154, 160, 172, 1.0))
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, style: row_st }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        v.label(label)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        if shortcut.len() > 0 {
+            v.text("sc", shortcut, sc_st)
+        }
+    }
+}
+
+pub fn gui_draw_overlays(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    if c.open_menu is .Some(ix) {
+        let ov_st = v.style(ui.Style { overlay: true, blocks_input: true })
+        v.stack("menu_overlay", ui.Box { w: .Fill, h: .Fill, style: ov_st }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .CloseMenus)
+            let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+            v.col("backdrop", ui.Box { w: .Fill, h: .Fill, style: back_st }) { mut v =>
+                v.on_click(.CloseMenus)
+            }
+            let left_pad: f32 = if ix == 0u64 { 6.0 } else { 52.0 }
+            let pos_st = v.style(ui.Style { pad: ui.Insets { left: left_pad, top: MENUBAR_H + 2.0, right: 0.0, bottom: 0.0 } })
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(ui.Color.srgb(42, 45, 52, 1.0))
+                border_w: 1.0
+                border: .Some(ui.Color.srgb(82, 88, 100, 1.0))
+                radius: 6.0
+                pad: ui.Insets.all(4.0)
+            })
+            v.col("menu_pos", ui.Box { w: .Fill, h: .Fill, style: pos_st }) { mut v =>
+                v.col("menu_panel", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug, gap: 2.0, style: panel_st }) { mut v =>
+                    if ix == 0u64 {
+                        draw_menu_item(mut v, "mi_attach", "Smart attach...", "Alt+A", true, .OpenAttachPath)
+                        draw_menu_item(mut v, "mi_snap", "Load snapshot...", "Alt+L", false, .CloseMenus)
+                        draw_menu_item(mut v, "mi_quit", "Exit emulator", "Alt+Q", true, .Quit)
+                    } else {
+                        draw_menu_item(mut v, "mi_about", "About VICE...", "", true, .OpenAbout)
+                    }
+                }
+            }
+        }
+    }
+    match c.dialog {
+        .None => ()
+        .About => {
+            ui.kit.dialog(mut v, "about_dialog", true, "About bloodC64", .Dark, .CloseDialog) { mut v =>
+                v.label("bloodC64 (VICE 3.11)")
+                v.label("Commodore 64SC Emulator in Blood")
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                    ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .CloseDialog)
+                }
+            }
+        }
+        .AttachPath { path } => {
+            ui.kit.dialog(mut v, "attach_dialog", true, "Smart attach", .Dark, .CloseDialog) { mut v =>
+                v.label("Enter path to .d64, .prg, .t64, .crt, or .zip:")
+                let field_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(26, 28, 34, 1.0))
+                    border_w: 1.0
+                    border: .Some(ui.Color.srgb(90, 96, 110, 1.0))
+                    radius: 4.0
+                    pad: ui.Insets.xy(8.0, 6.0)
+                    color: .Some(ui.Color.srgb(240, 242, 248, 1.0))
+                })
+                v.field("path_field", "File path", path, ui.FieldSpec { style: field_st }, { move next => .AttachPathChanged { path: next } })
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    ui.kit.button(mut v, "cancel", "Close", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .CloseDialog)
+                }
+            }
+        }
+    }
+}
+
+pub fn gui_draw_shell(c: GuiChrome, mut v: ui.View<GuiMsg>, paint_screen: |mut ui.View<GuiMsg>| -> ()) {
+    let modal = c.has_modal_open()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("chrome", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            gui_draw_menubar(c, mut v)
+            v.col("screen", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                paint_screen(mut v)
+                if !modal {
+                    v.on_input { move event =>
+                        match event.kind {
+                            .Text { text } => .Send(.Text { text: text.clone() })
+                            .Key { key: .Char { ch }, .. } if (ch == 118 || ch == 86) && (event.mods.ctrl || event.mods.cmd) => .Send(.Paste)
+                            .Key { key: .Char { ch }, .. } if (ch == 99 || ch == 67) && (event.mods.ctrl || event.mods.cmd) => .Send(.Copy)
+                            .Key { key, .. } => .Send(.Key { key })
+                            .Down { button: .Middle, .. } => .Send(.Paste)
+                            .Move => .Send(.Focus)
+                            .Down { .. } => .Send(.Focus)
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+        }
+        gui_draw_overlays(c, mut v)
+    }
+}
+
+pub fn gui_on_chrome(mut c: GuiChrome, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> (bool, ui.Cmds<GuiMsg>) {
+    let opened_modal = false
+    match msg {
+        .ToggleMenu { ix } => {
+            if c.open_menu is .Some(cur) && cur == ix {
+                c.open_menu = .None
+            } else {
+                c.open_menu = .Some(ix)
+                opened_modal = true
+            }
+        }
+        .CloseMenus => {
+            c.open_menu = .None
+        }
+        .OpenAbout => {
+            c.open_menu = .None
+            c.dialog = .About
+            opened_modal = true
+        }
+        .OpenAttachPath => {
+            c.open_menu = .None
+            c.dialog = .AttachPath { path: "" }
+            opened_modal = true
+            ui.Cmds.focus(mut cmds, ui.key("root").child("attach_dialog").child("center").child("middle").child("panel").child("path_field"))
+        }
+        .AttachPathChanged { path } => {
+            c.dialog = .AttachPath { path }
+        }
+        .CloseDialog => {
+            c.dialog = .None
+        }
+        .Quit => {
+            c.open_menu = .None
+            c.dialog = .None
+            c.quit_requested = true
+            ui.Cmds.quit(mut cmds)
+        }
+        .Text { .. } => {
+            if !c.has_modal_open() { c.c64_text_received = c.c64_text_received + 1 }
+        }
+        .Key { .. } => {
+            if !c.has_modal_open() { c.c64_keys_received = c.c64_keys_received + 1 }
+        }
+        _ => ()
+    }
+    (opened_modal, cmds)
+}
+
 priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Stdio } {
-    // Advance the machine from draw, not from the .Tick chain: the
-    // chain only starts on an .On event (mouse focus), so without
-    // this the screen stays black until the window is clicked.
-    // Timer-driven draws wait for the next emulated frame, as VICE does, so
-    // each one presents a new frame. Input and resize redraws reuse the texture
-    // if no frame is due and do not block the event queue.
     let pace = std.sync.Shared.with_mutex<GuiScreen, bool>(s.screen_image) { mut screen =>
         let p = screen.pace && screen.id != 0
         screen.pace = false
@@ -332,12 +522,6 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, ui.Windo
         }
     }
     let now = std.sys.Clock.wall().ns.to_u64()
-    // Advance one frame per elapsed frame_ns, catching up debt when
-    // draws run slower than frame_ns (20 ms): advancing only one
-    // frame per draw leaves the machine permanently behind
-    // wall-clock on a slow machine, so keys drain 5x slower and
-    // the cursor blinks 2x too slow. Capped to avoid a spiral of
-    // death after a long stall.
     let frames = std.sync.Shared.with_mutex<u64, u64>(s.next_frame) { mut t =>
         if t == 0 { t = now + s.frame_ns; 0 }
         else {
@@ -346,109 +530,115 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, ui.Windo
             n
         }
     }
+    let modal = s.chrome.has_modal_open()
     if frames > 0 {
         std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
-            let _ = poll_host_keys(mut m)
+            let _ = poll_host_keys(mut m, modal)
             for _ in 0..frames {
                 try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
             }
-            let _ = poll_host_keys(mut m)
+            let _ = poll_host_keys(mut m, modal)
             if m.flip_notice_pending {
                 m.flip_notice_pending = false
                 std.sys.Stdio.eprintln(m.flip_notice)
             }
-            // Stream SID samples to pw-cat via a FIFO (same as console mode).
             stream_samples(Machine.take_samples(mut m))
         }
     }
-    v.stack("root", ui.Box {}) { mut v =>
-        v.col("screen", ui.Box { w: .Fill, h: .Fill }, |mut v| { gui_paint(s, mut v) })
-        v.on_input { move event =>
-            match event.kind {
-                .Text { text } => .Send(.Text { text: text.clone() })
-                // Ctrl/Cmd+V (or middle-click on X11) is a paste chord,
-                // not a character: read the system clipboard in `on`.
-                .Key { key: .Char { ch }, .. } if (ch == 118 || ch == 86) && (event.mods.ctrl || event.mods.cmd) => .Send(.Paste)
-                .Key { key: .Char { ch }, .. } if (ch == 99 || ch == 67) && (event.mods.ctrl || event.mods.cmd) => .Send(.Copy)
-                .Key { key, .. } => .Send(.Key { key })
-                .Down { button: .Middle, .. } => .Send(.Paste)
-                .Move => .Send(.Focus)
-                .Down { .. } => .Send(.Focus)
-                _ => .Pass
-            }
-        }
+    gui_draw_shell(s.chrome, mut v) { mut v =>
+        gui_paint(s, mut v, MENUBAR_H)
     }
 }
 
 priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { HostKeys, std.sys.Clock, ui.WindowHost } {
     let is_tick = msg is .Tick
     std.sync.Shared.with_mutex<GuiScreen, ()>(s.screen_image) { mut screen => screen.pace = is_tick }
+    let screen_id = ui.key("root").child("chrome").child("screen")
     match msg {
         .Tick => {
-            // Frames advance in gui_draw. Keep a single Tick chain: input
-            // events must not add timers, which would multiply redraws.
-            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            if !s.chrome.has_modal_open() {
+                ui.Cmds.focus(mut cmds, screen_id)
+            }
             ui.Cmds.after(mut cmds, std.time.Duration { ns: 16000000 }, .Tick)
+            return cmds
         }
         .Text { text } => {
-            let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(mut m) }
-            let single = text.len() <= 4
-            if tracked && single {
-                // typed by the held host key
-            } else if handle_pasted_text(s, text) { queue_list(s) }
-            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            if !s.chrome.has_modal_open() {
+                let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(mut m, false) }
+                let single = text.len() <= 4
+                if tracked && single {
+                    // typed by the held host key
+                } else if handle_pasted_text(s, text) { queue_list(s) }
+                ui.Cmds.focus(mut cmds, screen_id)
+            }
+            return cmds
         }
         .Paste => {
-            if ui.engine.host_clipboard_read(s.host_handle) is .Some(text) && text.len() > 0 {
-                if handle_pasted_text(s, text) { queue_list(s) }
+            if !s.chrome.has_modal_open() {
+                if ui.engine.host_clipboard_read(s.host_handle) is .Some(text) && text.len() > 0 {
+                    if handle_pasted_text(s, text) { queue_list(s) }
+                }
+                ui.Cmds.focus(mut cmds, screen_id)
             }
-            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            return cmds
         }
         .Copy => {
-            let text = std.sync.Shared.with_mutex<Machine, str>(s.machine) { mut m => screen_text(mut m) }
-            let _ = ui.engine.host_clipboard_write(s.host_handle, text)
-            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            if !s.chrome.has_modal_open() {
+                let text = std.sync.Shared.with_mutex<Machine, str>(s.machine) { mut m => screen_text(mut m) }
+                let _ = ui.engine.host_clipboard_write(s.host_handle, text)
+                ui.Cmds.focus(mut cmds, screen_id)
+            }
+            return cmds
         }
         .Key { key } => {
-            // When hostkeys.c tracks press/release, named keys are held
-            // in the matrix. Queuing them again would type them twice, and
-            // the queue can run ahead of held keys still waiting out the
-            // minimum hold, inserting Space or Return in the middle of a word.
-            let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(mut m) }
-            if !tracked {
-            match key {
-                .Enter => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\n") }
-                .Space => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, " ") }
-                .Backspace => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\x08") }
-                .Delete => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\x7f") }
-                .Tab => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\t") }
-                .Escape => {
-                    let (row, col) = KeyMap.map_runstop()
-                    std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
-                        for _ in 0..5 { m.queue.push((row * 8 + col, true)) }
-                        m.queue.push((row * 8 + col, false))
+            if !s.chrome.has_modal_open() {
+                let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(mut m, false) }
+                if !tracked {
+                    match key {
+                        .Enter => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\n") }
+                        .Space => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, " ") }
+                        .Backspace => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\x08") }
+                        .Delete => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\x7f") }
+                        .Tab => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\t") }
+                        .Escape => {
+                            let (row, col) = KeyMap.map_runstop()
+                            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+                                for _ in 0..5 { m.queue.push((row * 8 + col, true)) }
+                                m.queue.push((row * 8 + col, false))
+                            }
+                        }
+                        _ => ()
                     }
                 }
-                _ => ()
+                ui.Cmds.focus(mut cmds, screen_id)
             }
-            }
-            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            return cmds
         }
         .Focus => {
-            ui.Cmds.focus(mut cmds, ui.key("root").child("screen"))
+            if !s.chrome.has_modal_open() {
+                ui.Cmds.focus(mut cmds, screen_id)
+            }
+            return cmds
         }
+        _ => ()
     }
-    cmds
+    let (opened_modal, next_cmds) = gui_on_chrome(mut s.chrome, move msg, move cmds)
+    if opened_modal {
+        std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+            let _ = poll_host_keys(mut m, true)
+            Machine.release_all_keys(mut m)
+        }
+    } else if !s.chrome.has_modal_open() {
+        ui.Cmds.focus(mut next_cmds, screen_id)
+    }
+    next_cmds
 }
 
-
 pub fn gui_main(move machine: Machine) -> u8 needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc, std.sys.Stdio } fails { std.NotFound, std.sys.IoError } {
-    // Stream SID samples to pw-cat via a FIFO (same as console mode).
     let cmd: std.sys.Command = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --latency 20ms --rate 48000 --channels 1 --format s16 --raw -p sid.fifo >/dev/null 2>&1 &")
     let _ = std.sys.Process.run_status(cmd)?
-    // Hold the FIFO open before pw-cat starts reading, so it never sees EOF.
     HostKeys.blood_hk_audio_write([])
     let state = GuiState.new(machine)
     for _ in 0..20 {
@@ -456,15 +646,10 @@ pub fn gui_main(move machine: Machine) -> u8 needs { HostKeys, ui.WindowHost, st
             try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
         }
     }
-    // These frames run before the window opens and before any audio is
-    // played. Keeping their samples would queue ~400 ms in the pw-cat
-    // FIFO for the whole session, delaying every sound effect.
     std.sync.Shared.with_mutex<Machine, ()>(state.machine) { mut m =>
         let _ = Machine.take_samples(mut m)
     }
-    // Open the window by hand (not `ui.app.run`) so `on` can read the
-    // system clipboard via `sh.host_handle()`.
-    let sh = ui.Window.open(640.0, 480.0, "bloodC64", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    let sh = ui.Window.open(800.0, 620.0, "bloodC64", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
         std.sync.Shared.release_mutex(move state.machine)
         std.sync.Shared.release_mutex(move state.next_frame)
@@ -473,16 +658,8 @@ pub fn gui_main(move machine: Machine) -> u8 needs { HostKeys, ui.WindowHost, st
     }
     defer sh.close()
     state.host_handle = ui.Window.host_handle(sh)
-    let scene = ui.Scene.new<GuiMsg>(640.0, 480.0)
-    // RunDriver loop by hand (as `ui.Window.run_with` does): the
-    // state holds linear `Shared` handles, so `run_with`/`run_app`
-    // (which require `Discard` on the state) cannot take it.
+    let scene = ui.Scene.new<GuiMsg>(800.0, 620.0)
     let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
-    // Seed the .Tick chain: `gui_on` re-pushes `Cmds.after` on every
-    // .Tick, but the first one must come from somewhere, or the
-    // driver blocks in poll_window until a mouse-focus event.
-    // `later` timers are in scene time (`w.now_ns`, 0 until the
-    // first host EV_TICK rebases them), not wall-clock time.
     scene.later.push(ui.engine.Later<GuiMsg> { due_ns: 16000000, msg: .Tick })
     let done = false
     defer { if !done { drv.abort(mut scene) } }
