@@ -316,6 +316,17 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         for ec in extra_configs {
             let _ = try { Resources.load_file(mut res, ec)? } catch { std.sys.IoError { .. } => false }
         }
+        // ROM lookup: next to the executable, then cwd, then XDG data dir.
+        let rom_base = fc_resolve_roms(mut res)
+        if rom_base.len() == 0 {
+            let k_ok = try { std.sys.Fs.exists(res.kernal_name)? } catch { _ => false }
+            let b_ok = try { std.sys.Fs.exists(res.basic_name)? } catch { _ => false }
+            let c_ok = try { std.sys.Fs.exists(res.chargen_name)? } catch { _ => false }
+            if !(k_ok && b_ok && c_ok) {
+                std.sys.Stdio.eprintln(fc_rom_missing_message())
+                return 1
+            }
+        }
         if args.len() == 0 {
             let m = Machine.new(model_for(res.video_standard), load_if_exists(res.basic_name)?, load_if_exists(res.kernal_name)?, load_if_exists(res.chargen_name)?, res.sid_model != 0)
             m.joy_active_port = Resources.joy_active_port(res)

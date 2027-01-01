@@ -194,6 +194,9 @@ uint32_t blood_hk_alt(void) {
 #define HK_AUDIO_TARGET_BYTES (48000 * 2 * 40 / 1000)
 
 #include <stdio.h>
+#include <dirent.h>
+#include <errno.h>
+#include <signal.h>
 #include <sys/stat.h>
 
 static int hk_audio_fd = -1;
@@ -206,12 +209,33 @@ static void hk_audio_remove(void) {
     if (hk_audio_path[0]) unlink(hk_audio_path);
 }
 
+
+// Remove bloodC64-<pid>.fifo files left behind by processes that died
+// without running atexit (killed, crashed).
+static void hk_audio_cleanup_stale(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        int pid = 0;
+        char tail = 0;
+        if (sscanf(e->d_name, "bloodC64-%d.fifo%c", &pid, &tail) != 1 || pid <= 0) continue;
+        if (pid == (int)getpid()) continue;
+        if (kill((pid_t)pid, 0) == 0 || errno == EPERM) continue;
+        char path[600];
+        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        unlink(path);
+    }
+    closedir(d);
+}
+
 // mode: 0 = GUI (pw-cat --latency 20ms), otherwise console defaults.
 void blood_hk_audio_start(uint32_t mode) {
     if (hk_audio_path[0]) return;
     const char *dir = getenv("XDG_RUNTIME_DIR");
     struct stat st;
     if (!dir || !dir[0] || stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) dir = "/tmp";
+    hk_audio_cleanup_stale(dir);
     snprintf(hk_audio_path, sizeof hk_audio_path, "%s/bloodC64-%d.fifo", dir, (int)getpid());
     unlink(hk_audio_path);
     if (mkfifo(hk_audio_path, 0600) != 0) { hk_audio_path[0] = 0; return; }
