@@ -1,5 +1,25 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-01: GUI texture presentation, DOH smoothness)
+
+`blood check` ok, **126/126 tests** (replay hashes unchanged). Pushed as
+`a171393`.
+
+- **GUI** (`gui.blood`): the VIC frame was drawn as two triangles per
+  same-color run; DOH's busy playfield made that tens of thousands of
+  triangles and the window presented only ~12-37 times/s. Now one cached
+  texture (`ui.WindowHost.image`) uploaded once per new emulated frame or
+  scale change, integer-scaled up to 4x (nearest neighbour, sharp), like
+  VICE's framebuffer texture. A single frame timer replaces the extra
+  timer each input event added.
+- DOH gameplay in omabox: ~50 presents/s, median 19.8 ms, max 28.6 ms;
+  CPU ~40% (was 76-99%). Sprite logs confirmed emulation already matched
+  VICE (ball moves every frame). Jeff confirmed smooth on his desktop.
+- Tests: 2 new GUI tests (`gui_tests.blood`).
+- Open: DOH sound effects lag the graphics (audio latency); some omabox
+  DOH runs froze on old and new builds (Shift right after start, after
+  losing a life), not investigated.
+
 ## Current status (2027-01-01: SID filter summer fix, DOH intro audio)
 
 `blood check` ok, **124/124 tests** (replay hashes unchanged). Pushed as
