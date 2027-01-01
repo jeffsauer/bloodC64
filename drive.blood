@@ -19,6 +19,7 @@ pub struct Drive1541 {
     pub via2: Via
     pub disk: GcrDisk
     pub cycles: u64
+    pub stop_cycles: u64
     pub last_c64_cycles: u64
     pub sync_accum: u64
     pub sync_factor: u64
@@ -56,6 +57,7 @@ pub fn Drive1541.new(cpu_freq: u64) -> Drive1541 {
         via2: Via.new(),
         disk: GcrDisk.empty(),
         cycles: 0,
+        stop_cycles: 0,
         last_c64_cycles: 0,
         sync_accum: 0,
         sync_factor: factor,
@@ -102,6 +104,7 @@ pub fn Drive1541.reset(mut d: Drive1541, c64_cycles: u64) {
     Via.reset(mut d.via1)
     Via.reset(mut d.via2)
     d.cycles = 0
+    d.stop_cycles = 0
     d.last_c64_cycles = c64_cycles
     d.sync_accum = 0
     d.half_track = 36
@@ -375,16 +378,20 @@ pub fn Drive1541.step_one(mut m: Machine) -> u64 {
 
 // Catch the 1541 up to the C64's current cycle count using fixed-point 16.16
 // sync_factor (VICE drivesync.c: 1.000000 MHz drive vs PAL 985248 Hz C64).
-pub fn Drive1541.catch_up(mut m: Machine) {
+pub fn Drive1541.catch_up_at(mut m: Machine, c64_clk: u64) {
     if !m.drive1541.enabled { return }
-    if m.cycles <= m.drive1541.last_c64_cycles { return }
-    let dt = m.cycles - m.drive1541.last_c64_cycles
-    m.drive1541.last_c64_cycles = m.cycles
+    if c64_clk <= m.drive1541.last_c64_cycles { return }
+    let dt = c64_clk - m.drive1541.last_c64_cycles
+    m.drive1541.last_c64_cycles = c64_clk
     let acc = m.drive1541.sync_accum + dt * m.drive1541.sync_factor
     let target_delta = acc >> 16
     m.drive1541.sync_accum = acc & 0xffff
-    let target = m.drive1541.cycles + target_delta
-    while m.drive1541.cycles < target {
+    m.drive1541.stop_cycles = m.drive1541.stop_cycles + target_delta
+    while m.drive1541.cycles < m.drive1541.stop_cycles {
         let _ = Drive1541.step_one(mut m)
     }
+}
+
+pub fn Drive1541.catch_up(mut m: Machine) {
+    Drive1541.catch_up_at(mut m, m.cycles)
 }

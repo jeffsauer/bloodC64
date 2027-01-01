@@ -212,3 +212,27 @@ test "1541 integration load directory into c64 ram" {
         assert found_tetris
     }
 }
+
+test "1541 catch_up_at preserves phase across frequent single-cycle syncs" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.filled<u8>(4096, 0), false)
+    // Minimal 16KB 1541 ROM: JMP $C000 (3 cycles) at $C000, reset vector -> $C000.
+    let rom = Vec.filled<u8>(16384, 0xea)
+    rom[0] = 0x4c
+    rom[1] = 0x00
+    rom[2] = 0xc0
+    rom[0x3ffc] = 0x00
+    rom[0x3ffd] = 0xc0
+    Machine.enable_drive1541(mut m, rom)
+    assert m.drive1541.enabled
+    assert m.drive1541.cycles == 0 && m.drive1541.stop_cycles == 0
+
+    // Advance C64 clock 1 cycle at a time for 100 PAL cycles.
+    // With persistent stop_cycles, 3-cycle JMP overshoots must not compound.
+    for i in 1..101 {
+        Drive1541.catch_up_at(mut m, i)
+    }
+    // 100 PAL cycles * (1000000 / 985248) = 101.497 -> stop_cycles == 101,
+    // and drive cycles is at most one 3-cycle instruction past stop_cycles.
+    assert m.drive1541.stop_cycles == 101
+    assert m.drive1541.cycles >= 101 && m.drive1541.cycles <= 103
+}

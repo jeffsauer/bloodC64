@@ -475,3 +475,46 @@ test "lightpen latch ($D013/$D014) and IRQ once per frame" {
     assert Vic.read(mut m.vic, 0xd014) == 50
     assert (Vic.read(mut m.vic, 0xd019) & 0x88) == 0x88
 }
+
+test "badline BA stalls STX abs at cycle 9 before write, not at cycle 8" {
+    let m = vic_fresh()
+    let cpl = m.vic.model.cycles_per_line
+
+    // Place STX $0200 (8E 00 02) at $1000 and $1003.
+    m.ram[0x1000] = 0x8e
+    m.ram[0x1001] = 0x00
+    m.ram[0x1002] = 0x02
+    m.ram[0x1003] = 0x8e
+    m.ram[0x1004] = 0x00
+    m.ram[0x1005] = 0x02
+    m.cpu.x = 0x5a
+
+    // PAL badline y=51 (yscroll=3): at 0-based raster_cycle=8 (PAL cycle 9),
+    // the 3 read cycles are cycles 8,9,10 (BA high) and cycle 11 (PAL cycle 12)
+    // is the write, which is not stalled by BA -> completes in 4 cycles.
+    Vic.tick(mut m, 51 * cpl + 8)
+    assert m.vic.raster_y == 51 && m.vic.raster_cycle == 8
+    assert !m.vic.ba_low
+    m.cpu.pc = 0x1000
+    m.ram[0x0200] = 0x00
+    let c0 = m.cycles
+    let dt0 = Machine.step(mut m)?
+    assert dt0 == 4 && m.cycles - c0 == 4
+    assert m.ram[0x0200] == 0x5a
+
+    // Next PAL badline y=59: at 0-based raster_cycle=9 (PAL cycle 10),
+    // the 3rd bus cycle (operand high-byte read) lands on raster_cycle=11
+    // (PAL cycle 12, where BA is low) and stalls 43 cycles BEFORE the write,
+    // matching VICE viciisc (total 47 cycles).
+    let rem = (59 * cpl + 9) - (m.vic.raster_y * cpl + m.vic.raster_cycle)
+    Vic.tick(mut m, rem)
+    assert m.vic.raster_y == 59 && m.vic.raster_cycle == 9
+    assert !m.vic.ba_low
+    m.cpu.pc = 0x1003
+    m.ram[0x0200] = 0x00
+    let c1 = m.cycles
+    let dt1 = Machine.step(mut m)?
+    assert dt1 == 47 && m.cycles - c1 == 47
+    assert m.ram[0x0200] == 0x5a
+    assert m.vic.raster_y == 59 && m.vic.raster_cycle == 56
+}

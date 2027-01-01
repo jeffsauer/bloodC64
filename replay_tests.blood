@@ -73,7 +73,7 @@ priv fn replay(path: str, frames: u64) -> u64 needs { std.sys.Fs } fails { std.s
 test "replay MusicIrq" {
     provide { std.sys.Host } {
         let h = replay("testdata/MusicIrq.prg", 400)?
-        assert h == 705079403043281056
+        assert h == 4949281614686794738
     }
 }
 test "replay Scroll" {
@@ -85,7 +85,7 @@ test "replay Scroll" {
 test "replay SimpleSplits" {
     provide { std.sys.Host } {
         let h = replay("testdata/SimpleSplits.prg", 400)?
-        assert h == 10966180431366624442
+        assert h == 9838786191819491024
     }
 }
 test "replay SineAndGraphics" {
@@ -115,6 +115,6 @@ test "replay Message" {
 test "replay SID_Player" {
     provide { std.sys.Host } {
         let h = replay("testdata/SID_Player.prg", 400)?
-        assert h == 11151470181322953794
+        assert h == 4459769853119489418
     }
 }

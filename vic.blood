@@ -764,16 +764,49 @@ priv fn step_cycle(mut m: Machine) {
         }
     }
 
-    // 9. BA signal computation (badline cycles 12..54 + sprite DMA 5-cycle windows).
-    let ba = m.vic.bad_line && cyc >= 12 && cyc <= 54
-    if !ba && m.vic.sprite_dma != 0 {
-        for s in 0..8 {
-            if ((m.vic.sprite_dma.to_u64() >> s) & 1) != 0 {
-                let ba_start = ((spr0_cyc - 1 + s * 2 + cpl - 3) % cpl) + 1
-                let dist = (cyc + cpl - ba_start) % cpl
-                if dist < 5 {
-                    ba = true
-                    break
+    // 9. Advance raster cycle and raster line.
+    m.vic.raster_cycle = m.vic.raster_cycle + 1
+    if m.vic.raster_cycle >= cpl {
+        m.vic.raster_cycle = 0
+        m.vic.raster_y = m.vic.raster_y + 1
+        if m.vic.raster_y >= m.vic.model.screen_lines {
+            m.vic.raster_y = 0
+        }
+    }
+
+    // 10. BA signal for the upcoming cycle (m.vic.raster_y, m.vic.raster_cycle),
+    // matching VICE viciisc where vicii_cycle() advances raster_cycle and computes
+    // ba_low before the CPU executes that cycle's memory access.
+    let next_y = m.vic.raster_y
+    let next_cyc = m.vic.raster_cycle + 1
+    let next_bad_line = if next_cyc == 1 {
+        false
+    } else if m.vic.allow_bad_lines && next_y >= m.vic.model.first_dma_line && next_y <= m.vic.model.last_dma_line {
+        (next_y & 7) == (m.vic.regs[0x11] & 7).to_u64()
+    } else {
+        m.vic.bad_line
+    }
+    let ba = next_bad_line && next_cyc >= 12 && next_cyc <= 54
+    if !ba {
+        let dma_mask: u64 = m.vic.sprite_dma.to_u64()
+        if next_cyc == cpl - 8 || next_cyc == cpl - 7 {
+            let en = m.vic.regs[0x15].to_u64()
+            let y8 = (next_y & 0xff).to_u8()
+            for s in 0..8 {
+                if ((en >> s) & 1) != 0 && m.vic.regs[s * 2 + 1] == y8 {
+                    dma_mask = dma_mask | (1 << s)
+                }
+            }
+        }
+        if dma_mask != 0 {
+            for s in 0..8 {
+                if ((dma_mask >> s) & 1) != 0 {
+                    let ba_start = ((spr0_cyc - 1 + s * 2 + cpl - 3) % cpl) + 1
+                    let dist = (next_cyc + cpl - ba_start) % cpl
+                    if dist < 5 {
+                        ba = true
+                        break
+                    }
                 }
             }
         }
@@ -783,16 +816,6 @@ priv fn step_cycle(mut m: Machine) {
         m.vic.ba_low_cycles = m.vic.ba_low_cycles + 1
     } else {
         m.vic.ba_low_cycles = 0
-    }
-
-    // 10. Advance raster cycle and raster line.
-    m.vic.raster_cycle = m.vic.raster_cycle + 1
-    if m.vic.raster_cycle >= cpl {
-        m.vic.raster_cycle = 0
-        m.vic.raster_y = m.vic.raster_y + 1
-        if m.vic.raster_y >= m.vic.model.screen_lines {
-            m.vic.raster_y = 0
-        }
     }
 }
 

@@ -304,7 +304,7 @@ priv fn io_write(mut m: Machine, addr: u16, v: u8) {
             else {
                 let r = addr & 0x0f
                 if (r == 0 || r == 2) && m.drive1541.enabled {
-                    Drive1541.catch_up(mut m)
+                    Drive1541.catch_up_at(mut m, m.cycles + 1)
                     Cia.write(mut m.cia2, addr, v)
                     Drive1541.iec_from_cia2(mut m.drive1541, m.cia2)
                 } else {
