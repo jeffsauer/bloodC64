@@ -1,5 +1,21 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2026-12-31, night: CIA ICR read fix, Arkanoid)
+
+`blood check` ok, **111/111 tests** (replay hashes unchanged). Pushed as
+`bf2d4a4`.
+
+- **CIA ICR read** (`bf2d4a4`): `$DC0D`/`$DD0D` returned
+  `irq_pending | irq_mask`; now returns `irq_pending & $1F` plus bit 7 when
+  `irq_pending & irq_mask & $1F` is nonzero, then clears (VICE `ciacore.c`).
+  Regression test in `cia_tod_sid_tests.blood`.
+- Symptom: `ARKANOI1.T64` autostart, space, Esc, N, Return, N went to a
+  black screen. The CIA2 NMI handler at `$F903` tests `$DD0D & $08` (SDR);
+  the mask bit made a Timer B NMI look like SDR, so it ran CLRSCR with
+  `$0288=0`, overwrote `$0314` and jammed.
+- Rechecked in omabox: Arkanoid title, menu and story match x64sc; tetris.prg
+  and TETRIS1.D64 autostart fine.
+
 ## Current status (2026-12-31, evening: 1541 drive, cartridges)
 
 `blood check` ok, **110/110 tests** (8 replay hashes unchanged). Pushed as
