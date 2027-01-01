@@ -1,0 +1,602 @@
+namespace bloodC64
+
+// Phase 3: VICE-style file chooser model (directory listing, filters,
+// image content previews, ROM lookup). Pure logic, headless-testable.
+
+@derive(Copy, Eq)
+pub enum ChooserPurpose {
+    Smart
+    Disk8
+    Cart
+    LoadSettings
+    LoadExtra
+    SaveSettings
+}
+
+@derive(Eq)
+pub struct DirItem {
+    pub name: str
+    pub is_dir: bool
+}
+
+pub struct PreviewLine {
+    pub text: str
+    // Index of the selectable program entry this line shows, or -1.
+    pub entry: i64 = -1
+}
+
+pub struct Preview {
+    pub lines: Vec<PreviewLine>
+    // Program names in directory order (index + 1 = VICE autostart number).
+    pub names: Vec<str>
+    pub kind: str = ""
+}
+
+pub fn fc_ustr(v: u64) -> str {
+    let o = ""
+    std.text.push_u64(mut o, v)
+    o
+}
+
+pub fn fc_ext(name: str) -> str {
+    let l = std.text.lower(name)
+    let dot: i64 = -1
+    for i in 0..l.len() {
+        if l.byte(i) == 46 { dot = i.to_i64() }
+    }
+    if dot < 0 { return "" }
+    l[(dot.to_u64() + 1)..l.len()].clone()
+}
+
+pub fn fc_join(dir: str, name: str) -> str {
+    if name.starts_with("/") { return name.clone() }
+    if dir.len() == 0 { return name.clone() }
+    if dir.ends_with("/") { return "${dir}${name}" }
+    "${dir}/${name}"
+}
+
+pub fn fc_parent(dir: str) -> str {
+    let d = dir.clone()
+    while d.len() > 1 && d.ends_with("/") { d = d[0..d.len() - 1].clone() }
+    if d == "/" || d.len() == 0 { return "/" }
+    let slash: i64 = -1
+    for i in 0..d.len() {
+        if d.byte(i) == 47 { slash = i.to_i64() }
+    }
+    if slash < 0 { return d }
+    if slash == 0 { return "/" }
+    d[0..slash.to_u64()].clone()
+}
+
+pub fn fc_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return false }
+    st.kind is .Dir
+}
+
+pub fn fc_home() -> str needs { std.sys.Env } {
+    try { std.os.env("HOME")? } catch { std.NotFound { .. } => "/" }
+}
+
+pub fn fc_list_raw(dir: str) -> Vec<DirItem> needs { std.sys.Fs } {
+    let out = Vec.new<DirItem>()
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    for e in entries {
+        let is_dir = if e.kind is .Dir { true } else if e.kind is .Symlink { fc_is_dir(fc_join(dir, e.name)) } else { false }
+        out.push(DirItem { name: e.name.clone(), is_dir })
+    }
+    out
+}
+
+// VICE GTK file filters, per dialog.
+pub fn fc_filter_labels(p: ChooserPurpose) -> Vec<str> {
+    let v = Vec.new<str>()
+    match p {
+        .Disk8 => { v.push("Disk images"); v.push("Compressed files"); v.push("All files") }
+        .Cart => { v.push("CRT images"); v.push("Raw images"); v.push("All files") }
+        .LoadSettings | .LoadExtra | .SaveSettings => { v.push("VICE resource files"); v.push("All files") }
+        .Smart => {
+            v.push("All files")
+            v.push("Disk images")
+            v.push("Tape images")
+            v.push("Cartridge images")
+            v.push("Program files")
+            v.push("Snapshot files")
+            v.push("Archives files")
+            v.push("Compressed files")
+        }
+    }
+    v
+}
+
+fn ext_in(e: str, list: str) -> bool {
+    for x in std.text.split(list, " ") {
+        if x == e { return true }
+    }
+    false
+}
+
+fn is_pxx(e: str) -> bool {
+    e.len() == 3 && e.byte(0) == 112 && e.byte(1) >= 48 && e.byte(1) <= 57 && e.byte(2) >= 48 && e.byte(2) <= 57
+}
+
+fn is_disk(e: str) -> bool { ext_in(e, "d64 d67 d71 d80 d81 d82 d1m d2m d4m g64 g71 g41 p64 x64 d6z d7z d8z g6z g4z dhd m3u") }
+fn is_tape(e: str) -> bool { ext_in(e, "t64 tap") }
+fn is_cart(e: str) -> bool { ext_in(e, "crt") }
+fn is_prog(e: str) -> bool { e == "prg" || is_pxx(e) }
+fn is_snap(e: str) -> bool { ext_in(e, "vsf") }
+fn is_arch(e: str) -> bool { ext_in(e, "zip") }
+fn is_comp(e: str) -> bool { ext_in(e, "gz z zip") }
+
+pub fn fc_match(p: ChooserPurpose, filter: u64, name: str) -> bool {
+    let e = fc_ext(name)
+    let label = fc_filter_labels(p)
+    if filter >= label.len() { return true }
+    match label[filter] {
+        "All files" => true
+        "Disk images" => is_disk(e)
+        "Tape images" => is_tape(e)
+        "Cartridge images" | "CRT images" => is_cart(e)
+        "Raw images" => ext_in(e, "bin rom")
+        "Program files" => is_prog(e)
+        "Snapshot files" => is_snap(e)
+        "Archives files" => is_arch(e)
+        "Compressed files" => is_comp(e)
+        _ => true
+    }
+}
+
+// Sorted listing: directories first, then files, case-insensitive by name.
+pub fn fc_listing(dir: str, p: ChooserPurpose, filter: u64, show_hidden: bool) -> Vec<DirItem> needs { std.sys.Fs } {
+    let raw = fc_list_raw(dir)
+    let dirs = Vec.new<DirItem>()
+    let files = Vec.new<DirItem>()
+    for it in raw {
+        if !show_hidden && it.name.starts_with(".") { continue }
+        if it.is_dir { dirs.push(it.clone()) }
+        else if fc_match(p, filter, it.name) { files.push(it.clone()) }
+    }
+    dirs.sort_by { (a: DirItem, b: DirItem) -> std.Ordering => std.text.lower(a.name).cmp(std.text.lower(b.name)) }
+    files.sort_by { (a: DirItem, b: DirItem) -> std.Ordering => std.text.lower(a.name).cmp(std.text.lower(b.name)) }
+    for f in files { dirs.push(f.clone()) }
+    dirs
+}
+
+fn petscii_name(sec: [u8], at: u64, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..n {
+        if at + i >= sec.len() { break }
+        let c = sec[at + i]
+        if c == 0xa0 { break }
+        if c >= 0x61 && c <= 0x7a { b.push_byte(c - 32) }
+        else if c >= 0x20 && c < 0x7f { b.push_byte(c) }
+        else { b.push_byte(0x20) }
+    }
+    std.text.trim_end(b.to_str() ?? "")
+}
+
+fn pad_left(s: str, w: u64) -> str {
+    let o = s.clone()
+    while o.len() < w { o = " ${o}" }
+    o
+}
+
+fn pad_right(s: str, w: u64) -> str {
+    let o = s.clone()
+    while o.len() < w { o.push(" ") }
+    o
+}
+
+fn dtype(t: u8) -> str {
+    let base = match t & 7 {
+        0 => "DEL"
+        1 => "SEQ"
+        2 => "PRG"
+        3 => "USR"
+        4 => "REL"
+        5 => "CBM"
+        _ => "???"
+    }
+    let o = base.clone()
+    if (t & 0x40) != 0 { o.push("<") }
+    if (t & 0x80) == 0 { o.push("*") }
+    o
+}
+
+fn d64_sector(data: [u8], track: u64, sector: u64) -> Vec<u8> {
+    let off = d64_sector_index(track, sector) * 256
+    let out = Vec.new<u8>()
+    if off + 256 > data.len() { return out }
+    for i in 0..256 { out.push(data[off + i]) }
+    out
+}
+
+// C64-style directory of a .d64 image (1541 format).
+pub fn fc_preview_d64(data: [u8]) -> Preview {
+    let lines = Vec.new<PreviewLine>()
+    let names = Vec.new<str>()
+    if data.len() < 174848 {
+        lines.push(PreviewLine { text: "(not a valid D64 image)" })
+        return Preview { lines, names, kind: "d64" }
+    }
+    let bam = d64_sector(data, 18, 0)
+    let dname = petscii_name(bam, 0x90, 16)
+    let id = petscii_name(bam, 0xa2, 5)
+    lines.push(PreviewLine { text: "0 \"${pad_right(dname, 16)}\" ${id}" })
+    let cur_track = bam[0].to_u64()
+    let cur_sector = bam[1].to_u64()
+    let guard: u64 = 0
+    while cur_track == 18 && guard < 20 {
+        guard = guard + 1
+        let sec = d64_sector(data, 18, cur_sector)
+        if sec.len() < 256 { break }
+        for i in 0..8 {
+            let base = i * 32
+            let t = sec[base + 2]
+            if t == 0 { continue }
+            let nm = petscii_name(sec, base + 5, 16)
+            let blocks = sec[base + 30].to_u64() | (sec[base + 31].to_u64() << 8)
+            let ix = names.len()
+            names.push(nm.clone())
+            lines.push(PreviewLine { text: "${pad_left(fc_ustr(blocks), 4)}  \"${nm}\" ${dtype(t)}", entry: ix.to_i64() })
+        }
+        let nt = sec[0].to_u64()
+        let ns = sec[1].to_u64()
+        if nt != 18 { break }
+        if ns == cur_sector { break }
+        cur_sector = ns
+    }
+    let free: u64 = 0
+    for t in 1..36 {
+        if t == 18 { continue }
+        free = free + bam[4 + (t - 1) * 4].to_u64()
+    }
+    lines.push(PreviewLine { text: "${fc_ustr(free)} BLOCKS FREE." })
+    Preview { lines, names, kind: "d64" }
+}
+
+fn le16(d: [u8], at: u64) -> u64 { d[at].to_u64() | (d[at + 1].to_u64() << 8) }
+
+pub fn fc_preview_t64(data: [u8]) -> Preview {
+    let lines = Vec.new<PreviewLine>()
+    let names = Vec.new<str>()
+    if data.len() < 64 {
+        lines.push(PreviewLine { text: "(not a valid T64 image)" })
+        return Preview { lines, names, kind: "t64" }
+    }
+    let used = le16(data, 0x24)
+    let tname = petscii_name(data, 0x28, 24)
+    lines.push(PreviewLine { text: "T64: ${tname}" })
+    for i in 0..used {
+        let base = 64 + i * 32
+        if base + 32 > data.len() { break }
+        if data[base] == 0 { continue }
+        let nm = petscii_name(data, base + 16, 16)
+        let e = le16(data, base + 4)
+        let s = le16(data, base + 2)
+        let size = if e > s { e - s } else { 0 }
+        let ix = names.len()
+        names.push(nm.clone())
+        lines.push(PreviewLine { text: "${pad_left(fc_ustr(size), 6)}  \"${nm}\" PRG", entry: ix.to_i64() })
+    }
+    Preview { lines, names, kind: "t64" }
+}
+
+pub fn fc_preview_crt(data: [u8]) -> Preview {
+    let lines = Vec.new<PreviewLine>()
+    let names = Vec.new<str>()
+    let parsed = try { Option.Some(crt_parse(data)?) } catch { _ => .None }
+    if parsed is .None {
+        lines.push(PreviewLine { text: "(not a valid CRT image)" })
+        return Preview { lines, names, kind: "crt" }
+    }
+    if parsed is .Some(img) {
+        lines.push(PreviewLine { text: "CRT cartridge" })
+        lines.push(PreviewLine { text: "Name: ${img.header.name}" })
+        lines.push(PreviewLine { text: "Hardware type: ${fc_ustr(img.header.hw_type.to_u64())}" })
+        lines.push(PreviewLine { text: "EXROM: ${fc_ustr(img.header.exrom.to_u64())}  GAME: ${fc_ustr(img.header.game.to_u64())}" })
+        lines.push(PreviewLine { text: "CHIP packets: ${fc_ustr(img.chips.len())}" })
+    }
+    Preview { lines, names, kind: "crt" }
+}
+
+pub fn fc_preview_zip(data: [u8]) -> Preview {
+    let lines = Vec.new<PreviewLine>()
+    let names = Vec.new<str>()
+    let listed = try { Option.Some(zip_entries(data)?) } catch { _ => .None }
+    if listed is .None {
+        lines.push(PreviewLine { text: "(not a valid zip archive)" })
+        return Preview { lines, names, kind: "zip" }
+    }
+    if listed is .Some(entries) {
+        lines.push(PreviewLine { text: "ZIP archive: ${fc_ustr(entries.len())} entries" })
+        for e in entries {
+            if e.name.ends_with("/") { continue }
+            lines.push(PreviewLine { text: "${pad_left(fc_ustr(e.uncomp_size), 8)}  ${e.name}" })
+        }
+    }
+    let picked = try { Option.Some(zip_pick_image(data)?) } catch { _ => .None }
+    if picked is .Some(im) {
+        let inner = std.text.lower(im.name)
+        lines.push(PreviewLine { text: "" })
+        lines.push(PreviewLine { text: "Contents of ${im.name}:" })
+        let sub = if inner.ends_with(".d64") { fc_preview_d64(im.data) }
+            else if inner.ends_with(".t64") { fc_preview_t64(im.data) }
+            else if inner.ends_with(".crt") { fc_preview_crt(im.data) }
+            else { Preview { lines: Vec.new(), names: Vec.new(), kind: "" } }
+        for l in sub.lines { lines.push(l.clone()) }
+        for n in sub.names { names.push(n.clone()) }
+        return Preview { lines, names, kind: if sub.kind.len() > 0 { "zip/${sub.kind}" } else { "zip" } }
+    }
+    Preview { lines, names, kind: "zip" }
+}
+
+fn hex4(v: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let o = ""
+    for i in 0..4 {
+        let sh = (3 - i) * 4
+        let d = (v >> sh) & 15
+        o.push(digits[d..d + 1])
+    }
+    o
+}
+
+pub fn fc_preview_file(path: str) -> Preview needs { std.sys.Fs } {
+    let lines = Vec.new<PreviewLine>()
+    if fc_is_dir(path) {
+        lines.push(PreviewLine { text: "(directory)" })
+        return Preview { lines, names: Vec.new(), kind: "" }
+    }
+    let got = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+    if got is .None {
+        lines.push(PreviewLine { text: "(cannot read file)" })
+        return Preview { lines, names: Vec.new(), kind: "" }
+    }
+    let data = Vec.new<u8>()
+    if got is .Some(d) { data = d }
+    let e = fc_ext(path)
+    if e == "d64" { return fc_preview_d64(data) }
+    if e == "t64" { return fc_preview_t64(data) }
+    if e == "crt" { return fc_preview_crt(data) }
+    if e == "zip" { return fc_preview_zip(data) }
+    if e == "prg" || is_pxx(e) {
+        lines.push(PreviewLine { text: "Program file" })
+        lines.push(PreviewLine { text: "${fc_ustr(data.len())} bytes" })
+        if data.len() >= 2 {
+            lines.push(PreviewLine { text: "Load address: $$${hex4(le16(data, 0))}" })
+        }
+        return Preview { lines, names: Vec.new(), kind: "prg" }
+    }
+    lines.push(PreviewLine { text: "${fc_ustr(data.len())} bytes" })
+    Preview { lines, names: Vec.new(), kind: "" }
+}
+
+// ---------------------------------------------------------------- ROMs
+
+pub fn fc_exe_dir() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "readlink -f /proc/$$PPID/exe")
+    let res = try { std.sys.Process.run_status(cmd)? } catch { _ => return "" }
+    let p = std.text.trim(res.stdout)
+    if p.len() == 0 { return "" }
+    fc_parent(p)
+}
+
+fn rom_dir_ok(dir: str) -> bool needs { std.sys.Fs } {
+    for f in ["kernal.bin", "basic.bin", "chargen.bin", "dos1541.bin"] {
+        let ok = try { std.sys.Fs.exists(fc_join(dir, f))? } catch { _ => false }
+        if !ok { return false }
+    }
+    true
+}
+
+// Base directory containing res/rom: next to the executable, then the
+// cwd, then $$XDG_DATA_HOME/bloodC64 (or ~/.local/share/bloodC64). "" if none.
+pub fn fc_find_rom_base() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let exe = fc_exe_dir()
+    if exe.len() > 0 && rom_dir_ok(fc_join(exe, "res/rom")) { return exe }
+    if rom_dir_ok("res/rom") { return "." }
+    let xdg = try { std.os.env("XDG_DATA_HOME")? } catch { std.NotFound { .. } => "" }
+    let data = if xdg.len() > 0 { xdg } else { "${fc_home()}/.local/share" }
+    let b = fc_join(data, "bloodC64")
+    if rom_dir_ok(fc_join(b, "res/rom")) { return b }
+    ""
+}
+
+// Resolve default relative ROM names against the located base.
+// Returns the base, or "" when no ROM directory was found.
+pub fn fc_resolve_roms(mut r: Resources) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let base = fc_find_rom_base()
+    if base.len() == 0 { return "" }
+    if r.kernal_name == "res/rom/kernal.bin" || r.kernal_name == "./res/rom/kernal.bin" { r.kernal_name = fc_join(base, "res/rom/kernal.bin") }
+    if r.basic_name == "res/rom/basic.bin" || r.basic_name == "./res/rom/basic.bin" { r.basic_name = fc_join(base, "res/rom/basic.bin") }
+    if r.chargen_name == "res/rom/chargen.bin" || r.chargen_name == "./res/rom/chargen.bin" { r.chargen_name = fc_join(base, "res/rom/chargen.bin") }
+    if r.dos1541_name == "res/rom/dos1541.bin" || r.dos1541_name == "./res/rom/dos1541.bin" { r.dos1541_name = fc_join(base, "res/rom/dos1541.bin") }
+    base
+}
+
+pub fn fc_rom_missing_message() -> str needs { std.sys.Process } {
+    let exe = fc_exe_dir()
+    "bloodC64: C64 ROM files not found (kernal.bin, basic.bin, chargen.bin, dos1541.bin).\nLooked in:\n  ${exe}/res/rom (next to the executable)\n  ./res/rom (current directory)\n  $$XDG_DATA_HOME/bloodC64/res/rom\nCopy the res/rom directory next to the bloodC64 executable, or set KernalName/BasicName/ChargenName/DosName1541 in the config.\n"
+}
+
+
+
+// ------------------------------------------------------------ chooser state
+
+pub struct FileChooser {
+    pub purpose: ChooserPurpose = .Smart
+    pub dir: str = "/"
+    pub path_text: str = ""
+    pub items: Vec<DirItem> = Vec.new()
+    pub sel: i64 = -1
+    pub top: u64 = 0
+    pub filter: u64 = 0
+    pub filter_open: bool = false
+    pub show_hidden: bool = false
+    pub preview: Preview = Preview { lines: Vec.new(), names: Vec.new(), kind: "" }
+    pub psel: i64 = -1
+    pub save_name: str = ""
+    pub readonly: bool = false
+    pub error: str = ""
+    pub last_dir: str = ""
+    pub games_dir: str = ""
+    pub typeahead: str = ""
+    pub last_click: i64 = -1
+    pub last_click_ns: u64 = 0
+}
+
+pub fn fc_rows() -> u64 { 16 }
+
+pub fn FileChooser.refresh(mut c: FileChooser) needs { std.sys.Fs } {
+    c.items = fc_listing(c.dir, c.purpose, c.filter, c.show_hidden)
+    c.sel = if c.items.len() > 0 { 0 } else { -1 }
+    c.top = 0
+    c.path_text = c.dir.clone()
+    c.preview = Preview { lines: Vec.new(), names: Vec.new(), kind: "" }
+    c.psel = -1
+    c.error = ""
+    FileChooser.preview_selected(mut c)
+}
+
+pub fn FileChooser.preview_selected(mut c: FileChooser) needs { std.sys.Fs } {
+    c.psel = -1
+    if c.sel < 0 || c.sel.to_u64() >= c.items.len() {
+        c.preview = Preview { lines: Vec.new(), names: Vec.new(), kind: "" }
+        return
+    }
+    let it = c.items[c.sel.to_u64()]
+    if it.is_dir {
+        c.preview = Preview { lines: Vec.new(), names: Vec.new(), kind: "" }
+        return
+    }
+    c.preview = fc_preview_file(fc_join(c.dir, it.name))
+}
+
+pub fn FileChooser.scroll_to_sel(mut c: FileChooser) {
+    if c.sel < 0 { return }
+    let s = c.sel.to_u64()
+    if s < c.top { c.top = s }
+    if s >= c.top + fc_rows() { c.top = s + 1 - fc_rows() }
+}
+
+pub fn FileChooser.open(purpose: ChooserPurpose, start: str, last: str, games: str) -> FileChooser needs { std.sys.Fs, std.sys.Env } {
+    let c = FileChooser { purpose, last_dir: last.clone(), games_dir: games.clone() }
+    let d = if start.len() > 0 && fc_is_dir(start) { start.clone() } else { fc_home() }
+    c.dir = d
+    if purpose is .SaveSettings { c.save_name = "vicerc" }
+    FileChooser.refresh(mut c)
+    c
+}
+
+pub fn FileChooser.go(mut c: FileChooser, dir: str) needs { std.sys.Fs } {
+    if !fc_is_dir(dir) {
+        c.error = "Cannot open directory: ${dir}"
+        return
+    }
+    c.dir = dir.clone()
+    FileChooser.refresh(mut c)
+}
+
+pub fn FileChooser.up(mut c: FileChooser) needs { std.sys.Fs } {
+    let p = fc_parent(c.dir)
+    let old = c.dir.clone()
+    FileChooser.go(mut c, p)
+    let par = fc_parent(old)
+    let leaf = old[par.len()..old.len()].clone()
+    let leaf2 = if leaf.starts_with("/") { leaf[1..leaf.len()].clone() } else { leaf }
+    for i in 0..c.items.len() {
+        if c.items[i].is_dir && c.items[i].name == leaf2 { c.sel = i.to_i64() }
+    }
+    FileChooser.scroll_to_sel(mut c)
+}
+
+pub fn FileChooser.selected_file(c: FileChooser) -> str {
+    if c.sel < 0 || c.sel.to_u64() >= c.items.len() { return "" }
+    let it = c.items[c.sel.to_u64()]
+    if it.is_dir { return "" }
+    fc_join(c.dir, it.name)
+}
+
+pub fn FileChooser.activate(mut c: FileChooser) -> bool needs { std.sys.Fs } {
+    if c.sel < 0 || c.sel.to_u64() >= c.items.len() { return false }
+    let it = c.items[c.sel.to_u64()]
+    if it.is_dir {
+        FileChooser.go(mut c, fc_join(c.dir, it.name))
+        return true
+    }
+    false
+}
+
+pub fn FileChooser.move_sel(mut c: FileChooser, delta: i64) needs { std.sys.Fs } {
+    let n = c.items.len().to_i64()
+    if n == 0 { return }
+    let s = c.sel + delta
+    c.sel = if s < 0 { 0 } else if s >= n { n - 1 } else { s }
+    FileChooser.scroll_to_sel(mut c)
+    FileChooser.preview_selected(mut c)
+}
+
+pub fn FileChooser.select(mut c: FileChooser, ix: u64) needs { std.sys.Fs } {
+    if ix >= c.items.len() { return }
+    c.sel = ix.to_i64()
+    FileChooser.scroll_to_sel(mut c)
+    FileChooser.preview_selected(mut c)
+}
+
+pub fn FileChooser.type_char(mut c: FileChooser, ch: str) needs { std.sys.Fs } {
+    c.typeahead.push(std.text.lower(ch))
+    let pre = c.typeahead.clone()
+    let n = c.items.len()
+    if n == 0 { return }
+    let start = if c.sel < 0 { 0 } else { c.sel.to_u64() }
+    for k in 0..n {
+        let i = (start + k) % n
+        if std.text.lower(c.items[i].name).starts_with(pre) {
+            FileChooser.select(mut c, i)
+            return
+        }
+    }
+}
+
+// Apply the typed path field: directory -> go there; file -> select it.
+// Returns the file path to submit, or "".
+pub fn FileChooser.apply_path(mut c: FileChooser) -> str needs { std.sys.Fs, std.sys.Env } {
+    let p = std.text.trim(c.path_text)
+    if p.len() == 0 { return "" }
+    let abs = if p.starts_with("/") { p.clone() } else if p.starts_with("~") { "${fc_home()}${p[1..p.len()]}" } else { fc_join(c.dir, p) }
+    if fc_is_dir(abs) {
+        FileChooser.go(mut c, abs)
+        return ""
+    }
+    let exists = try { std.sys.Fs.exists(abs)? } catch { _ => false }
+    if exists || c.purpose is .SaveSettings {
+        let par = fc_parent(abs)
+        if par != c.dir && fc_is_dir(par) { FileChooser.go(mut c, par) }
+        let leaf = abs[par.len()..abs.len()].clone()
+        let leaf2 = if leaf.starts_with("/") { leaf[1..leaf.len()].clone() } else { leaf }
+        for i in 0..c.items.len() {
+            if c.items[i].name == leaf2 { FileChooser.select(mut c, i) }
+        }
+        return abs
+    }
+    c.error = "No such file: ${abs}"
+    ""
+}
+
+pub fn fc_find_games_dir(exe_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let cands = Vec.new<str>()
+    if exe_dir.len() > 0 {
+        cands.push(fc_join(exe_dir, "C64Games"))
+        cands.push(fc_join(fc_parent(exe_dir), "C64Games"))
+        cands.push(fc_join(fc_parent(fc_parent(exe_dir)), "C64Games"))
+    }
+    cands.push("C64Games")
+    cands.push(fc_join(fc_home(), "C64Games"))
+    for d in cands {
+        if fc_is_dir(d) { return d.clone() }
+    }
+    ""
+}
+

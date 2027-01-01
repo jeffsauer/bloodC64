@@ -1,0 +1,97 @@
+
+namespace bloodC64
+
+test "chooser: listing sorts directories first, filters by type, hides dotfiles" {
+    provide { std.sys.Host } {
+        let d = "/tmp/opencode/fc_list"
+        std.sys.Fs.make_dir_all("${d}/zeta")?
+        std.sys.Fs.make_dir_all("${d}/Alpha")?
+        for f in ["b.d64", "A.T64", "c.prg", "d.crt", "e.zip", "f.txt", ".hidden.d64"] {
+            std.sys.write_text("${d}/${f}", "x")?
+        }
+        let all = fc_listing(d, .Smart, 0, false)
+        let names = ""
+        for it in all { names.push(it.name); names.push(",") }
+        assert names == "Alpha,zeta,A.T64,b.d64,c.prg,d.crt,e.zip,f.txt,"
+        let hidden = fc_listing(d, .Smart, 0, true)
+        assert hidden.len() == all.len() + 1
+        let disks = fc_listing(d, .Smart, 1, false)
+        assert disks.len() == 3
+        assert disks[2].name == "b.d64"
+        let tapes = fc_listing(d, .Smart, 2, false)
+        assert tapes.len() == 3 && tapes[2].name == "A.T64"
+        let carts = fc_listing(d, .Cart, 0, false)
+        assert carts.len() == 3 && carts[2].name == "d.crt"
+        let d8 = fc_listing(d, .Disk8, 0, false)
+        assert d8.len() == 3 && d8[2].name == "b.d64"
+        let comp = fc_listing(d, .Disk8, 1, false)
+        assert comp.len() == 3 && comp[2].name == "e.zip"
+        assert fc_filter_labels(.Smart).len() == 8
+        assert fc_match(.Smart, 4, "x.p00")
+        assert !fc_match(.Smart, 4, "x.txt")
+    }
+}
+
+fn preview_text(p: Preview) -> str {
+    let o = ""
+    for l in p.lines { o.push(l.text); o.push("\n") }
+    o
+}
+
+test "chooser: D64, T64 and zip previews" {
+    provide { std.sys.Host } {
+        let g = "/home/jsauer/Data/Development/Blood/C64Games"
+        if !(try { std.sys.Fs.exists("${g}/TETRIS1.D64")? } catch { _ => false }) { return }
+        let p = fc_preview_file("${g}/TETRIS1.D64")
+        let t = preview_text(p)
+        assert t.starts_with("0 \"")
+        assert p.names.len() >= 1
+        assert p.names[0] == "TETRIS"
+        assert t.contains("BLOCKS FREE.")
+        assert t.contains("PRG")
+        let tp = fc_preview_file("${g}/ARKANOI1.T64")
+        assert tp.kind == "t64"
+        assert tp.names.len() >= 1
+        let z = fc_preview_file("${g}/Arkanoid-Revenge-of-DOH_C64_EN.zip")
+        assert z.kind == "zip/d64"
+        assert z.names.len() >= 1
+        assert preview_text(z).contains("ZIP archive")
+    }
+}
+
+test "chooser: navigation, type-ahead and keyboard selection" {
+    provide { std.sys.Host } {
+        let d = "/tmp/opencode/fc_list"
+        if !fc_is_dir(d) { return }
+        let c = FileChooser.open(.Smart, d, "", "")
+        assert c.dir == d
+        assert c.items.len() > 2
+        FileChooser.type_char(mut c, "b")
+        assert c.items[c.sel.to_u64()].name == "b.d64"
+        FileChooser.move_sel(mut c, -100)
+        assert c.sel == 0
+        assert FileChooser.activate(mut c)
+        assert c.dir == "${d}/Alpha"
+        FileChooser.up(mut c)
+        assert c.dir == d
+        assert c.items[c.sel.to_u64()].name == "Alpha"
+        assert fc_parent("/a/b/") == "/a"
+        assert fc_parent("/") == "/"
+    }
+}
+
+test "rom lookup finds res/rom next to the executable" {
+    provide { std.sys.Host } {
+        let exe = fc_exe_dir()
+        assert exe.len() > 0
+        let base = fc_find_rom_base()
+        assert base.len() > 0
+        let r = Resources.default()
+        let b = fc_resolve_roms(mut r)
+        assert b.len() > 0
+        assert std.sys.Fs.exists(r.kernal_name)?
+        assert std.sys.Fs.exists(r.dos1541_name)?
+        assert fc_rom_missing_message().contains("ROM files not found")
+    }
+}
+
