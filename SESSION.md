@@ -1,5 +1,24 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-01: GUI audio latency)
+
+`blood check` ok, **126/126 tests** (replay hashes unchanged). Pushed as
+`56933fa`.
+
+- **Audio** (`gui.blood`, `hostkeys.c`): DOH sound effects lagged the
+  graphics by ~460 ms. The 20 frames run before the window opens left
+  ~400 ms of samples queued in the `sid.fifo` pipe to `pw-cat` for the
+  whole session, and `pw-cat` added its default 100 ms. Now the
+  pre-window samples are dropped, `pw-cat` runs with `--latency 20ms`,
+  the FIFO stays open for the session (the per-frame open/close let
+  `pw-cat` exit on EOF), and queued audio beyond ~40 ms is discarded
+  before each write so the queue cannot grow (bounded latency, like
+  VICE's sound buffer).
+- Measured in omabox (write to capture): ~460 ms before, ~75-85 ms after.
+  No gaps of 15 ms or more in DOH gameplay audio; Tetris, SID_Player, the
+  Lemmings intro and the DOH crack intro still play. Jeff confirmed the
+  sounds line up on his desktop.
+
 ## Current status (2027-01-01: GUI texture presentation, DOH smoothness)
 
 `blood check` ok, **126/126 tests** (replay hashes unchanged). Pushed as
