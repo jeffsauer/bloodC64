@@ -1,5 +1,41 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-01: VICE-style GUI, phases 0-2)
+
+`blood check` ok, **143/143 tests**. Pushed as `602fb47`, `2a1e720`,
+`30cbbdb`, `1b3991b`, `810b1f5`.
+
+Jeff's GUI decisions: full VICE menu with unsupported items greyed out;
+in-window dialogs; bloodC64's own config file (never VICE's vicerc); file
+chooser written in Blood (phase 3).
+
+- **Resources** (`resources.blood`): VICE resource names, `[C64SC]` file
+  at `~/.config/bloodC64/bloodC64rc`; `-default`, `-config`, `-addconfig`,
+  `-dumpconfig`, `-warp`, `-sound`, `-soundvolume`, `-speed`, `-joyport`,
+  `-windowwidth/-windowheight`. Machine controls: pause, advance frame,
+  warp, soft reset vs power cycle, drive 8 reset, runtime attach/detach
+  (disk, zip, crt, prg/p00/t64 with autostart), fliplist add/remove/clear.
+- **GUI** (`gui_ui.blood`, `gui.blood`): VICE menubar (File, Edit,
+  Snapshot, Preferences, Help) with cascading submenus, checkmarks and
+  VICE hotkeys; unsupported items greyed out. Status bar: message line,
+  % cpu and fps, clickable warp/pause, shift lock, drive 8 track/LED,
+  joystick ports, mute and volume. About dialog; temporary path-entry
+  attach dialog until the file chooser. Focus gate: while a menu or dialog
+  is open, keys don't reach the C64 and held C64 keys are released.
+- **Autostart fix:** drive 8 was only enabled when an image was attached;
+  with no drive at power-on the KERNAL leaves ATN/CLK/DATA low, so a drive
+  enabled later never sees the ATN edge and LOAD hangs at SEARCHING FOR *.
+  Drive 8 is now on from power-on (VICE default), and runtime autostart
+  power-cycles first like VICE's autostart.c. Tests in
+  `attach_runtime_tests.blood`.
+- **Audio FIFO** now `$XDG_RUNTIME_DIR/bloodC64-<pid>.fifo` (fallback /tmp),
+  removed on normal exit.
+- DOH: 50.3 fps, no late frames; warp ~385% / 193 fps. Jeff confirmed
+  Smart attach of the DOH zip works on his desktop.
+- Open: `dos1541.bin` and other ROMs are found relative to the cwd (start
+  from the repo); stale FIFOs remain after a kill. Next: phase 3 (Blood
+  file chooser with D64 preview), phase 4 (settings dialog).
+
 ## Current status (2027-01-01: GUI audio latency)
 
 `blood check` ok, **126/126 tests** (replay hashes unchanged). Pushed as
