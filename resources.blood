@@ -22,6 +22,15 @@ pub struct Resources {
     pub joy_device1: u64 = 0
     pub joy_device2: u64 = 2
     pub vicii_border_mode: u64 = 0
+    // VICE x64sc CRT settings (VICII); per-mille resource values, see crt.blood.
+    pub crt_brightness: u64 = 1000
+    pub crt_contrast: u64 = 1000
+    pub crt_saturation: u64 = 1000
+    pub crt_tint: u64 = 1000
+    pub crt_gamma: u64 = 1000
+    pub crt_blur: u64 = 0
+    pub crt_scanline_shade: u64 = 1000
+    pub show_crt_panel: bool = false
     pub cartridge_reset: bool = true
     pub kernal_name: str = "res/rom/kernal.bin"
     pub basic_name: str = "res/rom/basic.bin"
@@ -116,6 +125,22 @@ pub fn Resources.format(r: Resources) -> str {
     std.text.push_u64(mut out, r.joy_device2)
     out.push("\nVICIIBorderMode=")
     std.text.push_u64(mut out, r.vicii_border_mode)
+    out.push("\nVICIIColorBrightness=")
+    std.text.push_u64(mut out, r.crt_brightness)
+    out.push("\nVICIIColorContrast=")
+    std.text.push_u64(mut out, r.crt_contrast)
+    out.push("\nVICIIColorSaturation=")
+    std.text.push_u64(mut out, r.crt_saturation)
+    out.push("\nVICIIColorTint=")
+    std.text.push_u64(mut out, r.crt_tint)
+    out.push("\nVICIIColorGamma=")
+    std.text.push_u64(mut out, r.crt_gamma)
+    out.push("\nVICIIPALBlur=")
+    std.text.push_u64(mut out, r.crt_blur)
+    out.push("\nVICIIPALScanLineShade=")
+    std.text.push_u64(mut out, r.crt_scanline_shade)
+    out.push("\nShowCrtPanel=")
+    out.push(bool_to_str(r.show_crt_panel))
     out.push("\nCartridgeReset=")
     out.push(bool_to_str(r.cartridge_reset))
     out.push("\nKernalName=\"")
@@ -219,6 +244,14 @@ pub fn Resources.parse_into(mut r: Resources, text: str) {
             "JoyDevice1" => { if parse_u64_opt(val) is .Some(v) && v <= 3 { r.joy_device1 = v } }
             "JoyDevice2" => { if parse_u64_opt(val) is .Some(v) && v <= 3 { r.joy_device2 = v } }
             "VICIIBorderMode" => { if parse_u64_opt(val) is .Some(v) && v <= 3 { r.vicii_border_mode = v } }
+            "VICIIColorBrightness" => { if parse_u64_opt(val) is .Some(v) { r.crt_brightness = if v > 2000 { 2000 } else { v } } }
+            "VICIIColorContrast" => { if parse_u64_opt(val) is .Some(v) { r.crt_contrast = if v > 2000 { 2000 } else { v } } }
+            "VICIIColorSaturation" => { if parse_u64_opt(val) is .Some(v) { r.crt_saturation = if v > 2000 { 2000 } else { v } } }
+            "VICIIColorTint" => { if parse_u64_opt(val) is .Some(v) { r.crt_tint = if v > 2000 { 2000 } else { v } } }
+            "VICIIColorGamma" => { if parse_u64_opt(val) is .Some(v) { r.crt_gamma = if v > 4000 { 4000 } else { v } } }
+            "VICIIPALBlur" => { if parse_u64_opt(val) is .Some(v) { r.crt_blur = if v > 1000 { 1000 } else { v } } }
+            "VICIIPALScanLineShade" => { if parse_u64_opt(val) is .Some(v) { r.crt_scanline_shade = if v > 1000 { 1000 } else { v } } }
+            "ShowCrtPanel" => { if parse_bool_val(val) is .Some(b) { r.show_crt_panel = b } }
             "CartridgeReset" => { if parse_bool_val(val) is .Some(b) { r.cartridge_reset = b } }
             "KernalName" => { if val.len() > 0 { r.kernal_name = val } }
             "BasicName" => { if val.len() > 0 { r.basic_name = val } }

@@ -1,5 +1,53 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-01: CRT adjustments panel implemented, 170/170)
+
+`blood check` ok, **170/170 tests** green. The CRT statusbar panel from
+VICE's `crt_control_widget` (statusbar variant) is ported to Blood:
+
+- New `crt.blood`: `CrtParams` (Brightness, Contrast, Saturation, Tint,
+  Gamma, Blur, Scanline shade) with `from_resources`/`is_neutral`, the
+  slider helpers (`crt_set_slider`, `crt_reset`, `crt_slider_clamp`), the
+  palette math (`crt_adjusted_palette`), the blur kernel
+  (`crt_blur_weights`, `crt_blur_luma`) and `crt_shade_factor`. The color
+  math mirrors VICE `video_calc_palette`'s non-CRT path (BT.601 YCbCr
+  round trip, per-mille units) and is exact identity for all 16 `vic_rgb`
+  colors at neutral.
+- `gui_ui.blood`: "CRT" pill (green LED when active) next to the warp/pause
+  toggles in the status bar, toggling a 128px panel below it. Panel layout
+  mirrors VICE's statusbar 2-column grid (header row + 4 rows of 24px:
+  Brightness|Contrast, Saturation|Tint, Gamma|Blur, Scanline shade alone)
+  plus a Reset button. Panel visibility persists in config (`ShowCrtPanel`);
+  it hides with the status bar. All edits live-apply like VICE's resource
+  widgets; new `GuiMsg` variants `.CrtToggle`, `.CrtSlider`, `.CrtReset`.
+- `gui.blood`: `gui_rgba` applies gamma/brightness/contrast/saturation/tint
+  via a per-frame adjusted palette (rebuilt only when `GuiScreen.sig`
+  changes — a signature of the 7 params), then the blur pass (fixed-point
+  64/1000 lerp weights, black-pixel gray-fringe case matching VICE's
+  Y-blend) and the scanline shade factor on odd rows. Fallback triangle
+  path uses the adjusted palette + shade factor too.
+- `resources.blood`: 8 new `[C64SC]` keys with VICE-compatible names
+  (`VICIIColorBrightness`, `VICIIColorContrast`, `VICIIColorSaturation`,
+  `VICIIColorTint`, `VICIIColorGamma`, `VICIIPALBlur`,
+  `VICIIPALScanLineShade`, `ShowCrtPanel`), per-mille values parsed with
+  clamping.
+- New `crt_tests.blood` (15 tests): neutral identity, per-parameter math,
+  saturation/tint, blur weights/luma, shade, slider clamp/reset, config
+  round-trip + parse clamping, blur/shade texture paths, chrome height,
+  chrome messages. `gui_tests.blood` updated for the new `gui_rgba`
+  signature.
+
+Verified in the omabox box `bloodC64`: panel opens/closes from the CRT
+pill (pill LED follows, chrome grows/shrinks), Brightness 170% brightens
+live, Gamma 2.00 darkens midtones, Blur 95% softens text edges
+(crop-verified), Scanline shade 50% draws horizontal CRT stripes, and
+Reset restores all-neutral values with plain rendering.
+
+**Future work**: VICE's three PAL-only VIC-timing controls (oddline phase
+/ oddline offset / U-only delayline) are skipped — they change raster
+timing, not framebuffer post-processing, so they don't belong in this
+panel. Revisit when (if) the core exposes raster-level effects.
+
 ## Current status (2027-01-01: VICE settings panel implemented, 155/155)
 
 `blood check` ok, **155/149→155 tests** green. The VICE settings dialog

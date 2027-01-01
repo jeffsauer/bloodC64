@@ -9,6 +9,7 @@ namespace bloodC64
 
 pub const MENUBAR_H: f32 = 28.0
 pub const STATUSBAR_H: f32 = 46.0
+pub const CRT_PANEL_H: f32 = 128.0
 
 @derive(Copy, Eq)
 pub enum AttachDialogKind {
@@ -63,6 +64,9 @@ pub enum GuiMsg {
     ChooserSaveText { text: str }
     SetVolume { vol: u64 }
     ToggleMute
+    CrtToggle
+    CrtSlider { which: CrtSliderField, value: u64 }
+    CrtReset
     SettingsCat { ix: u64 }
     SettingsComboOpen { which: SettingsComboField }
     SettingsComboPick { which: SettingsComboField, ix: u64 }
@@ -116,10 +120,16 @@ pub fn GuiChrome.show_statusbar(c: GuiChrome) -> bool {
     c.res.show_statusbar && (!c.res.fullscreen || c.res.fullscreen_decorations)
 }
 
+// VICE attaches the CRT widget below the status bar, so it follows it.
+pub fn GuiChrome.show_crt_panel(c: GuiChrome) -> bool {
+    c.res.show_crt_panel && c.show_statusbar()
+}
+
 pub fn GuiChrome.chrome_height(c: GuiChrome) -> f32 {
     let h: f32 = 0.0
     if c.show_menubar() { h = h + MENUBAR_H }
     if c.show_statusbar() { h = h + STATUSBAR_H }
+    if c.show_crt_panel() { h = h + CRT_PANEL_H }
     h
 }
 
@@ -154,6 +164,45 @@ priv fn fmt_track(half_track: u64) -> str {
     std.text.push_u64(mut s, whole)
     s.push(".")
     std.text.push_u64(mut s, half)
+    s
+}
+
+// Format a per-mille resource value as a percentage ("100.0%"), matching
+// VICE's "%5.1f%%" display for brightness/contrast/saturation/blur/shade.
+priv fn fmt_pct(value: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, value / 10)
+    s.push(".")
+    std.text.push_u64(mut s, value % 10)
+    s.push("%")
+    s
+}
+
+// Tint display: resource 0..2000 -> "-25.0%".."+25.0%" (VICE "%+5.1f%%").
+priv fn fmt_tint(value: u64) -> str {
+    let d = value.to_i64() - 1000
+    let sign = if d < 0 { "-" } else { "+" }
+    let a = if d < 0 { -d } else { d }
+    let tenth = ((a + 2) / 4).to_u64() // rounded (a / 40) percent in tenths
+    let s = sign
+    std.text.push_u64(mut s, tenth / 10)
+    s.push(".")
+    std.text.push_u64(mut s, tenth % 10)
+    s.push("%")
+    s
+}
+
+// Gamma display: resource 0..4000 -> "0.00".."4.00" (VICE "%6.2f").
+priv fn fmt_gamma(value: u64) -> str {
+    let whole0 = value / 1000
+    let frac0 = (value % 1000 + 5) / 10
+    let whole = if frac0 >= 100 { whole0 + 1 } else { whole0 }
+    let frac = if frac0 >= 100 { frac0 - 100 } else { frac0 }
+    let s = ""
+    std.text.push_u64(mut s, whole)
+    s.push(".")
+    if frac < 10 { s.push("0") }
+    std.text.push_u64(mut s, frac)
     s
 }
 
@@ -436,6 +485,13 @@ pub fn gui_draw_statusbar(c: GuiChrome, mut v: ui.View<GuiMsg>) {
                 v.label("pause")
             }
 
+            // CRT settings toggle (VICE statusbar "CRT" check button)
+            v.row("sb_crt", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: if c.res.show_crt_panel { pill_active_st } else { pill_st } }) { mut v =>
+                v.on_click(.CrtToggle)
+                v.rect("led", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: if c.res.show_crt_panel { led_on_green } else { led_off } })
+                v.label("crt")
+            }
+
             // Shift-Lock LED
             v.row("sb_slock", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }) { mut v =>
                 v.rect("led", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: if c.status.shift_lock { led_on_red } else { led_off } })
@@ -476,6 +532,67 @@ pub fn gui_draw_statusbar(c: GuiChrome, mut v: ui.View<GuiMsg>) {
                 v.text("vol_pct", pct_s, dim_st)
             }
         }
+    }
+}
+
+// VICE-style CRT settings panel docked below the status bar: the compact
+// two-column slider layout of crt_control_widget's statusbar variant, with
+// the same labels, ranges, neutral values and displays. Every edit applies
+// immediately (live-apply, like VICE's resource widgets).
+pub fn gui_draw_crt_panel(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    if !c.show_crt_panel() { return }
+    let panel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(26, 28, 34, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(54, 58, 66, 1.0))
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let hdr_st = v.style(ui.Style { color: .Some(ui.Color.srgb(218, 224, 236, 1.0)) })
+    let lbl_st = v.style(ui.Style { color: .Some(ui.Color.srgb(176, 182, 194, 1.0)) })
+    let val_st = v.style(ui.Style { color: .Some(ui.Color.srgb(220, 224, 232, 1.0)) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(44, 48, 56, 1.0))
+        hover_bg: .Some(ui.Color.srgb(58, 64, 76, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(66, 72, 84, 1.0))
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        color: .Some(ui.Color.srgb(220, 224, 232, 1.0))
+    })
+
+    // VICE statusbar layout: two columns of label+scale, filled left to
+    // right (crtcontrolwidget.c: column = (i % 2) * 2), header on top.
+    v.col("crt_panel", ui.Box { w: .Fill, h: .Fixed { pt: CRT_PANEL_H }, gap: 1.0, style: panel_st }) { mut v =>
+        v.row("crt_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.text("crt_title", "CRT settings (VICII)", hdr_st)
+            v.spacer("crt_hdr_sp", .Fill, .Fixed { pt: 1.0 })
+            v.button_styled("crt_reset", "Reset", btn_st, .CrtReset)
+        }
+        v.row("crt_row0", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            crt_slider_cell(c, mut v, "crt_bright", "Brightness", c.res.crt_brightness, 0.0, 2000.0, 100.0, .Brightness, fmt_pct(c.res.crt_brightness), lbl_st, val_st)
+            crt_slider_cell(c, mut v, "crt_contr", "Contrast", c.res.crt_contrast, 0.0, 2000.0, 100.0, .Contrast, fmt_pct(c.res.crt_contrast), lbl_st, val_st)
+        }
+        v.row("crt_row1", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            crt_slider_cell(c, mut v, "crt_sat", "Saturation", c.res.crt_saturation, 0.0, 2000.0, 100.0, .Saturation, fmt_pct(c.res.crt_saturation), lbl_st, val_st)
+            crt_slider_cell(c, mut v, "crt_tint", "Tint", c.res.crt_tint, 0.0, 2000.0, 100.0, .Tint, fmt_tint(c.res.crt_tint), lbl_st, val_st)
+        }
+        v.row("crt_row2", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            crt_slider_cell(c, mut v, "crt_gamma", "Gamma", c.res.crt_gamma, 0.0, 4000.0, 200.0, .Gamma, fmt_gamma(c.res.crt_gamma), lbl_st, val_st)
+            crt_slider_cell(c, mut v, "crt_blur", "Blur", c.res.crt_blur, 0.0, 1000.0, 50.0, .Blur, fmt_pct(c.res.crt_blur), lbl_st, val_st)
+        }
+        v.row("crt_row3", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            crt_slider_cell(c, mut v, "crt_shade", "Scanline shade", c.res.crt_scanline_shade, 0.0, 1000.0, 50.0, .ScanlineShade, fmt_pct(c.res.crt_scanline_shade), lbl_st, val_st)
+        }
+    }
+}
+
+priv fn crt_slider_cell(c: GuiChrome, mut v: ui.View<GuiMsg>, key: str, label: str, value: u64, lo: f32, hi: f32, step: f32, which: CrtSliderField, val_text: str, lbl_st: ui.StyleId, val_st: ui.StyleId) {
+    v.row("${key}_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.col("${key}_lblw", ui.Box { w: .Fixed { pt: 104.0 }, h: .Hug }) { mut v =>
+            v.text("${key}_lbl", label, lbl_st)
+        }
+        ui.kit.slider(mut v, "${key}_sl", label, value.to_f32(), ui.kit.SliderSpec { min: lo, max: hi, step: step, width: 104.0 }, .Dark, |val| { .CrtSlider { which, value: std.f32.round(val).to_u64() } })
+        v.text("${key}_val", val_text, val_st)
     }
 }
 
@@ -676,6 +793,7 @@ pub fn gui_draw_shell(c: GuiChrome, mut v: ui.View<GuiMsg>, paint_screen: |mut u
                 }
             }
             gui_draw_statusbar(c, mut v)
+            gui_draw_crt_panel(c, mut v)
         }
         gui_draw_overlays(c, mut v)
     }
@@ -840,6 +958,15 @@ pub fn gui_on_chrome(mut c: GuiChrome, move msg: GuiMsg, move cmds: ui.Cmds<GuiM
         }
         .ToggleMute => {
             c.res.sound = !c.res.sound
+        }
+        .CrtToggle => {
+            c.res.show_crt_panel = !c.res.show_crt_panel
+        }
+        .CrtSlider { which, value } => {
+            crt_set_slider(mut c.res, which, value)
+        }
+        .CrtReset => {
+            crt_reset(mut c.res)
         }
         .Text { .. } => {
             if !c.has_modal_open() { c.c64_text_received = c.c64_text_received + 1 }

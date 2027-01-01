@@ -1,0 +1,292 @@
+namespace bloodC64
+
+test "crt neutral params reproduce the base palette exactly" {
+    let p = CrtParams {}
+    assert p.is_neutral()
+    let adj = crt_adjusted_palette(p)
+    assert adj.len() == 16
+    for i in 0..16 {
+        let (r, g, b) = vic_rgb(i.to_u8())
+        let (ar, ag, ab) = adj[i]
+        assert ar == r && ag == g && ab == b
+    }
+    // from_resources on defaults matches the neutral struct; signatures agree.
+    let p2 = CrtParams.from_resources(Resources {})
+    assert p2.is_neutral()
+    assert crt_signature(p) == crt_signature(p2)
+    // Any parameter change alters the signature (texture cache invalidation).
+    p2.blur = 1
+    assert crt_signature(p) != crt_signature(p2)
+}
+
+test "crt brightness lifts blacks and midtones, keeps white" {
+    // Brightness +50% (resource 1500 -> bri = +64).
+    let p = CrtParams {}
+    p.brightness = 1500
+    let adj = crt_adjusted_palette(p)
+    // Gray 98 -> 162 (VICE: video_gamma with gamma 1 is linear).
+    let (r, g, b) = adj[11]
+    assert r == 162 && g == 162 && b == 162
+    // Black lifts to gray 64, white saturates and stays white.
+    let (br, bg, bb) = adj[0]
+    assert br == 64 && bg == 64 && bb == 64
+    let (wr, wg, wb) = adj[1]
+    assert wr == 255 && wg == 255 && wb == 255
+}
+
+test "crt contrast scales around zero and gamma darkens midtones" {
+    let base = CrtParams {}
+    // Contrast 50%: gray 98 -> 49.
+    let p = CrtParams {}
+    p.contrast = 500
+    let adj = crt_adjusted_palette(p)
+    let (r, _, _) = adj[11]
+    assert r == 49
+
+    // Gamma 4.0 crushes midtones (gray 98 -> 6, gray 148 -> 29).
+    let p2 = CrtParams {}
+    p2.gamma = 4000
+    let adj2 = crt_adjusted_palette(p2)
+    let (r2, _, _) = adj2[11]
+    assert r2 == 6
+    let (r12, _, _) = adj2[12]
+    assert r12 == 29
+
+    // Gamma 1.0 is neutral for every color.
+    let adj3 = crt_adjusted_palette(CrtParams { gamma: 1000, ..base })
+    for i in 0..16 {
+        let (r, g, b) = vic_rgb(i.to_u8())
+        let (ar, ag, ab) = adj3[i]
+        assert ar == r && ag == g && ab == b
+    }
+}
+
+test "crt saturation zero collapses to luma grays" {
+    let p = CrtParams {}
+    p.saturation = 0
+    let adj = crt_adjusted_palette(p)
+    // Every color becomes gray with r == g == b (BT.601 luma of the base).
+    let (r2, g2, b2) = adj[2]
+    assert r2 == 98 && g2 == 98 && b2 == 98
+    let (r5, g5, b5) = adj[5]
+    assert r5 == 160 && g5 == 160 && b5 == 160
+    let (r10, g10, b10) = adj[10]
+    assert r10 == 155 && g10 == 155 && b10 == 155
+    // Grays are unchanged by saturation.
+    let (r11, g11, b11) = adj[11]
+    assert r11 == 98 && g11 == 98 && b11 == 98
+}
+
+test "crt tint shifts chroma toward magenta or away" {
+    // Tint +25 (resource 2000): light red gains red, loses green.
+    let p = CrtParams {}
+    p.tint = 2000
+    let adj = crt_adjusted_palette(p)
+    let (r, g, b) = adj[2]
+    assert r == 246 && g == 21 && b == 105
+    // Neutral gray is pulled off-gray (chroma added to every color).
+    let (r11, g11, b11) = adj[11]
+    assert r11 == 133 && g11 == 80 && b11 == 98
+
+    // Tint -25 (resource 0): light red loses red.
+    let p2 = CrtParams {}
+    p2.tint = 0
+    let adj2 = crt_adjusted_palette(p2)
+    let (r2, g2, _) = adj2[2]
+    assert r2 == 176 && g2 == 57
+}
+test "crt blur weights follow VICE's lf/hf kernel" {
+    let base = CrtParams {}
+    let p0 = CrtParams {}
+    let (lf0, hf0) = crt_blur_weights(p0)
+    assert lf0 == 0 && hf0 == 255
+    let p250 = CrtParams { blur: 250, ..base }
+    let (lf250, hf250) = crt_blur_weights(p250)
+    assert lf250 == 16 && hf250 == 223
+    let p500 = CrtParams { blur: 500, ..base }
+    let (lf500, hf500) = crt_blur_weights(p500)
+    assert lf500 == 32 && hf500 == 191
+    let p1000 = CrtParams { blur: 1000, ..base }
+    let (lf1000, hf1000) = crt_blur_weights(p1000)
+    assert lf1000 == 64 && hf1000 == 127
+    // Out-of-range blur clamps instead of overflowing the weights.
+    let pbig = CrtParams { blur: 5000, ..base }
+    let (lfb, hfb) = crt_blur_weights(pbig)
+    assert lfb == 64 && hfb == 127
+}
+
+test "crt blur luma blends neighbours and preserves flat regions" {
+    let base = CrtParams {}
+    let p = CrtParams { blur: 500, ..base }
+    let (lf, hf) = crt_blur_weights(p)
+    // Uniform luma in -> same luma out (weights sum to 255).
+    let y = crt_blur_luma(98.0, 98.0, 98.0, lf, hf)
+    assert y > 97.9 && y < 98.1
+    // Black centre next to white on one side gains luma.
+    let yb = crt_blur_luma(0.0, 0.0, 255.0, lf, hf)
+    assert yb > 31.0 && yb < 33.0
+    // Full blur (lf=64, hf=127) halves a white neighbour's contribution.
+    let y2 = crt_blur_luma(0.0, 0.0, 255.0, 64, 127)
+    assert y2 > 63.0 && y2 < 65.0
+}
+
+test "crt scanline shade dims odd rows only" {
+    let base = CrtParams {}
+    let p = CrtParams { scanline_shade: 500, ..base }
+    assert crt_shade_factor(p, 0) == 1.0
+    assert crt_shade_factor(p, 1) == 0.5
+    assert crt_shade_factor(p, 2) == 1.0
+    assert crt_shade_factor(p, 3) == 0.5
+    // Neutral shade never dims; 0 blacks odd rows fully.
+    let n = CrtParams {}
+    assert crt_shade_factor(n, 7) == 1.0
+    let z = CrtParams { scanline_shade: 0, ..base }
+    assert crt_shade_factor(z, 5) == 0.0
+    // Channel scaling rounds and clamps.
+    assert crt_scale_u8(98, 0.5) == 49
+    assert crt_scale_u8(255, 0.5) == 128
+    assert crt_scale_u8(0, 0.5) == 0
+    assert crt_scale_u8(200, 1.0) == 200
+}
+
+test "crt slider helpers clamp, set and reset resources" {
+    assert crt_slider_clamp(.Brightness, 9999) == 2000
+    assert crt_slider_clamp(.Brightness, -0) == 0
+    assert crt_slider_clamp(.Gamma, 9999) == 4000
+    assert crt_slider_clamp(.Blur, 9999) == 1000
+    assert crt_slider_clamp(.ScanlineShade, 9999) == 1000
+
+    let r = Resources.default()
+    crt_set_slider(mut r, .Brightness, 1500)
+    crt_set_slider(mut r, .Gamma, 5000)
+    crt_set_slider(mut r, .Blur, 250)
+    crt_set_slider(mut r, .ScanlineShade, 500)
+    assert r.crt_brightness == 1500
+    assert r.crt_gamma == 4000
+    assert r.crt_blur == 250
+    assert r.crt_scanline_shade == 500
+    // Reset restores factory (neutral) values, leaves unrelated fields alone.
+    crt_reset(mut r)
+    assert r.crt_brightness == 1000 && r.crt_contrast == 1000
+    assert r.crt_saturation == 1000 && r.crt_tint == 1000
+    assert r.crt_gamma == 1000 && r.crt_blur == 0 && r.crt_scanline_shade == 1000
+    assert CrtParams.from_resources(r).is_neutral()
+}
+
+test "crt settings round-trip through the VICE resource format" {
+    let r = Resources.default()
+    r.crt_brightness = 1200
+    r.crt_contrast = 900
+    r.crt_saturation = 1100
+    r.crt_tint = 1050
+    r.crt_gamma = 1400
+    r.crt_blur = 150
+    r.crt_scanline_shade = 850
+    r.show_crt_panel = true
+    let text = Resources.format(r)
+    assert text.contains("VICIIColorBrightness=1200")
+    assert text.contains("VICIIColorContrast=900")
+    assert text.contains("VICIIColorSaturation=1100")
+    assert text.contains("VICIIColorTint=1050")
+    assert text.contains("VICIIColorGamma=1400")
+    assert text.contains("VICIIPALBlur=150")
+    assert text.contains("VICIIPALScanLineShade=850")
+    assert text.contains("ShowCrtPanel=1")
+    let parsed = Resources.default()
+    Resources.parse_into(mut parsed, text)
+    assert parsed == r
+    let p = CrtParams.from_resources(parsed)
+    assert p.brightness == 1200 && p.contrast == 900
+    assert p.saturation == 1100 && p.tint == 1050
+    assert p.gamma == 1400 && p.blur == 150 && p.scanline_shade == 850
+    assert parsed.show_crt_panel
+}
+
+test "crt config parser clamps out-of-range VICE keys" {
+    let r = Resources.default()
+    let cfg = "[C64SC]\nVICIIColorBrightness=5000\nVICIIColorContrast=-1\nVICIIColorSaturation=1500\nVICIIColorTint=2000\nVICIIColorGamma=9999\nVICIIPALBlur=4000\nVICIIPALScanLineShade=2500\nShowCrtPanel=1\n"
+    Resources.parse_into(mut r, cfg)
+    assert r.crt_brightness == 2000
+    // Negative values fail to parse and keep the default (1000).
+    assert r.crt_contrast == 1000
+    assert r.crt_saturation == 1500
+    assert r.crt_tint == 2000
+    assert r.crt_gamma == 4000
+    assert r.crt_blur == 1000
+    assert r.crt_scanline_shade == 1000
+    assert r.show_crt_panel
+}
+
+test "crt blur lifts black pixels and darkens white next to them" {
+    // 2x2 black/white checker, blur 500 (lf=32, hf=191), 1:1 pixels.
+    let frame: Vec<u8> = Vec.new<u8>()
+    frame.push(0)
+    frame.push(1)
+    frame.push(0)
+    frame.push(1)
+    let out = Vec.new<u8>()
+    gui_rgba(frame.view_of(), 2, 2, 1, 1, CrtParams { blur: 500, ..CrtParams {} }, mut out)
+    assert out.len() == 16
+    // Black pixels gain a gray fringe from the white neighbour (32 luma).
+    assert out[0] == 32 && out[1] == 32 && out[2] == 32 && out[3] == 255
+    // White pixels lose luma toward their black neighbour (223).
+    assert out[4] == 223 && out[5] == 223 && out[6] == 223 && out[7] == 255
+    assert out[8] == 32 && out[9] == 32 && out[10] == 32 && out[11] == 255
+    assert out[12] == 223 && out[13] == 223 && out[14] == 223 && out[15] == 255
+}
+
+test "crt scanline shade dims odd output rows in the texture path" {
+    let frame: Vec<u8> = Vec.new<u8>()
+    frame.push(0)
+    frame.push(1)
+    frame.push(0)
+    frame.push(1)
+    let out = Vec.new<u8>()
+    gui_rgba(frame.view_of(), 2, 2, 1, 1, CrtParams { scanline_shade: 500, ..CrtParams {} }, mut out)
+    assert out.len() == 16
+    // Even row untouched.
+    assert out[0] == 0 && out[4] == 255
+    // Odd row: white 255 -> 128, black stays 0.
+    assert out[8] == 0
+    assert out[12] == 128 && out[13] == 128 && out[14] == 128 && out[15] == 255
+}
+
+test "crt panel follows the statusbar and grows the chrome height" {
+    let c = GuiChrome {}
+    assert c.show_statusbar()
+    assert !c.show_crt_panel()
+    let h0 = c.chrome_height()
+    assert h0 == MENUBAR_H + STATUSBAR_H
+    c.res.show_crt_panel = true
+    assert c.show_crt_panel()
+    assert c.chrome_height() == h0 + CRT_PANEL_H
+    // VICE docks the CRT widget below the status bar: hiding the bar hides it.
+    c.res.show_statusbar = false
+    assert !c.show_crt_panel()
+    assert c.chrome_height() == MENUBAR_H
+    // Fullscreen without decorations hides the whole chrome.
+    c.res.show_statusbar = true
+    c.res.fullscreen = true
+    assert !c.show_crt_panel()
+    assert c.chrome_height() == 0.0
+}
+
+test "crt chrome messages toggle the panel, clamp sliders and reset" {
+    let c = GuiChrome {}
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let (_, _, _) = gui_on_chrome(mut c, .CrtToggle, cmds)
+    assert c.res.show_crt_panel
+    let (_, _, _) = gui_on_chrome(mut c, .CrtToggle, ui.Cmds.new<GuiMsg>())
+    assert !c.res.show_crt_panel
+    // Sliders apply immediately and clamp to the VICE ranges.
+    let (_, _, _) = gui_on_chrome(mut c, .CrtSlider { which: .Brightness, value: 1500 }, ui.Cmds.new<GuiMsg>())
+    assert c.res.crt_brightness == 1500
+    let (_, _, _) = gui_on_chrome(mut c, .CrtSlider { which: .Gamma, value: 9999 }, ui.Cmds.new<GuiMsg>())
+    assert c.res.crt_gamma == 4000
+    let (_, _, _) = gui_on_chrome(mut c, .CrtSlider { which: .Blur, value: 250 }, ui.Cmds.new<GuiMsg>())
+    assert c.res.crt_blur == 250
+    // Reset restores neutral values.
+    let (_, _, _) = gui_on_chrome(mut c, .CrtReset, ui.Cmds.new<GuiMsg>())
+    assert c.res.crt_brightness == 1000 && c.res.crt_gamma == 1000 && c.res.crt_blur == 0
+    assert CrtParams.from_resources(c.res).is_neutral()
+}

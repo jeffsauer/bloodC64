@@ -9,6 +9,7 @@ pub struct GuiScreen {
     pub cycles: u64
     pub kx: u64
     pub ky: u64
+    pub sig: u64 = 0
     pub rgba: Vec<u8>
     pub pace: bool = false
 }
@@ -164,7 +165,7 @@ priv fn gui_paint(s: GuiState, mut v: ui.View<GuiMsg>, chrome_h: f32) needs { ui
     std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => gui_paint_locked(s, mut m, mut v, chrome_h) }
 }
 
-priv fn vic_rgb(index: u8) -> (u8, u8, u8) {
+pub fn vic_rgb(index: u8) -> (u8, u8, u8) {
     match index {
         0 => (0u8, 0u8, 0u8)
         1 => (255u8, 255u8, 255u8)
@@ -191,31 +192,112 @@ priv fn gui_texture_scale(box: f32, native: u64) -> u64 {
     k
 }
 
-priv fn gui_rgba(frame: [u8], w: u64, h: u64, kx: u64, ky: u64, mut out: Vec<u8>) {
+// Expand the VIC framebuffer to RGBA. `p` carries the VICE CRT settings:
+// brightness/contrast/saturation/tint/gamma adjust the 16-color palette,
+// blur blends luma across horizontal neighbours, and scanline shade dims
+// odd rows. Neutral parameters reproduce the plain vic_rgb expansion.
+priv fn gui_rgba(frame: [u8], w: u64, h: u64, kx: u64, ky: u64, p: CrtParams, mut out: Vec<u8>) {
+    let adj = crt_adjusted_palette(p)
+    let shade = p.scanline_shade < 1000
+    let shade_f = p.scanline_shade.to_f64() / 1000.0
+    // Palette LUTs: 16 colors * kx * RGBA, plain and scanline-shaded.
     let pal = Vec.with_capacity<u8>(64 * kx)
+    let pal_shaded = Vec.with_capacity<u8>(if shade { 64 * kx } else { 0 })
     for c in 0..16 {
-        let (r, g, b) = vic_rgb(c.to_u8())
+        let (r, g, b) = adj[c]
+        let sr = crt_scale_u8(r, shade_f)
+        let sg = crt_scale_u8(g, shade_f)
+        let sb = crt_scale_u8(b, shade_f)
         for _ in 0..kx {
             pal.push(r)
             pal.push(g)
             pal.push(b)
             pal.push(255u8)
+            if shade {
+                pal_shaded.push(sr)
+                pal_shaded.push(sg)
+                pal_shaded.push(sb)
+                pal_shaded.push(255u8)
+            }
         }
     }
+    // Blur: per-color luma (BT.601 weights) and per-pixel blended RGB scratch.
+    let blur = p.blur > 0
+    let (lf, hf) = crt_blur_weights(p)
+    let luma = Vec.with_capacity<f64>(if blur { 16 } else { 0 })
+    if blur {
+        for c in 0..16 {
+            let (r, g, b) = adj[c]
+            luma.push(0.299 * r.to_f64() + 0.587 * g.to_f64() + 0.114 * b.to_f64())
+        }
+    }
+    let blended = Vec.with_capacity<u8>(if blur { w * h * 3 } else { 0 })
     out.clear()
     out.reserve(w * kx * h * ky * 4)
     let row = Vec.with_capacity<u8>(w * kx * 4)
     let stride = 4 * kx
     for y in 0..h {
         row.clear()
+        let use_shade = shade && y % 2 == 1
+        let lut = if use_shade { pal_shaded.view_of() } else { pal.view_of() }
+        if blur {
+            blended.clear()
+            for x in 0..w {
+                let idx = (frame[y * w + x] & 0x0f).to_u64()
+                let li = if x > 0 { (frame[y * w + x - 1] & 0x0f).to_u64() } else { idx }
+                let ri = if x + 1 < w { (frame[y * w + x + 1] & 0x0f).to_u64() } else { idx }
+                let (r, g, b) = adj[idx]
+                let yc = luma[idx]
+                let yb = crt_blur_luma(luma[li], yc, luma[ri], lf, hf)
+                let r2 = r
+                let g2 = g
+                let b2 = b
+                if yc > 0.0 && yb > 0.0 {
+                    // Scale the centre RGB by the blended-luma ratio (keeps
+                    // hue; matches VICE's Y-driven RGB for achromatic colors).
+                    let k = yb / yc
+                    r2 = crt_scale_u8(r, k)
+                    g2 = crt_scale_u8(g, k)
+                    b2 = crt_scale_u8(b, k)
+                } else if yc <= 0.0 && yb > 0.0 {
+                    // Black lifted by brighter neighbours: gray fringe.
+                    let gv = crt_luma_to_u8(yb)
+                    r2 = gv
+                    g2 = gv
+                    b2 = gv
+                }
+                if use_shade {
+                    r2 = crt_scale_u8(r2, shade_f)
+                    g2 = crt_scale_u8(g2, shade_f)
+                    b2 = crt_scale_u8(b2, shade_f)
+                }
+                blended.push(r2)
+                blended.push(g2)
+                blended.push(b2)
+            }
+        }
         for x in 0..w {
-            let at = (frame[y * w + x] & 0x0f).to_u64() * stride
-            for j in 0..kx {
-                let p = at + j * 4
-                row.push(pal[p])
-                row.push(pal[p + 1])
-                row.push(pal[p + 2])
-                row.push(255u8)
+            if blur {
+                // blended holds only this row's pixels (cleared per row).
+                let at = x * 3
+                let r = blended[at]
+                let g = blended[at + 1]
+                let b = blended[at + 2]
+                for _ in 0..kx {
+                    row.push(r)
+                    row.push(g)
+                    row.push(b)
+                    row.push(255u8)
+                }
+            } else {
+                let at = (frame[y * w + x] & 0x0f).to_u64() * stride
+                for j in 0..kx {
+                    let q = at + j * 4
+                    row.push(lut[q])
+                    row.push(lut[q + 1])
+                    row.push(lut[q + 2])
+                    row.push(255u8)
+                }
             }
         }
         for _ in 0..ky { out.push_bytes(row.view_of()) }
@@ -226,6 +308,8 @@ priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>, ch
     let frame = m.vic.frame
     let w = m.model.frame_width
     let h = m.model.screen_lines
+    let params = CrtParams.from_resources(s.chrome.res)
+    let sig = crt_signature(params)
     let vw = v.width()
     let vh_all = v.height()
     let vh = if vh_all > chrome_h { vh_all - chrome_h } else { 1.0 }
@@ -236,12 +320,13 @@ priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>, ch
         let ky = gui_texture_scale(box_h, h)
         let cycles = m.cycles
         let id = std.sync.Shared.with_mutex<GuiScreen, u64>(s.screen_image) { mut screen =>
-            if screen.id == 0 || screen.cycles != cycles || screen.kx != kx || screen.ky != ky {
-                gui_rgba(frame.view_of(), w, h, kx, ky, mut screen.rgba)
+            if screen.id == 0 || screen.cycles != cycles || screen.kx != kx || screen.ky != ky || screen.sig != sig {
+                gui_rgba(frame.view_of(), w, h, kx, ky, params, mut screen.rgba)
                 screen.id = ui.WindowHost.image(s.host_handle, screen.id, screen.rgba.view_of(), w * kx, h * ky)
                 screen.cycles = cycles
                 screen.kx = kx
                 screen.ky = ky
+                screen.sig = sig
             }
             screen.id
         }
@@ -257,12 +342,21 @@ priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>, ch
     let scale_y = box_h / h.to_f32()
     let ox = (vw - box_w) / 2.0
     let oy = (vh - box_h) / 2.0
+    // Fallback (no window host) path: adjusted palette + scanline shade.
+    // Blur is texture-path only; this path backs headless tests.
+    let adj = crt_adjusted_palette(params)
     let tris = Vec.new<ui.engine.TriInst>()
     for y in 0..h {
+        let shade_f = crt_shade_factor(params, y)
         let x: u64 = 0
         while x < w {
             let idx = frame[y * w + x] & 0x0f
-            let ink = vic_palette(idx)
+            let (ar, ag, ab) = adj[idx.to_u64()]
+            let ink = if shade_f >= 1.0 {
+                ui.Color.srgb(ar, ag, ab, 1.0)
+            } else {
+                ui.Color.srgb(crt_scale_u8(ar, shade_f), crt_scale_u8(ag, shade_f), crt_scale_u8(ab, shade_f), 1.0)
+            }
             let run_start = x
             while x < w && (frame[y * w + x] & 0x0f) == idx {
                 x = x + 1

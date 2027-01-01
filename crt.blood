@@ -1,0 +1,202 @@
+namespace bloodC64
+
+// VICE x64sc "CRT settings (VICII)" panel: port of the color math from
+// video-color.c's non-CRT palette path (video_calc_palette +
+// video_convert_renderer_to_rgb_gamma + video_gamma). Parameters are stored
+// as VICE resource values (per-mille scale), so a bloodC64rc written here can
+// be read by VICE and vice versa. With neutral values the adjusted palette
+// reproduces the base vic_rgb palette exactly (the RGB->YCbCr->RGB round trip
+// is the identity for all 16 VIC colors, verified in crt_tests.blood).
+//
+// The three PAL-only VIC-timing controls (oddline phase, oddline offset,
+// U-only delayline) are deliberately not exposed: bloodC64's VIC has no
+// odd/even-line phase model, so they would be dead sliders.
+
+@derive(Copy, Eq)
+pub struct CrtParams {
+    pub brightness: u64 = 1000     // 0..2000, neutral 1000 (100%)
+    pub contrast: u64 = 1000       // 0..2000, neutral 1000 (100%)
+    pub saturation: u64 = 1000     // 0..2000, neutral 1000 (100%)
+    pub tint: u64 = 1000           // 0..2000, neutral 1000 (-25..+25)
+    pub gamma: u64 = 1000          // 0..4000, neutral 1000 (0.00..4.00)
+    pub blur: u64 = 0              // 0..1000, neutral 0
+    pub scanline_shade: u64 = 1000 // 0..1000, neutral 1000 (100%)
+}
+
+// VICE slider stepping for each control (crtcontrolwidget.c control_info).
+@derive(Copy, Eq)
+pub enum CrtSliderField {
+    Brightness
+    Contrast
+    Saturation
+    Tint
+    Gamma
+    Blur
+    ScanlineShade
+}
+
+pub fn CrtParams.from_resources(r: Resources) -> CrtParams {
+    CrtParams {
+        brightness: crt_clamp_u64(r.crt_brightness, 0, 2000),
+        contrast: crt_clamp_u64(r.crt_contrast, 0, 2000),
+        saturation: crt_clamp_u64(r.crt_saturation, 0, 2000),
+        tint: crt_clamp_u64(r.crt_tint, 0, 2000),
+        gamma: crt_clamp_u64(r.crt_gamma, 0, 4000),
+        blur: crt_clamp_u64(r.crt_blur, 0, 1000),
+        scanline_shade: crt_clamp_u64(r.crt_scanline_shade, 0, 1000),
+    }
+}
+
+pub fn CrtParams.is_neutral(p: CrtParams) -> bool {
+    p.brightness == 1000 && p.contrast == 1000 && p.saturation == 1000 &&
+        p.tint == 1000 && p.gamma == 1000 && p.blur == 0 && p.scanline_shade == 1000
+}
+
+pub fn crt_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// Hash of all parameters; used to invalidate the cached screen texture when
+// a slider moves while the machine is paused (frame cycles stop changing).
+pub fn crt_signature(p: CrtParams) -> u64 {
+    let h: u64 = 0x9e3779b97f4a7c15
+    let h1 = crt_mix(h, p.brightness)
+    let h2 = crt_mix(h1, p.contrast)
+    let h3 = crt_mix(h2, p.saturation)
+    let h4 = crt_mix(h3, p.tint)
+    let h5 = crt_mix(h4, p.gamma)
+    let h6 = crt_mix(h5, p.blur)
+    crt_mix(h6, p.scanline_shade)
+}
+
+priv fn crt_mix(h: u64, v: u64) -> u64 {
+    let x = h ^ (v.wrapping_add(0x9e3779b9))
+    (x << 27) | (x >> 37)
+}
+
+// ---- VICE color math (video-color.c) ----
+
+// pow via exp/log1p (std has no f64 pow/log).
+priv fn crt_pow(x: f64, g: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    std.f64.exp(g * std.f64.log1p(x - 1.0))
+}
+
+// video_gamma: factor * pow(max(0, value + bri) * con, gam)
+priv fn crt_video_gamma(value: f64, factor: f64, gam: f64, bri: f64, con: f64) -> f64 {
+    let v = (value + bri) * con
+    if v <= 0.0 { return 0.0 }
+    let ret = factor * crt_pow(v, gam)
+    if ret < 0.0 { 0.0 } else { ret }
+}
+
+// video_convert_rgb_to_ycbcr (BT.601 forward matrix)
+priv fn crt_rgb_to_ycbcr(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let y = 0.2989 * r + 0.5866 * g + 0.1145 * b
+    let cb = -0.168736 * r - 0.331264 * g + 0.5 * b
+    let cr = 0.5 * r - 0.418688 * g - 0.081312 * b
+    (y, cb, cr)
+}
+
+// video_convert_ycbcr_to_rgb (reverse matrix), rounded and clamped to 0..255
+priv fn crt_ycbcr_to_rgb(y: f64, cb: f64, cr: f64) -> (u8, u8, u8) {
+    let rf = y + 1.402 * cr
+    let gf = y - 0.344136 * cb - 0.714136 * cr
+    let bf = y + 1.772 * cb
+    (crt_u8_round(rf), crt_u8_round(gf), crt_u8_round(bf))
+}
+
+priv fn crt_u8_round(v: f64) -> u8 {
+    if v <= 0.0 { return 0u8 }
+    if v >= 254.5 { return 255u8 }
+    (v + 0.5).to_u64().to_u8()
+}
+
+// Scale an 8-bit channel by a 0..1 factor (scanline shade / blur luma gain),
+// truncating and clamping like VICE's integer conversions.
+pub fn crt_scale_u8(v: u8, factor: f64) -> u8 {
+    if factor >= 1.0 { return v }
+    crt_u8_round(v.to_f64() * factor)
+}
+
+// Luma value (0..255 scale) to 8-bit gray: where the blur kernel lifts a
+// black pixel (zero chroma) toward its neighbours, VICE's Y blend yields a
+// gray fringe; this converts the blended luma directly.
+pub fn crt_luma_to_u8(y: f64) -> u8 {
+    crt_u8_round(y)
+}
+
+// Adjusted 16-color palette: base vic_rgb -> YCbCr -> tint/saturation ->
+// RGB -> brightness/contrast/gamma. Identical to vic_rgb when neutral.
+pub fn crt_adjusted_palette(p: CrtParams) -> Vec<(u8, u8, u8)> {
+    let sat = p.saturation.to_f64() / 1000.0
+    let bri = (p.brightness.to_i64() - 1000).to_f64() * (128.0 / 1000.0)
+    let con = p.contrast.to_f64() / 1000.0
+    let gam = p.gamma.to_f64() / 1000.0
+    let tin = p.tint.to_f64() * (50.0 / 2000.0) - 25.0
+    let factor = crt_pow(255.0, 1.0 - gam)
+    let out = Vec.with_capacity<(u8, u8, u8)>(16)
+    for i in 0..16 {
+        let (r, g, b) = vic_rgb(i.to_u8())
+        let (y, cb, cr) = crt_rgb_to_ycbcr(r.to_f64(), g.to_f64(), b.to_f64())
+        // PAL path: tint is added to cr, then saturation scales both.
+        let (r2, g2, b2) = crt_ycbcr_to_rgb(y, cb * sat, (cr + tin) * sat)
+        let rr = crt_u8_round(crt_video_gamma(r2.to_f64(), factor, gam, bri, con))
+        let gg = crt_u8_round(crt_video_gamma(g2.to_f64(), factor, gam, bri, con))
+        let bb = crt_u8_round(crt_video_gamma(b2.to_f64(), factor, gam, bri, con))
+        out.push((rr, gg, bb))
+    }
+    out
+}
+
+// Blur weights (video_calc_ycbcrtable): lf = 64 * blur / 1000, hf = 255 - 2*lf.
+pub fn crt_blur_weights(p: CrtParams) -> (u64, u64) {
+    let lf = 64 * crt_clamp_u64(p.blur, 0, 1000) / 1000
+    (lf, 255 - 2 * lf)
+}
+
+// Blend three luma values with the blur weights, /255 (VICE's horizontal
+// blur kernel applied per pixel, edges clamped by the caller).
+pub fn crt_blur_luma(yl: f64, yc: f64, yr: f64, lf: u64, hf: u64) -> f64 {
+    (yl * lf.to_f64() + yc * hf.to_f64() + yr * lf.to_f64()) / 255.0
+}
+
+// Scanline shade multiplies alternating (odd) VIC rows by res/1000.
+// Even rows are never shaded; neutral (1000) is a no-op.
+pub fn crt_shade_factor(p: CrtParams, row: u64) -> f64 {
+    if row % 2 == 0 { 1.0 } else { crt_clamp_u64(p.scanline_shade, 0, 1000).to_f64() / 1000.0 }
+}
+
+// ---- slider wiring helpers ----
+
+pub fn crt_slider_clamp(which: CrtSliderField, v: u64) -> u64 {
+    match which {
+        .Brightness | .Contrast | .Saturation | .Tint => crt_clamp_u64(v, 0, 2000)
+        .Gamma => crt_clamp_u64(v, 0, 4000)
+        .Blur | .ScanlineShade => crt_clamp_u64(v, 0, 1000)
+    }
+}
+
+pub fn crt_set_slider(mut r: Resources, which: CrtSliderField, v: u64) {
+    let c = crt_slider_clamp(which, v)
+    match which {
+        .Brightness => r.crt_brightness = c
+        .Contrast => r.crt_contrast = c
+        .Saturation => r.crt_saturation = c
+        .Tint => r.crt_tint = c
+        .Gamma => r.crt_gamma = c
+        .Blur => r.crt_blur = c
+        .ScanlineShade => r.crt_scanline_shade = c
+    }
+}
+
+// VICE's reset button restores factory (neutral) values.
+pub fn crt_reset(mut r: Resources) {
+    r.crt_brightness = 1000
+    r.crt_contrast = 1000
+    r.crt_saturation = 1000
+    r.crt_tint = 1000
+    r.crt_gamma = 1000
+    r.crt_blur = 0
+    r.crt_scanline_shade = 1000
+}

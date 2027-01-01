@@ -7,7 +7,7 @@ test "gui texture conversion preserves palette and integer pixel blocks" {
     frame.push(6)
     frame.push(3)
     let out = Vec.new<u8>()
-    gui_rgba(frame.view_of(), 2, 2, 2, 3, mut out)
+    gui_rgba(frame.view_of(), 2, 2, 2, 3, CrtParams {}, mut out)
     assert out.len() == 4 * 6 * 4
     for y in 0..6 {
         for x in 0..4 {
@@ -19,7 +19,7 @@ test "gui texture conversion preserves palette and integer pixel blocks" {
             assert out[at + 3] == 255
         }
     }
-    gui_rgba(frame.view_of(), 2, 2, 1, 1, mut out)
+    gui_rgba(frame.view_of(), 2, 2, 1, 1, CrtParams {}, mut out)
     assert out.len() == 16
     assert out[0] == 0 && out[1] == 0 && out[2] == 0
     assert out[4] == 255 && out[5] == 255 && out[6] == 255
