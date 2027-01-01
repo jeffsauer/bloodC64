@@ -1,0 +1,306 @@
+namespace bloodC64
+
+// VICE-style settings dialog (Preferences -> Settings..., Alt+O).
+//
+// Mirrors VICE 3.11's uisettings.c dialog: a category tree on the left,
+// live-applied widgets for the selected category on the right, and the
+// bottom bar with VICE's three checkboxes ("Save settings on exit",
+// "Confirm on exit", "Pause when showing settings") next to Close.
+// Like VICE's resource widgets, every edit applies immediately; the
+// dialog title follows VICE's "%s settings :: %s" format.
+
+@derive(Copy, Eq)
+pub enum SettingsBoolField {
+    WarpMode
+    ShowStatusbar
+    Sound
+    KeysetEnable
+    CartridgeReset
+    SaveResourcesOnExit
+    ConfirmOnExit
+    PauseOnSettings
+}
+
+@derive(Copy, Eq)
+pub enum SettingsComboField {
+    VideoStandard
+    SidModel
+    BorderMode
+    Joy1
+    Joy2
+}
+
+// Dialog-local UI state. Edits apply straight to Resources, so only the
+// selected category, the open dropdown, and drafts for numeric/ROM text
+// fields live here.
+pub struct SettingsState {
+    pub cat: u64 = 0
+    pub open_combo: Option<SettingsComboField> = .None
+    pub speed_draft: str = ""
+    pub rom_drafts: Vec<str> = Vec.new<str>()
+    pub paused_for_dialog: bool = false
+    pub was_paused: bool = false
+}
+
+pub fn SettingsState.open(res: Resources) -> SettingsState {
+    let st = SettingsState {}
+    let d = ""
+    std.text.push_u64(mut d, res.speed.to_u64())
+    st.speed_draft = d
+    st.rom_drafts.push(res.kernal_name.clone())
+    st.rom_drafts.push(res.basic_name.clone())
+    st.rom_drafts.push(res.chargen_name.clone())
+    st.rom_drafts.push(res.dos1541_name.clone())
+    st
+}
+
+// VICE main_nodes_c64 subset that bloodC64 has settings for. VICE's
+// "Peripheral devices" node has no supported fields yet, so it is omitted.
+pub fn settings_categories() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("Host")
+    v.push("Machine")
+    v.push("Display")
+    v.push("Audio")
+    v.push("Input devices")
+    v.push("Cartridges")
+    v
+}
+
+pub fn settings_video_standards() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("PAL")
+    v.push("NTSC")
+    v.push("NTSC (old)")
+    v.push("PAL-N")
+    v
+}
+pub fn settings_sid_models() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("6581")
+    v.push("8580")
+    v.push("8580 + digi boost")
+    v
+}
+pub fn settings_border_modes() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("Normal")
+    v.push("Full")
+    v.push("Debug")
+    v.push("None")
+    v
+}
+pub fn settings_joy_devices() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("None")
+    v.push("Numpad")
+    v.push("Keyset A")
+    v.push("Keyset B")
+    v
+}
+
+pub fn settings_video_standard_ix(s: VideoStandard) -> u64 {
+    match s {
+        .Pal => 0
+        .Ntsc => 1
+        .NtscOld => 2
+        .PalN => 3
+    }
+}
+
+pub fn settings_video_standard_from_ix(ix: u64) -> VideoStandard {
+    match ix {
+        1 => .Ntsc
+        2 => .NtscOld
+        3 => .PalN
+        _ => .Pal
+    }
+}
+
+pub fn settings_sid_ix(m: u64) -> u64 { if m > 2 { 0 } else { m } }
+pub fn settings_joy_ix(dev: u64) -> u64 { if dev > 3 { 0 } else { dev } }
+pub fn settings_border_ix(m: u64) -> u64 { if m > 3 { 0 } else { m } }
+
+// Numeric text edits: parse, clamp, and report whether the value changed.
+pub fn settings_set_speed(mut r: Resources, text: str) -> bool {
+    let t = std.text.trim(text)
+    if t.len() == 0 { return false }
+    if parse_u64_opt(t) is .Some(v) {
+        let clamped = if v < 10 { 10 } else if v > 2000 { 2000 } else { v }
+        if r.speed != clamped.to_i64() {
+            r.speed = clamped.to_i64()
+            return true
+        }
+    }
+    false
+}
+
+// ROM path edits: empty text keeps the previous value (a restart needs a
+// real file), matching the config parser's ignore-empty rule.
+pub fn settings_set_rom(mut r: Resources, which: u64, text: str) -> bool {
+    let t = std.text.trim(text)
+    if t.len() == 0 { return false }
+    match which {
+        0 => { if r.kernal_name != t { r.kernal_name = t.clone(); return true } }
+        1 => { if r.basic_name != t { r.basic_name = t.clone(); return true } }
+        2 => { if r.chargen_name != t { r.chargen_name = t.clone(); return true } }
+        3 => { if r.dos1541_name != t { r.dos1541_name = t.clone(); return true } }
+        _ => ()
+    }
+    false
+}
+
+priv fn settings_check(on: bool) -> ui.kit.CheckState {
+    if on { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked }
+}
+
+pub fn gui_draw_settings(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    let cats = settings_categories()
+    let cat = if c.settings.cat < cats.len() { cats[c.settings.cat].clone() } else { cats[0].clone() }
+    let row_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0), radius: 3.0, color: .Some(ui.Color.srgb(225, 228, 236, 1.0)) })
+    let row_sel = v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0), radius: 3.0, bg: .Some(ui.Color.srgb(52, 96, 170, 1.0)), color: .Some(ui.Color.srgb(255, 255, 255, 1.0)) })
+    let box_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(22, 24, 29, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(70, 76, 90, 1.0)), radius: 4.0, pad: ui.Insets.all(8.0) })
+
+    let ov_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.45)) })
+    v.stack("settings_overlay", ui.Box { w: .Fill, h: .Fill, style: ov_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseDialog)
+        v.col("settings_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(36, 39, 46, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(90, 96, 110, 1.0)), radius: 8.0, pad: ui.Insets.all(12.0) })
+            v.col("settings_panel", ui.Box { w: .Fixed { pt: 780.0 }, h: .Fixed { pt: 520.0 }, gap: 8.0, style: panel_st }) { mut v =>
+                let title_st = v.style(ui.Style { font: ui.Font { face: ui.FACE_BOLD, ..ui.Font.body() }, color: .Some(ui.Color.srgb(240, 242, 248, 1.0)) })
+                v.text("settings_title", "C64 settings :: ${cat}", title_st)
+
+                v.row("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                    // Category tree (VICE main_nodes_c64 subset).
+                    v.col("settings_tree", ui.Box { w: .Fixed { pt: 190.0 }, h: .Fill, style: box_st, gap: 2.0 }) { mut v =>
+                        for i in 0..cats.len() {
+                            let sel = c.settings.cat == i
+                            v.button_box("cat_${i}", cats[i], .Fill, .Hug, if sel { row_sel } else { row_st }, .SettingsCat { ix: i })
+                        }
+                    }
+                    // Live-applied widgets for the selected category.
+                    v.col("settings_content", ui.Box { w: .Fill, h: .Fill, style: box_st, gap: 6.0 }) { mut v =>
+                        match c.settings.cat {
+                            0 => settings_draw_host(c, mut v)
+                            1 => settings_draw_machine(c, mut v)
+                            2 => settings_draw_display(c, mut v)
+                            3 => settings_draw_audio(c, mut v)
+                            4 => settings_draw_input(c, mut v)
+                            _ => settings_draw_cartridges(c, mut v)
+                        }
+                    }
+                }
+
+                // Bottom bar: VICE's three dialog checkboxes next to Close.
+                v.row("settings_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }) { mut v =>
+                    v.col("settings_exits", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                        ui.kit.checkbox(mut v, "chk_save_exit", "Save settings on exit", settings_check(c.res.save_resources_on_exit), .SettingsBool { field: .SaveResourcesOnExit, on: !c.res.save_resources_on_exit }, .Dark)
+                        ui.kit.checkbox(mut v, "chk_confirm_exit", "Confirm on exit", settings_check(c.res.confirm_on_exit), .SettingsBool { field: .ConfirmOnExit, on: !c.res.confirm_on_exit }, .Dark)
+                        ui.kit.checkbox(mut v, "chk_pause_settings", "Pause when showing settings", settings_check(c.res.pause_on_settings), .SettingsBool { field: .PauseOnSettings, on: !c.res.pause_on_settings }, .Dark)
+                    }
+                    ui.kit.button(mut v, "settings_close", "Close", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .CloseDialog)
+                }
+            }
+        }
+    }
+}
+
+// ---- per-category content -----------------------------------------------
+
+priv fn settings_draw_host(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    let dim = v.style(ui.Style { color: .Some(ui.Color.srgb(150, 156, 170, 1.0)) })
+    let field_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(26, 28, 34, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(90, 96, 110, 1.0)), radius: 4.0, pad: ui.Insets.xy(8.0, 5.0), color: .Some(ui.Color.srgb(240, 242, 248, 1.0)) })
+    v.row("spd_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("spd_lbl", "Emulation speed:", dim)
+        v.col("spd_wrap", ui.Box { w: .Fixed { pt: 140.0 }, h: .Hug }) { mut v =>
+            v.field("speed_field", "Speed %", c.settings.speed_draft, ui.FieldSpec { style: field_st }, { move t => .SettingsSpeedText { text: t } })
+        }
+        v.text("spd_unit", "%", dim)
+    }
+    v.row("warp_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        ui.kit.checkbox(mut v, "chk_warp", "Warp mode", settings_check(c.res.warp_mode), .SettingsBool { field: .WarpMode, on: !c.res.warp_mode }, .Dark)
+    }
+}
+
+priv fn settings_draw_machine(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    let dim = v.style(ui.Style { color: .Some(ui.Color.srgb(150, 156, 170, 1.0)) })
+    let bold = v.style(ui.Style { font: ui.Font { face: ui.FACE_BOLD, ..ui.Font.body() }, color: .Some(ui.Color.srgb(240, 242, 248, 1.0)) })
+    let field_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(26, 28, 34, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(90, 96, 110, 1.0)), radius: 4.0, pad: ui.Insets.xy(8.0, 5.0), color: .Some(ui.Color.srgb(240, 242, 248, 1.0)) })
+    v.row("vid_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("vid_lbl", "Video standard:", dim)
+        v.col("vid_wrap", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug }) { mut v =>
+            ui.kit.select(mut v, "sel_video", "", settings_video_standards(), .Some(settings_video_standard_ix(c.res.video_standard)), c.settings.open_combo is .Some(.VideoStandard), .Dark, .SettingsComboOpen { which: .VideoStandard }, { ix => .SettingsComboPick { which: .VideoStandard, ix } })
+        }
+    }
+    v.text("rom_hdr", "ROM files:", bold)
+    let labels = ["Kernal:", "Basic:", "CharROM:", "1541 DOS:"]
+    for i in 0..labels.len() {
+        let draft = if i < c.settings.rom_drafts.len() { c.settings.rom_drafts[i].clone() } else { "".clone() }
+        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("rom_lbl_${i}", labels[i], dim)
+            v.col("rom_wrap_${i}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.field("rom_field_${i}", labels[i], draft, ui.FieldSpec { style: field_st }, { move t => .SettingsRomText { which: i, text: t } })
+            }
+        }
+    }
+}
+
+priv fn settings_draw_display(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    let dim = v.style(ui.Style { color: .Some(ui.Color.srgb(150, 156, 170, 1.0)) })
+    v.row("bord_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("bord_lbl", "Border mode:", dim)
+        v.col("bord_wrap", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug }) { mut v =>
+            ui.kit.select(mut v, "sel_border", "", settings_border_modes(), .Some(settings_border_ix(c.res.vicii_border_mode)), c.settings.open_combo is .Some(.BorderMode), .Dark, .SettingsComboOpen { which: .BorderMode }, { ix => .SettingsComboPick { which: .BorderMode, ix } })
+        }
+    }
+    v.row("sb_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        ui.kit.checkbox(mut v, "chk_statusbar", "Show status bar", settings_check(c.res.show_statusbar), .SettingsBool { field: .ShowStatusbar, on: !c.res.show_statusbar }, .Dark)
+    }
+}
+
+priv fn settings_draw_audio(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    let dim = v.style(ui.Style { color: .Some(ui.Color.srgb(150, 156, 170, 1.0)) })
+    v.row("snd_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        ui.kit.checkbox(mut v, "chk_sound", "Sound", settings_check(c.res.sound), .SettingsBool { field: .Sound, on: !c.res.sound }, .Dark)
+    }
+    let cur_v = if c.res.sound { c.res.sound_volume.to_f32() } else { 0.0 }
+    let shown = if c.res.sound { c.res.sound_volume } else { 0 }
+    v.row("vol_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("vol_lbl", "Master volume:", dim)
+        v.col("vol_wrap", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug }) { mut v =>
+            ui.kit.slider(mut v, "vol_slider", "", cur_v, ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 5.0, width: 240.0 }, .Dark, |val| { .SetVolume { vol: std.f32.round(val).to_u64() } })
+        }
+        v.text("vol_val", "${shown}%", dim)
+    }
+    v.row("sid_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("sid_lbl", "SID model:", dim)
+        v.col("sid_wrap", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug }) { mut v =>
+            ui.kit.select(mut v, "sel_sid", "", settings_sid_models(), .Some(settings_sid_ix(c.res.sid_model)), c.settings.open_combo is .Some(.SidModel), .Dark, .SettingsComboOpen { which: .SidModel }, { ix => .SettingsComboPick { which: .SidModel, ix } })
+        }
+    }
+}
+
+priv fn settings_draw_input(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    let dim = v.style(ui.Style { color: .Some(ui.Color.srgb(150, 156, 170, 1.0)) })
+    v.row("joy1_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.col("joy1_lbl", ui.Box { w: .Fixed { pt: 90.0 }, h: .Hug }) { mut v => v.text("joy1_lbl_t", "Joystick 1:", dim) }
+        v.col("joy1_wrap", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug }) { mut v =>
+            ui.kit.select(mut v, "sel_joy1", "", settings_joy_devices(), .Some(settings_joy_ix(c.res.joy_device1)), c.settings.open_combo is .Some(.Joy1), .Dark, .SettingsComboOpen { which: .Joy1 }, { ix => .SettingsComboPick { which: .Joy1, ix } })
+        }
+    }
+    v.row("joy2_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.col("joy2_lbl", ui.Box { w: .Fixed { pt: 90.0 }, h: .Hug }) { mut v => v.text("joy2_lbl_t", "Joystick 2:", dim) }
+        v.col("joy2_wrap", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug }) { mut v =>
+            ui.kit.select(mut v, "sel_joy2", "", settings_joy_devices(), .Some(settings_joy_ix(c.res.joy_device2)), c.settings.open_combo is .Some(.Joy2), .Dark, .SettingsComboOpen { which: .Joy2 }, { ix => .SettingsComboPick { which: .Joy2, ix } })
+        }
+    }
+    v.row("ks_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        ui.kit.checkbox(mut v, "chk_keyset", "Allow keyset joysticks", settings_check(c.res.keyset_enable), .SettingsBool { field: .KeysetEnable, on: !c.res.keyset_enable }, .Dark)
+    }
+}
+
+priv fn settings_draw_cartridges(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    v.row("cart_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        ui.kit.checkbox(mut v, "chk_cart_reset", "Reset machine when attaching cartridge", settings_check(c.res.cartridge_reset), .SettingsBool { field: .CartridgeReset, on: !c.res.cartridge_reset }, .Dark)
+    }
+}

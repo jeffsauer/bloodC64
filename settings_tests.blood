@@ -1,0 +1,98 @@
+namespace bloodC64
+
+test "settings combo index helpers round-trip and clamp" {
+    // Video standard round-trips through every index.
+    let vs: [VideoStandard] = [.Pal, .Ntsc, .NtscOld, .PalN]
+    for i in 0..vs.len() {
+        assert settings_video_standard_from_ix(i) == vs[i]
+        assert settings_video_standard_ix(vs[i]) == i
+    }
+    // Out-of-range video indexes fall back to PAL.
+    assert settings_video_standard_from_ix(99) == .Pal
+
+    // SID, joystick and border indexes clamp into range.
+    assert settings_sid_ix(0) == 0
+    assert settings_sid_ix(2) == 2
+    assert settings_sid_ix(7) == 0
+    assert settings_joy_ix(3) == 3
+    assert settings_joy_ix(9) == 0
+    assert settings_border_ix(3) == 3
+    assert settings_border_ix(42) == 0
+}
+
+test "settings speed edit parses, clamps and reports changes" {
+    let r = Resources.default()
+    assert r.speed == 100
+
+    // Empty and garbage text leave the value alone.
+    assert !settings_set_speed(mut r, "")
+    assert !settings_set_speed(mut r, "   ")
+    assert !settings_set_speed(mut r, "abc")
+    assert r.speed == 100
+
+    // A valid edit applies and reports a change.
+    assert settings_set_speed(mut r, "150")
+    assert r.speed == 150
+
+    // Re-setting the same value is not a change.
+    assert !settings_set_speed(mut r, "150")
+
+    // Out-of-range values clamp to [10, 2000].
+    assert settings_set_speed(mut r, "1")
+    assert r.speed == 10
+    assert settings_set_speed(mut r, "5000")
+    assert r.speed == 2000
+}
+
+test "settings ROM edit updates the named field only" {
+    let r = Resources.default()
+    let k0 = r.kernal_name.clone()
+
+    // Empty text keeps the previous value.
+    assert !settings_set_rom(mut r, 0, "")
+    assert r.kernal_name == k0
+
+    // Each index writes its own field.
+    assert settings_set_rom(mut r, 0, "roms/kernal.bin")
+    assert r.kernal_name == "roms/kernal.bin"
+    assert settings_set_rom(mut r, 1, "roms/basic.bin")
+    assert r.basic_name == "roms/basic.bin"
+    assert settings_set_rom(mut r, 2, "roms/chargen.bin")
+    assert r.chargen_name == "roms/chargen.bin"
+    assert settings_set_rom(mut r, 3, "roms/dos1541.bin")
+    assert r.dos1541_name == "roms/dos1541.bin"
+
+    // Unknown index is a no-op.
+    assert !settings_set_rom(mut r, 9, "x")
+}
+
+test "settings state opens with current values as drafts" {
+    let r = Resources.default()
+    r.speed = 137
+    r.kernal_name = "k.bin"
+    let st = SettingsState.open(r)
+    assert st.cat == 0
+    assert st.speed_draft == "137"
+    assert st.rom_drafts.len() == 4
+    assert st.rom_drafts[0] == "k.bin"
+    assert !st.paused_for_dialog
+}
+
+test "settings categories cover the supported VICE nodes" {
+    let cats = settings_categories()
+    assert cats.len() == 6
+    assert cats[0] == "Host"
+    assert cats[5] == "Cartridges"
+    // Every combo/bool label table is non-empty.
+    assert settings_video_standards().len() == 4
+    assert settings_sid_models().len() == 3
+    assert settings_border_modes().len() == 4
+    assert settings_joy_devices().len() == 4
+}
+
+test "settings dialog action is supported and hotkeyed" {
+    assert Action.SettingsDialog.is_supported()
+    // Alt+O opens the settings dialog; Shift+Alt+O stays on SettingsDefault.
+    assert hotkey_to_action(111, 0, true, false, false) is .Some(.SettingsDialog)
+    assert hotkey_to_action(111, 0, true, true, false) is .Some(.SettingsDefault)
+}

@@ -1,5 +1,45 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-01: VICE settings panel implemented, 155/155)
+
+`blood check` ok, **155/149→155 tests** green. The VICE settings dialog
+(Preferences → Settings..., Alt+O) is implemented in Blood with `pkg/ui`,
+mirroring VICE 3.11's `uisettings.c`:
+
+- New `settings_ui.blood`: `SettingsState` (selected category, open dropdown,
+  speed/ROM text drafts, pause bookkeeping) + `gui_draw_settings`. Layout is
+  a centered ~780x520 panel titled "C64 settings :: <cat>" with a left
+  category tree (Host, Machine, Display, Audio, Input devices, Cartridges —
+  VICE's "Peripheral devices" omitted, nothing supported there) and right
+  live-applied widgets. Bottom bar carries VICE's three checkboxes
+  ("Save settings on exit", "Confirm on exit", "Pause when showing settings")
+  next to Close.
+- **Live-apply model** like VICE's resource widgets: every edit mutates
+  `chrome.res` immediately (no OK/Cancel). `gui.blood` applies combos
+  (video standard / SID with a "takes effect after restart" notice, border
+  mode, joy devices with live `apply_joy_keys`) and bools (warp, keyset,
+  sound, statusbar, cartridge reset, and the three exit/pause flags). Speed
+  edits recompute `frame_ns`; ROM text edits update the resource drafts.
+- **PauseOnSettings**: opening the dialog records the machine's pause state
+  and pauses if `pause_on_settings`; Close restores the prior state
+  (mirrors VICE `settings_old_pause_state`).
+- `gui_ui.blood`: `GuiDialog.Settings`, six `GuiMsg` variants, `.Settings`
+  draw dispatch, the `.SettingsDialog` action arm, and Alt+O hotkey
+  (`111 => .SettingsDialog`; Shift+Alt+O stays SettingsDefault).
+  `resources.blood`: `.SettingsDialog => true` (menu item no longer greyed).
+- Tree rows use `button_box` with `.Fill` width (full-width rows like VICE's
+  tree, and a reliably clickable hit area); each joystick gets its own row.
+- New `settings_tests.blood` (6 tests): ix round-trips/clamps, speed
+  parse+clamp+change reporting, ROM field writes, `SettingsState.open`
+  drafts, category count, and `.SettingsDialog` support + hotkey.
+
+Verified in the omabox box `bloodC64`: dialog opens from the menu, all six
+categories render with correct VICE widgets, the video-standard dropdown
+opens and selecting NTSC applies with the restart notice, checkboxes show
+correct initial states, and Close dismisses. (Synthetic `alt+o` from omabox
+does not set the host hotkey flag, so the Alt+O path was confirmed by code
++ unit test rather than by synthetic keypress.)
+
 ## Current status (2027-01-01: file dialogs verified in the omabox GUI, 149/149)
 
 `blood check` ok, **149/149 tests**, full suite green with no special

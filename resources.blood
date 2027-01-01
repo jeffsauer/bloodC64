@@ -417,6 +417,7 @@ pub fn Action.is_supported(a: Action) -> bool {
         .WarpToggle | .PauseToggle | .AdvanceFrame => true
         .Speed200 | .Speed100 | .Speed50 | .Speed25 | .Speed10 => true
         .SwapJoysticks | .KeysetToggle => true
+        .SettingsDialog => true
         .SettingsLoad | .SettingsSave | .SettingsDefault => true
         .SettingsLoadFrom | .SettingsLoadExtra | .SettingsSaveTo => true
         .HelpAbout => true

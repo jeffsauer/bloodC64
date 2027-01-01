@@ -587,6 +587,66 @@ priv fn apply_emulator_action(mut s: GuiState, action: Action, now_ns: u64) need
     }
 }
 
+// Live application of settings-dialog combo edits (VICE resource-widget
+// semantics: changes apply immediately where the machine supports it).
+priv fn settings_apply_combo(mut s: GuiState, which: SettingsComboField, ix: u64, now_ns: u64) {
+    match which {
+        .VideoStandard => {
+            // Timing/model constants are baked into Machine at startup.
+            s.chrome.res.video_standard = settings_video_standard_from_ix(ix)
+            GuiChrome.set_notice(mut s.chrome, "Video standard takes effect after restart", now_ns)
+        }
+        .SidModel => {
+            s.chrome.res.sid_model = settings_sid_ix(ix)
+            GuiChrome.set_notice(mut s.chrome, "SID model takes effect after restart", now_ns)
+        }
+        .BorderMode => {
+            s.chrome.res.vicii_border_mode = settings_border_ix(ix)
+        }
+        .Joy1 => {
+            s.chrome.res.joy_device1 = settings_joy_ix(ix)
+            let port = Resources.joy_active_port(s.chrome.res)
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+                m.joy_active_port = port
+                Machine.apply_joy_keys(mut m)
+            }
+        }
+        .Joy2 => {
+            s.chrome.res.joy_device2 = settings_joy_ix(ix)
+            let port = Resources.joy_active_port(s.chrome.res)
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+                m.joy_active_port = port
+                Machine.apply_joy_keys(mut m)
+            }
+        }
+    }
+}
+
+// Live application of settings-dialog checkbox edits.
+priv fn settings_apply_bool(mut s: GuiState, field: SettingsBoolField, on: bool, now_ns: u64) {
+    match field {
+        .WarpMode => {
+            s.chrome.res.warp_mode = on
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => m.warp = on }
+            GuiChrome.set_notice(mut s.chrome, if on { "Warp mode ON" } else { "Warp mode OFF" }, now_ns)
+        }
+        .ShowStatusbar => { s.chrome.res.show_statusbar = on }
+        .Sound => { s.chrome.res.sound = on }
+        .KeysetEnable => {
+            s.chrome.res.keyset_enable = on
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+                m.keyset_enabled = on
+                Machine.apply_joy_keys(mut m)
+            }
+            GuiChrome.set_notice(mut s.chrome, if on { "Keyset joysticks enabled" } else { "Keyset joysticks disabled" }, now_ns)
+        }
+        .CartridgeReset => { s.chrome.res.cartridge_reset = on }
+        .SaveResourcesOnExit => { s.chrome.res.save_resources_on_exit = on }
+        .ConfirmOnExit => { s.chrome.res.confirm_on_exit = on }
+        .PauseOnSettings => { s.chrome.res.pause_on_settings = on }
+    }
+}
+
 priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { HostKeys, std.sys.Clock, ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let is_tick = msg is .Tick
     std.sync.Shared.with_mutex<GuiScreen, ()>(s.screen_image) { mut screen => screen.pace = is_tick }
@@ -867,6 +927,58 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
         }
         _ => ()
     }
+
+    // ---- settings dialog (live-applied edits, VICE-style) ----
+    let settings_handled = false
+    match msg {
+        .SettingsCat { ix } => {
+            if s.chrome.dialog is .Settings {
+                if ix < settings_categories().len() { s.chrome.settings.cat = ix }
+                s.chrome.settings.open_combo = .None
+            }
+            settings_handled = true
+        }
+        .SettingsComboOpen { which } => {
+            if s.chrome.dialog is .Settings {
+                let cur = s.chrome.settings.open_combo
+                s.chrome.settings.open_combo = if cur is .Some(w) && w == which { .None } else { .Some(which) }
+            }
+            settings_handled = true
+        }
+        .SettingsComboPick { which, ix } => {
+            if s.chrome.dialog is .Settings {
+                settings_apply_combo(mut s, which, ix, now_ns)
+                s.chrome.settings.open_combo = .None
+            }
+            settings_handled = true
+        }
+        .SettingsBool { field, on } => {
+            if s.chrome.dialog is .Settings {
+                settings_apply_bool(mut s, field, on, now_ns)
+            }
+            settings_handled = true
+        }
+        .SettingsSpeedText { text } => {
+            if s.chrome.dialog is .Settings {
+                s.chrome.settings.speed_draft = text.clone()
+                if settings_set_speed(mut s.chrome.res, text) {
+                    let model = std.sync.Shared.with_mutex<Machine, Model>(s.machine) { mut m => m.model.clone() }
+                    s.frame_ns = Resources.frame_ns_for(s.chrome.res, model)
+                }
+            }
+            settings_handled = true
+        }
+        .SettingsRomText { which, text } => {
+            if s.chrome.dialog is .Settings && which < 4 {
+                s.chrome.settings.rom_drafts[which] = text.clone()
+                let _ = settings_set_rom(mut s.chrome.res, which, text)
+            }
+            settings_handled = true
+        }
+        _ => ()
+    }
+    if settings_handled { return cmds }
+
     if chooser_opened {
         std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
             let _ = poll_host_keys(s, mut m, true)
@@ -1019,9 +1131,25 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
         }
         _ => ()
     }
+    // VICE PauseOnSettings: closing the dialog restores the pause state it
+    // saved when it opened.
+    if msg is .CloseDialog && s.chrome.dialog is .Settings && s.chrome.settings.paused_for_dialog {
+        s.chrome.settings.paused_for_dialog = false
+        if !s.chrome.settings.was_paused {
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => m.paused = false }
+        }
+    }
     let (opened_modal, run_action, next_cmds) = gui_on_chrome(mut s.chrome, move msg, move cmds)
     if run_action is .Some(act) {
         apply_emulator_action(mut s, act, now_ns)
+    }
+    if opened_modal && s.chrome.dialog is .Settings && s.chrome.res.pause_on_settings && !s.chrome.settings.paused_for_dialog {
+        let was = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => m.paused }
+        s.chrome.settings.was_paused = was
+        if !was {
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => m.paused = true }
+        }
+        s.chrome.settings.paused_for_dialog = true
     }
     if opened_modal {
         std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>

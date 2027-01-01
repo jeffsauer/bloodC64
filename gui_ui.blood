@@ -23,6 +23,7 @@ pub enum GuiDialog {
     About
     AttachPath { kind: AttachDialogKind, path: str, error: str }
     Chooser
+    Settings
 }
 
 @derive(Eq)
@@ -62,6 +63,12 @@ pub enum GuiMsg {
     ChooserSaveText { text: str }
     SetVolume { vol: u64 }
     ToggleMute
+    SettingsCat { ix: u64 }
+    SettingsComboOpen { which: SettingsComboField }
+    SettingsComboPick { which: SettingsComboField, ix: u64 }
+    SettingsBool { field: SettingsBoolField, on: bool }
+    SettingsSpeedText { text: str }
+    SettingsRomText { which: u64, text: str }
 }
 
 // Live emulator telemetry snapshot for the status bar.
@@ -94,6 +101,7 @@ pub struct GuiChrome {
     pub quit_requested: bool = false
     pub last_action: Option<Action> = .None
     pub chooser: FileChooser = FileChooser {}
+    pub settings: SettingsState = SettingsState {}
 }
 
 pub fn GuiChrome.has_modal_open(c: GuiChrome) -> bool {
@@ -603,6 +611,7 @@ pub fn gui_draw_overlays(c: GuiChrome, mut v: ui.View<GuiMsg>) {
             }
         }
         .Chooser => { gui_draw_chooser(c, mut v) }
+        .Settings => { gui_draw_settings(c, mut v) }
         .AttachPath { kind, path, error } => {
             let title = match kind {
                 .Smart => "Smart-attach a file"
@@ -694,6 +703,7 @@ pub fn hotkey_to_action(sym: u32, base: u32, alt: bool, shift: bool, ctrl: bool)
     }
     match lo {
         97 => .Some(.SmartAttach)               // Alt+A
+        111 => .Some(.SettingsDialog)           // Alt+O
         56 => .Some(.DriveAttach8)              // Alt+8
         105 => .Some(.FliplistAdd8)             // Alt+I
         107 => .Some(.FliplistRemove8)          // Alt+K
@@ -749,6 +759,11 @@ pub fn gui_on_chrome(mut c: GuiChrome, move msg: GuiMsg, move cmds: ui.Cmds<GuiM
             c.open_submenu = .None
             c.last_action = .Some(action)
             match action {
+                .SettingsDialog => {
+                    c.dialog = .Settings
+                    c.settings = SettingsState.open(c.res)
+                    opened_modal = true
+                }
                 .HelpAbout => {
                     c.dialog = .About
                     opened_modal = true
