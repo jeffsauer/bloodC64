@@ -225,7 +225,8 @@ test "crt blur lifts black pixels and darkens white next to them" {
     frame.push(0)
     frame.push(1)
     let out = Vec.new<u8>()
-    gui_rgba(frame.view_of(), 2, 2, 1, 1, CrtParams { blur: 500, ..CrtParams {} }, mut out)
+    let full = GuiCrop { x: 0, first: 0, last: 1, w: 2, h: 2 }
+    gui_rgba(frame.view_of(), 2, 2, full, 1, 1, CrtParams { blur: 500, ..CrtParams {} }, mut out)
     assert out.len() == 16
     // Black pixels gain a gray fringe from the white neighbour (32 luma).
     assert out[0] == 32 && out[1] == 32 && out[2] == 32 && out[3] == 255
@@ -242,7 +243,8 @@ test "crt scanline shade dims odd output rows in the texture path" {
     frame.push(0)
     frame.push(1)
     let out = Vec.new<u8>()
-    gui_rgba(frame.view_of(), 2, 2, 1, 1, CrtParams { scanline_shade: 500, ..CrtParams {} }, mut out)
+    let full = GuiCrop { x: 0, first: 0, last: 1, w: 2, h: 2 }
+    gui_rgba(frame.view_of(), 2, 2, full, 1, 1, CrtParams { scanline_shade: 500, ..CrtParams {} }, mut out)
     assert out.len() == 16
     // Even row untouched.
     assert out[0] == 0 && out[4] == 255

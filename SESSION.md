@@ -1,5 +1,39 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-01: VICE border-mode geometry crop, 173/173)
+
+`blood check` ok, **173/173 tests** green. The display now crops the VIC
+framebuffer to the window VICE shows for each `VICIIBorderMode`, so the
+border areas are proportional to x64sc instead of showing the whole raster:
+
+- `gui.blood`: `gui_border_window` ports the (left border, right border,
+  first/last displayed line) table from VICE `src/vicii/vicii-timing.h`
+  for all four standards x four modes (including NTSC's wrap of the last
+  lines past the raster end, per the "Y display ranges" note);
+  `gui_border_crop` anchors the window on the gfx area and clamps it to the
+  raster — debug mode's 136px left border does not fit bloodC64's gfx
+  offset (92), so debug degrades to the full raster, which is debug mode's
+  intent; `gui_pixel_aspect` ports `vicii_get_pixel_aspect` (PAL 0.9365,
+  PALN 0.9077, NTSC 0.75, NTSC-old 0.7617) so the display width is scaled
+  like VICE (PAL normal 384x272 -> ~1.32 physical, i.e. 4:3-ish).
+  `gui_rgba` takes the crop plus kx/ky: display lines past the raster end
+  wrap (NTSC), blur neighbours read across the full raster so crop edges
+  blend correctly, scanline shade stays tied to the source VIC row.
+  `gui_paint_locked` fits the aspect-corrected box (crop.w x aspect) into
+  the viewport, centered — the old fixed 4:3 box is gone (View.image
+  stretches to the given size anyway, so the old code distorted the
+  raster). `GuiScreen.crop_mode` keys the texture cache so live border-mode
+  switches re-render even while paused.
+- `gui_tests.blood` / `crt_tests.blood`: `gui_rgba` call sites updated to
+  the new signature; new tests cover the NTSC wrap, the per-standard/mode
+  crop geometry and the pixel aspect.
+
+Verified in the omabox box `bloodC64` (PAL default): normal mode measures
+32/320/32 px columns and 35/200/37 row borders at horizontal 3.29x /
+vertical 3.51x scale (exact, the difference is the pixel aspect); Full
+shows ~79% gfx, Debug the full raster, None the zoomed 320x200 window; all
+four switch live from Settings -> Display and back.
+
 ## Current status (2027-01-01: CRT adjustments panel implemented, 170/170)
 
 `blood check` ok, **170/170 tests** green. The CRT statusbar panel from

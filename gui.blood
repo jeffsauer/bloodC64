@@ -10,8 +10,21 @@ pub struct GuiScreen {
     pub kx: u64
     pub ky: u64
     pub sig: u64 = 0
+    pub crop_mode: u64 = 0
     pub rgba: Vec<u8>
     pub pace: bool = false
+}
+
+// Display window of the VIC framebuffer for a border mode (VICE
+// src/vicii/vicii-timing.h geometry). x/first/last/w describe the window in
+// raster coordinates; `last` may exceed the raster height for NTSC, in which
+// case display lines wrap past the frame end into the bottom border.
+pub struct GuiCrop {
+    pub x: u64
+    pub first: u64
+    pub last: u64
+    pub w: u64
+    pub h: u64
 }
 
 // Live speed/FPS meter updated every ~500 ms.
@@ -192,11 +205,72 @@ priv fn gui_texture_scale(box: f32, native: u64) -> u64 {
     k
 }
 
-// Expand the VIC framebuffer to RGBA. `p` carries the VICE CRT settings:
-// brightness/contrast/saturation/tint/gamma adjust the 16-color palette,
-// blur blends luma across horizontal neighbours, and scanline shade dims
-// odd rows. Neutral parameters reproduce the plain vic_rgb expansion.
-priv fn gui_rgba(frame: [u8], w: u64, h: u64, kx: u64, ky: u64, p: CrtParams, mut out: Vec<u8>) {
+// Border-mode geometry per video standard, ported from VICE
+// src/vicii/vicii-timing.h: (left border, right border, first displayed line,
+// last displayed line). Modes: 0=normal, 1=full, 2=debug, 3=none. NTSC last
+// lines run past the raster height (263/262) and wrap into the bottom border;
+// see the "Y display ranges" note in vicii-timing.h.
+pub fn gui_border_window(model: Model, mode: u64) -> (u64, u64, u64, u64) {
+    match model.standard {
+        .Pal => match mode {
+            1 => (48, 36, 8, 300)
+            2 => (136, 48, 0, 311)
+            3 => (0, 0, 51, 250)
+            _ => (32, 32, 16, 287)
+        }
+        .Ntsc => match mode {
+            1 => (56, 44, 22, 274)
+            2 => (136, 64, 20, 282)
+            3 => (0, 0, 51, 250)
+            _ => (32, 32, 28, 274)
+        }
+        .NtscOld => match mode {
+            1 => (56, 44, 22, 274)
+            2 => (136, 56, 20, 281)
+            3 => (0, 0, 51, 250)
+            _ => (32, 32, 28, 274)
+        }
+        .PalN => match mode {
+            1 => (56, 44, 8, 300)
+            2 => (136, 64, 0, 311)
+            3 => (0, 0, 51, 250)
+            _ => (32, 32, 16, 287)
+        }
+    }
+}
+
+// The framebuffer window a border mode displays. The window is anchored on
+// the gfx area (VICE measures its left/right borders from the gfx position)
+// and clamped to the raster: debug mode's 136px left border does not fit
+// bloodC64's gfx offset (92), so it degrades to the full raster.
+pub fn gui_border_crop(model: Model, mode: u64) -> GuiCrop {
+    let (l, r, first, last) = gui_border_window(model, mode)
+    let x = if model.gfx_left_x > l { model.gfx_left_x - l } else { 0 }
+    let w0 = l + model.gfx_width + r
+    let w = if x + w0 > model.frame_width { model.frame_width - x } else { w0 }
+    let h = if last >= first { last - first + 1 } else { model.screen_lines }
+    GuiCrop { x: x, first: first, last: last, w: w, h: h }
+}
+
+// VICE pixel aspect ratios (src/vicii/vicii.c vicii_get_pixel_aspect): the
+// display width is scaled by this factor, so pixels are not square.
+pub fn gui_pixel_aspect(model: Model) -> f32 {
+    match model.standard {
+        .Pal => 0.93650794
+        .PalN => 0.90769231
+        .Ntsc => 0.75
+        .NtscOld => 0.76171875
+    }
+}
+
+// Expand a cropped region of the VIC framebuffer to RGBA. `crop` selects the
+// border-mode window (VICE vicii-timing geometry); display lines past the
+// raster end wrap (NTSC). `p` carries the VICE CRT settings: brightness/
+// contrast/saturation/tint/gamma adjust the 16-color palette, blur blends
+// luma across horizontal neighbours (across the full raster, so the crop
+// edges blend correctly), and scanline shade dims odd VIC rows. Neutral
+// parameters reproduce the plain vic_rgb expansion.
+priv fn gui_rgba(frame: [u8], fw: u64, fh: u64, crop: GuiCrop, kx: u64, ky: u64, p: CrtParams, mut out: Vec<u8>) {
     let adj = crt_adjusted_palette(p)
     let shade = p.scanline_shade < 1000
     let shade_f = p.scanline_shade.to_f64() / 1000.0
@@ -231,21 +305,24 @@ priv fn gui_rgba(frame: [u8], w: u64, h: u64, kx: u64, ky: u64, p: CrtParams, mu
             luma.push(0.299 * r.to_f64() + 0.587 * g.to_f64() + 0.114 * b.to_f64())
         }
     }
-    let blended = Vec.with_capacity<u8>(if blur { w * h * 3 } else { 0 })
+    let blended = Vec.with_capacity<u8>(if blur { crop.w * crop.h * 3 } else { 0 })
     out.clear()
-    out.reserve(w * kx * h * ky * 4)
-    let row = Vec.with_capacity<u8>(w * kx * 4)
+    out.reserve(crop.w * kx * crop.h * ky * 4)
+    let row = Vec.with_capacity<u8>(crop.w * kx * 4)
     let stride = 4 * kx
-    for y in 0..h {
+    for dy in 0..crop.h {
+        // Display line -> raster line; NTSC windows wrap past the frame end.
+        let y = (crop.first + dy) % fh
         row.clear()
         let use_shade = shade && y % 2 == 1
         let lut = if use_shade { pal_shaded.view_of() } else { pal.view_of() }
         if blur {
             blended.clear()
-            for x in 0..w {
-                let idx = (frame[y * w + x] & 0x0f).to_u64()
-                let li = if x > 0 { (frame[y * w + x - 1] & 0x0f).to_u64() } else { idx }
-                let ri = if x + 1 < w { (frame[y * w + x + 1] & 0x0f).to_u64() } else { idx }
+            for dx in 0..crop.w {
+                let x = crop.x + dx
+                let idx = (frame[y * fw + x] & 0x0f).to_u64()
+                let li = if x > 0 { (frame[y * fw + x - 1] & 0x0f).to_u64() } else { idx }
+                let ri = if x + 1 < fw { (frame[y * fw + x + 1] & 0x0f).to_u64() } else { idx }
                 let (r, g, b) = adj[idx]
                 let yc = luma[idx]
                 let yb = crt_blur_luma(luma[li], yc, luma[ri], lf, hf)
@@ -276,10 +353,10 @@ priv fn gui_rgba(frame: [u8], w: u64, h: u64, kx: u64, ky: u64, p: CrtParams, mu
                 blended.push(b2)
             }
         }
-        for x in 0..w {
+        for dx in 0..crop.w {
             if blur {
                 // blended holds only this row's pixels (cleared per row).
-                let at = x * 3
+                let at = dx * 3
                 let r = blended[at]
                 let g = blended[at + 1]
                 let b = blended[at + 2]
@@ -290,7 +367,7 @@ priv fn gui_rgba(frame: [u8], w: u64, h: u64, kx: u64, ky: u64, p: CrtParams, mu
                     row.push(255u8)
                 }
             } else {
-                let at = (frame[y * w + x] & 0x0f).to_u64() * stride
+                let at = (frame[y * fw + crop.x + dx] & 0x0f).to_u64() * stride
                 for j in 0..kx {
                     let q = at + j * 4
                     row.push(lut[q])
@@ -306,51 +383,62 @@ priv fn gui_rgba(frame: [u8], w: u64, h: u64, kx: u64, ky: u64, p: CrtParams, mu
 
 priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>, chrome_h: f32) needs { ui.WindowHost } {
     let frame = m.vic.frame
-    let w = m.model.frame_width
-    let h = m.model.screen_lines
+    let fw = m.model.frame_width
+    let fh = m.model.screen_lines
+    let mode = s.chrome.res.vicii_border_mode
+    let crop = gui_border_crop(m.model, mode)
     let params = CrtParams.from_resources(s.chrome.res)
     let sig = crt_signature(params)
     let vw = v.width()
     let vh_all = v.height()
     let vh = if vh_all > chrome_h { vh_all - chrome_h } else { 1.0 }
-    let box_w = if vw < vh * (4.0 / 3.0) { vw } else { vh * (4.0 / 3.0) }
-    let box_h = box_w * 0.75
+    // Fit the cropped border-mode window into the view. VICE scales the
+    // display width by the pixel aspect ratio, so the physical box is
+    // crop.w * aspect x crop.h (PAL normal: 384x272 -> ~1.32, i.e. 4:3-ish).
+    let aspect = gui_pixel_aspect(m.model)
+    let phys_w = crop.w.to_f32() * aspect
+    let phys_h = crop.h.to_f32()
+    let scale = if vw * phys_h < vh * phys_w { vw / phys_w } else { vh / phys_h }
+    let draw_w = phys_w * scale
+    let draw_h = phys_h * scale
     if s.host_handle != 0 {
-        let kx = gui_texture_scale(box_w, w)
-        let ky = gui_texture_scale(box_h, h)
+        let kx = gui_texture_scale(draw_w, crop.w)
+        let ky = gui_texture_scale(draw_h, crop.h)
         let cycles = m.cycles
         let id = std.sync.Shared.with_mutex<GuiScreen, u64>(s.screen_image) { mut screen =>
-            if screen.id == 0 || screen.cycles != cycles || screen.kx != kx || screen.ky != ky || screen.sig != sig {
-                gui_rgba(frame.view_of(), w, h, kx, ky, params, mut screen.rgba)
-                screen.id = ui.WindowHost.image(s.host_handle, screen.id, screen.rgba.view_of(), w * kx, h * ky)
+            if screen.id == 0 || screen.cycles != cycles || screen.kx != kx || screen.ky != ky || screen.sig != sig || screen.crop_mode != mode {
+                gui_rgba(frame.view_of(), fw, fh, crop, kx, ky, params, mut screen.rgba)
+                screen.id = ui.WindowHost.image(s.host_handle, screen.id, screen.rgba.view_of(), crop.w * kx, crop.h * ky)
                 screen.cycles = cycles
                 screen.kx = kx
                 screen.ky = ky
                 screen.sig = sig
+                screen.crop_mode = mode
             }
             screen.id
         }
         if id != 0 {
             let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)) })
             v.col("screen_fit", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: bg_st }) { mut v =>
-                v.image("vic", ui.Size { w: box_w, h: box_h }, ui.ImageId { raw: id.to_u32() })
+                v.image("vic", ui.Size { w: draw_w, h: draw_h }, ui.ImageId { raw: id.to_u32() })
             }
             return
         }
     }
-    let scale_x = box_w / w.to_f32()
-    let scale_y = box_h / h.to_f32()
-    let ox = (vw - box_w) / 2.0
-    let oy = (vh - box_h) / 2.0
     // Fallback (no window host) path: adjusted palette + scanline shade.
     // Blur is texture-path only; this path backs headless tests.
+    let scale_x = draw_w / crop.w.to_f32()
+    let scale_y = draw_h / crop.h.to_f32()
+    let ox = (vw - draw_w) / 2.0
+    let oy = (vh - draw_h) / 2.0
     let adj = crt_adjusted_palette(params)
     let tris = Vec.new<ui.engine.TriInst>()
-    for y in 0..h {
+    for dy in 0..crop.h {
+        let y = (crop.first + dy) % fh
         let shade_f = crt_shade_factor(params, y)
         let x: u64 = 0
-        while x < w {
-            let idx = frame[y * w + x] & 0x0f
+        while x < crop.w {
+            let idx = frame[y * fw + crop.x + x] & 0x0f
             let (ar, ag, ab) = adj[idx.to_u64()]
             let ink = if shade_f >= 1.0 {
                 ui.Color.srgb(ar, ag, ab, 1.0)
@@ -358,13 +446,13 @@ priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>, ch
                 ui.Color.srgb(crt_scale_u8(ar, shade_f), crt_scale_u8(ag, shade_f), crt_scale_u8(ab, shade_f), 1.0)
             }
             let run_start = x
-            while x < w && (frame[y * w + x] & 0x0f) == idx {
+            while x < crop.w && (frame[y * fw + crop.x + x] & 0x0f) == idx {
                 x = x + 1
             }
             let x0 = ox + run_start.to_f32() * scale_x
             let x1 = ox + x.to_f32() * scale_x
-            let y0 = oy + y.to_f32() * scale_y
-            let y1 = oy + (y.to_f32() + 1.0) * scale_y
+            let y0 = oy + dy.to_f32() * scale_y
+            let y1 = oy + (dy.to_f32() + 1.0) * scale_y
             tris.push(ui.engine.tri_solid(x0, y0, x1, y0, x0, y1, ink, 1.0, ui.engine.NO_CLIP, 0u32))
             tris.push(ui.engine.tri_solid(x1, y0, x1, y1, x0, y1, ink, 1.0, ui.engine.NO_CLIP, 0u32))
         }
