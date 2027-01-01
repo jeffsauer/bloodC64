@@ -31,9 +31,17 @@ flags (~57 s wall). Pushed as `a767243`, `14d1690`, `943878f`, `934031c`,
   ~249 ms (FMC calibration, millions of `OpAmp.solve` calls); SINC
   resampler ~2.3 ms. The timeouts were a test-budget problem, not an
   emulator-speed deficit.
-- Open: cache/share the FMC calibration tables (constants per chip
-  model, not per instance) so `Sid.new` drops to sub-millisecond — also
-  removes a ~250 ms hitch on every GUI attach/reset/power-cycle.
+- FMC table caching: investigated and dropped — not needed. The tables
+  are read-only constants (pure functions of chip-model data, no RNG or
+  clock; every runtime use is an indexed read), but `Sid.new` runs only
+  from `Machine.new`, i.e. once per process, and every
+  reset/power-cycle/soft-reset/cart-attach path goes through `Sid.reset`,
+  which keeps the existing tables. There is no repeated rebuild to cache;
+  the 249 ms is a one-time startup cost. Blood also has no global mutable
+  state (`static mut` refused; services are lexical and would need
+  ~55 call sites touched), so a cache could not be shared anyway. If the
+  one-time 249 ms ever matters, the lever is speeding up `OpAmp.solve`
+  calibration, not caching.
 
 ## Current status (2027-01-01: VICE-style GUI, phases 0-2)
 
