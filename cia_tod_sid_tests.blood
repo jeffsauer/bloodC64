@@ -242,3 +242,31 @@ test "sid paddles and decaying bus" {
     for _ in 0..0x01d00 { Sid.clock(mut m.sid) }
     assert Machine.read(mut m, 0xd401) == 0
 }
+
+test "cia icr read returns pending flags and bit 7 without mask bits" {
+    let c = Cia.new()
+    // Enable both Timer B (bit 1) and SDR (bit 3) in the mask; nothing pending yet.
+    Cia.write(mut c, 0x0d, 0x8a)
+    assert Cia.read(mut c, 0x0d) == 0x00
+
+    // Fire Timer B only (latch = 2, start one-shot). ICR read must report
+    // bit 7 + bit 1 (0x82), never bit 3 from the mask, and then clear.
+    Cia.write(mut c, 6, 2)
+    Cia.write(mut c, 7, 0)
+    Cia.write(mut c, 0x0f, 0x19)
+    for _ in 0..8 { Cia.clock(mut c) }
+    assert Cia.irq_active(c)
+    assert Cia.read(mut c, 0x0d) == 0x82
+    assert !Cia.irq_active(c)
+    assert Cia.read(mut c, 0x0d) == 0x00
+
+    // Unmasked Timer A underflow sets bit 0 in ICR read without bit 7.
+    Cia.write(mut c, 4, 2)
+    Cia.write(mut c, 5, 0)
+    Cia.write(mut c, 0x0e, 0x19)
+    for _ in 0..8 { Cia.clock(mut c) }
+    assert !Cia.irq_active(c)
+    assert Cia.read(mut c, 0x0d) == 0x01
+    assert Cia.read(mut c, 0x0d) == 0x00
+}
+

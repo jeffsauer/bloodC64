@@ -358,7 +358,14 @@ pub fn Cia.read(mut cia: Cia, addr: u16) -> u8 {
             cia.tod_latch[(addr & 0x0f).to_u64() - 8]
         }
         0x0c => cia.sdr
-        0x0d => { let v = cia.irq_pending | cia.irq_mask; cia.irq_pending = 0; v }
+        0x0d => {
+            // CIA ICR read (VICE ciacore.c): returns pending flags in bits 0-4
+            // and bit 7 if any unmasked interrupt was pending; clears pending flags.
+            let hi: u8 = if (cia.irq_pending & cia.irq_mask & 0x1f) != 0 { 0x80 } else { 0 }
+            let v = (cia.irq_pending & 0x1f) | hi
+            cia.irq_pending = 0
+            v
+        }
         0x0e => cia.cra
         0x0f => cia.crb
         _ => 0xff
