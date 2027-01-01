@@ -1,5 +1,22 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-01: SID filter summer fix, DOH intro audio)
+
+`blood check` ok, **124/124 tests** (replay hashes unchanged). Pushed as
+`7a304df`.
+
+- **SID filter** (`sid.blood` `update_mixing`): the input-summer table
+  section used the mixer offsets (0, 1, 1+1<<16, ...) instead of reSIDfp's
+  summer offsets (0, 2<<16, 5<<16, 9<<16, 14<<16). A regression from the
+  reSIDfp rewrite `f0b1842`; `f65fd9f` had them right. Any voice routed
+  into the filter railed to near-DC and was removed by the external
+  high-pass.
+- Symptom: Arkanoid DOH crack intro (voices 2+3 through low-pass) was
+  silent. Unfiltered music (Tetris, SID_Player) was unaffected.
+- Test: "sid 8580 filter passes a voice routed through it".
+- Checked headless in omabox via SID output WAV (intro music present);
+  SID_Player, Tetris, ARKANOI1.T64, Lemmings still produce audio.
+
 ## Current status (2026-12-31, late night: Lemmings, BA timing, drive sync)
 
 `blood check` ok, **123/123 tests**. Pushed as `2c0c11b`.
