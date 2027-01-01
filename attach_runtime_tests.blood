@@ -27,6 +27,10 @@ test "drive 8 is enabled at power-on like VICE true drive emulation" {
     }
 }
 
+// Same real-game boot cost as the TETRIS+Lemmings test below (~27 s
+// alone, more under parallel load); the default 30 s case timeout is
+// too tight.
+@timeout(ms: 120000)
 test "runtime smart autostart of DOH zip loads and runs" {
     provide { std.sys.Host } {
         let m = fresh_machine()?
@@ -39,6 +43,9 @@ test "runtime smart autostart of DOH zip loads and runs" {
     }
 }
 
+// Boots two real game images for 3200 frames total (~50 s on this
+// machine); the default 30 s case timeout is not enough headroom.
+@timeout(ms: 120000)
 test "runtime smart autostart of TETRIS1.D64 and Lemmings zip" {
     provide { std.sys.Host } {
         let m = fresh_machine()?
@@ -55,6 +62,9 @@ test "runtime smart autostart of TETRIS1.D64 and Lemmings zip" {
     }
 }
 
+// Real-game boot: ~19-23 s under full-suite parallel load, too close
+// to the default 30 s case timeout to be reliable.
+@timeout(ms: 120000)
 test "runtime smart autostart of ARKANOI1.T64 and tetris.prg" {
     provide { std.sys.Host } {
         let m = fresh_machine()?
@@ -71,6 +81,9 @@ test "runtime smart autostart of ARKANOI1.T64 and tetris.prg" {
     }
 }
 
+// Real-game boot + typed LOAD: ~20 s under full-suite parallel load,
+// too close to the default 30 s case timeout to be reliable.
+@timeout(ms: 120000)
 test "attach disk without autostart then typed LOAD works" {
     provide { std.sys.Host } {
         let m = fresh_machine()?

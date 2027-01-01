@@ -131,6 +131,9 @@ priv fn zip_replay(zip_path: str, frames: u64) -> (u64, u64) needs { std.sys.Fs 
     (state_hash(m), state_hash(m2))
 }
 
+// Four game boots x 300 frames: ~23 s under full-suite parallel load,
+// too close to the default 30 s case timeout to be reliable.
+@timeout(ms: 120000)
 test "zip autostart integration matches plain PRG" {
     provide { std.sys.Host } {
         let (a, b) = zip_replay("testdata/zip/dynamic.zip", 300)?

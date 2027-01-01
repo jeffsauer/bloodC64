@@ -5,8 +5,14 @@ namespace bloodC64
 // are the NMOS/VICE cycle counts, which bloodC64 follows.
 // Page-cross cases are checked separately.
 
-priv fn timing_setup(opcode: u8) -> Machine {
-    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+// Inject one opcode's bytes into an already-reset machine. The machine is
+// reused across all 256 opcodes: a fresh Machine.new per opcode costs
+// ~271 ms (reSIDfp FMC calibration tables in Sid.new) and the test only
+// needs a known CPU state plus these bytes for a single instruction.
+// The CPU is restored to its post-reset state per opcode: X=Y=0 keeps
+// indexed addressing off page-cross paths and clean flags keep branch
+// timing deterministic (Machine.reset leaves N/V/D/Z/C dirty).
+priv fn timing_setup(mut m: Machine, opcode: u8) {
     Machine.inject(mut m, 0x1000, opcode)
     Machine.inject(mut m, 0x1001, 0x00)
     Machine.inject(mut m, 0x2000, 0x00)
@@ -17,13 +23,15 @@ priv fn timing_setup(opcode: u8) -> Machine {
     if opcode == 0x60 { Machine.inject(mut m, 0x0101, 0x00); Machine.inject(mut m, 0x0102, 0x10) }
     if opcode == 0x40 { Machine.inject(mut m, 0x0101, 0x00); Machine.inject(mut m, 0x0102, 0x01); Machine.inject(mut m, 0x0103, 0x10) }
     m.cpu.pc = 0x1000
-    m
 }
 
 test "opcode_timing" {
     let expect: [u64; 256] = [7, 6, 2, 8, 3, 3, 5, 5, 3, 2, 2, 2, 4, 4, 6, 6, 3, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, 6, 6, 2, 8, 3, 3, 5, 5, 4, 2, 2, 2, 4, 4, 6, 6, 2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, 6, 6, 2, 8, 3, 3, 5, 5, 3, 2, 2, 2, 3, 4, 6, 6, 3, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, 6, 6, 2, 8, 3, 3, 5, 5, 4, 2, 2, 2, 5, 4, 6, 6, 2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, 2, 6, 2, 6, 3, 3, 3, 3, 2, 2, 2, 2, 4, 4, 4, 4, 3, 6, 2, 6, 4, 4, 4, 4, 2, 5, 2, 5, 5, 5, 5, 5, 2, 6, 2, 6, 3, 3, 3, 3, 2, 2, 2, 2, 4, 4, 4, 4, 2, 5, 2, 5, 4, 4, 4, 4, 2, 4, 2, 4, 4, 4, 4, 4, 2, 6, 2, 8, 3, 3, 5, 5, 2, 2, 2, 2, 4, 4, 6, 6, 3, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, 2, 6, 2, 8, 3, 3, 5, 5, 2, 2, 2, 2, 4, 4, 6, 6, 2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7]
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), false)
+    let init_cpu = m.cpu
     for opcode in 0..256 {
-        let m = timing_setup(opcode.to_u8())
+        m.cpu = init_cpu
+        timing_setup(mut m, opcode.to_u8())
         let cpu = m.cpu
         let c = Cpu.step(mut cpu, mut m)
         assert c == expect[opcode]
