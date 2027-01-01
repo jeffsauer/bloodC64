@@ -1,0 +1,39 @@
+namespace bloodC64
+
+test "gui texture conversion preserves palette and integer pixel blocks" {
+    let frame: Vec<u8> = Vec.new<u8>()
+    frame.push(0)
+    frame.push(1)
+    frame.push(6)
+    frame.push(3)
+    let out = Vec.new<u8>()
+    gui_rgba(frame.view_of(), 2, 2, 2, 3, mut out)
+    assert out.len() == 4 * 6 * 4
+    for y in 0..6 {
+        for x in 0..4 {
+            let (r, g, b) = vic_rgb(frame[(y / 3) * 2 + x / 2])
+            let at = (y * 4 + x) * 4
+            assert out[at] == r
+            assert out[at + 1] == g
+            assert out[at + 2] == b
+            assert out[at + 3] == 255
+        }
+    }
+    // Reusing the buffer replaces the previous frame.
+    gui_rgba(frame.view_of(), 2, 2, 1, 1, mut out)
+    assert out.len() == 16
+    assert out[0] == 0 && out[1] == 0 && out[2] == 0
+    assert out[4] == 255 && out[5] == 255 && out[6] == 255
+    assert out[8] == 44 && out[9] == 61 && out[10] == 236
+    assert out[12] == 98 && out[13] == 255 && out[14] == 198
+}
+
+test "gui texture scale covers the window and is bounded" {
+    assert gui_texture_scale(0.0, 504) == 1
+    assert gui_texture_scale(320.0, 504) == 1
+    assert gui_texture_scale(504.0, 504) == 1
+    assert gui_texture_scale(640.0, 504) == 2
+    assert gui_texture_scale(1373.0, 504) == 3
+    assert gui_texture_scale(1030.0, 312) == 4
+    assert gui_texture_scale(7680.0, 504) == 4
+}
