@@ -1,0 +1,389 @@
+namespace bloodC64
+
+// ZIP archive reader in pure Blood (no unzip/zlib), for autostarting
+// C64Games-style .zip files the way VICE's zfile.c does with an external
+// unzip. Supports stored (method 0) and deflated (method 8) entries,
+// data descriptors (flag bit 3; sizes/CRC come from the central
+// directory), archive comments, and checks CRC-32. Encrypted entries,
+// ZIP64 and other compression methods give a clean error.
+
+pub struct ZipError { pub message: str }
+
+pub struct ZipEntry {
+    pub name: str
+    pub method: u64
+    pub flags: u64
+    pub crc: u64
+    pub comp_size: u64
+    pub uncomp_size: u64
+    pub local_offset: u64
+}
+
+// An image picked from an archive, plus the fliplist of all .d64 files
+// in the archive (sorted by name) when there is more than one.
+pub struct ZipImage {
+    pub name: str
+    pub data: Vec<u8>
+    pub flip_names: Vec<str>
+    pub flip_data: Vec<Vec<u8>>
+}
+
+priv fn zip_err(move message: str) -> ZipError { ZipError { message } }
+
+priv fn rd16(d: [u8], at: u64) -> u64 fails { ZipError } {
+    if at + 2 > d.len() { fail zip_err("zip: truncated header") }
+    d[at].to_u64() | (d[at + 1].to_u64() << 8)
+}
+
+priv fn rd32(d: [u8], at: u64) -> u64 fails { ZipError } {
+    if at + 4 > d.len() { fail zip_err("zip: truncated header") }
+    d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+pub fn zip_crc32(d: [u8]) -> u64 {
+    let crc: u64 = 0xffffffff
+    for b in d {
+        crc = crc ^ b.to_u64()
+        for _k in 0..8 {
+            if crc & 1 != 0 { crc = (crc >> 1) ^ 0xedb88320 } else { crc = crc >> 1 }
+        }
+    }
+    crc ^ 0xffffffff
+}
+
+// List entries in central directory order.
+pub fn zip_entries(d: [u8]) -> Vec<ZipEntry> fails { ZipError } {
+    if d.len() < 22 { fail zip_err("zip: not a zip archive (too small)") }
+    // Find the End Of Central Directory record, searching backwards past
+    // any archive comment (at most 65535 bytes).
+    let lowest = if d.len() > 22 + 65535 { d.len() - 22 - 65535 } else { 0 }
+    let eocd: i64 = -1
+    let p = d.len() - 22
+    loop {
+        if d[p] == 0x50 && d[p + 1] == 0x4b && d[p + 2] == 0x05 && d[p + 3] == 0x06 {
+            let clen = rd16(d, p + 20)?
+            if p + 22 + clen == d.len() { eocd = p.to_i64(); break }
+        }
+        if p == lowest { break }
+        p = p - 1
+    }
+    if eocd < 0 { fail zip_err("zip: end of central directory record not found") }
+    let e = eocd.to_u64()
+    let disk = rd16(d, e + 4)?
+    let count = rd16(d, e + 10)?
+    let cd_size = rd32(d, e + 12)?
+    let cd_off = rd32(d, e + 16)?
+    if count == 0xffff || cd_size == 0xffffffff || cd_off == 0xffffffff || disk == 0xffff {
+        fail zip_err("zip: ZIP64 archives are not supported")
+    }
+    if disk != 0 || rd16(d, e + 6)? != 0 { fail zip_err("zip: multi-disk zip archives are not supported") }
+    if cd_off + cd_size > e { fail zip_err("zip: central directory out of range") }
+    let out = Vec.new<ZipEntry>()
+    let at = cd_off
+    for _i in 0..count {
+        if rd32(d, at)? != 0x02014b50 { fail zip_err("zip: bad central directory entry") }
+        let flags = rd16(d, at + 8)?
+        let method = rd16(d, at + 10)?
+        let crc = rd32(d, at + 16)?
+        let csize = rd32(d, at + 20)?
+        let usize_ = rd32(d, at + 24)?
+        let nlen = rd16(d, at + 28)?
+        let xlen = rd16(d, at + 30)?
+        let clen = rd16(d, at + 32)?
+        let lofs = rd32(d, at + 42)?
+        if csize == 0xffffffff || usize_ == 0xffffffff || lofs == 0xffffffff { fail zip_err("zip: ZIP64 archives are not supported") }
+        if at + 46 + nlen > d.len() { fail zip_err("zip: truncated central directory") }
+        let name = std.text.from_utf8_lossy(d[at + 46..at + 46 + nlen])
+        out.push(ZipEntry { name, method, flags, crc, comp_size: csize, uncomp_size: usize_, local_offset: lofs })
+        at = at + 46 + nlen + xlen + clen
+    }
+    out
+}
+
+// Extract and decompress one entry, checking its CRC-32.
+pub fn zip_extract(d: [u8], en: ZipEntry) -> Vec<u8> fails { ZipError } {
+    if en.flags & 1 != 0 || en.flags & 0x40 != 0 { fail zip_err("zip: encrypted entries are not supported ('${en.name}')") }
+    let lo = en.local_offset
+    if rd32(d, lo)? != 0x04034b50 { fail zip_err("zip: bad local header for '${en.name}'") }
+    let nlen = rd16(d, lo + 26)?
+    let xlen = rd16(d, lo + 28)?
+    let start = lo + 30 + nlen + xlen
+    if start + en.comp_size > d.len() { fail zip_err("zip: entry data out of range ('${en.name}')") }
+    let raw = d[start..start + en.comp_size]
+    let out = if en.method == 0 {
+        let v = Vec.new<u8>()
+        for b in raw { v.push(b) }
+        v
+    } else if en.method == 8 {
+        inflate_raw(raw, en.uncomp_size)?
+    } else {
+        fail zip_err("zip: unsupported compression method ${en.method} ('${en.name}')")
+    }
+    if out.len() != en.uncomp_size { fail zip_err("zip: size mismatch ('${en.name}')") }
+    if zip_crc32(out) != en.crc { fail zip_err("zip: CRC-32 mismatch ('${en.name}')") }
+    out
+}
+
+// ---- RFC 1951 inflate ----
+
+struct Inf {
+    pos: u64 // next input byte
+    bitbuf: u64
+    bitcnt: u64
+}
+
+struct Huff {
+    count: Vec<u64>  // count[n] = number of codes of length n (index 0 unused)
+    symbol: Vec<u64> // symbols ordered by code length, then symbol
+}
+
+priv fn inf_bits(mut s: Inf, d: [u8], need: u64) -> u64 fails { ZipError } {
+    while s.bitcnt < need {
+        if s.pos >= d.len() { fail zip_err("zip: deflate stream truncated") }
+        s.bitbuf = s.bitbuf | (d[s.pos].to_u64() << s.bitcnt)
+        s.pos = s.pos + 1
+        s.bitcnt = s.bitcnt + 8
+    }
+    let v = if need == 0 { 0 } else { s.bitbuf & ((1 << need) - 1) }
+    s.bitbuf = s.bitbuf >> need
+    s.bitcnt = s.bitcnt - need
+    v
+}
+
+// Build a canonical Huffman table from code lengths (zlib 'puff' method).
+priv fn huff_build(lengths: [u64]) -> Huff fails { ZipError } {
+    let count = Vec.filled<u64>(16, 0)
+    for l in lengths {
+        if l > 15 { fail zip_err("zip: bad Huffman code length") }
+        count[l] = count[l] + 1
+    }
+    if count[0] == lengths.len() { return Huff { count, symbol: Vec.new() } }
+    let left: i64 = 1
+    for len in 1..16 {
+        left = left * 2 - count[len].to_i64()
+        if left < 0 { fail zip_err("zip: over-subscribed Huffman code") }
+    }
+    let offs = Vec.filled<u64>(16, 0)
+    for len in 1..15 { offs[len + 1] = offs[len] + count[len] }
+    let symbol = Vec.filled<u64>(lengths.len(), 0)
+    for sym in 0..lengths.len() {
+        let l = lengths[sym]
+        if l != 0 {
+            symbol[offs[l]] = sym
+            offs[l] = offs[l] + 1
+        }
+    }
+    Huff { count, symbol }
+}
+
+priv fn huff_decode(mut s: Inf, d: [u8], h: Huff) -> u64 fails { ZipError } {
+    let code: i64 = 0
+    let first: i64 = 0
+    let index: i64 = 0
+    for len in 1..16 {
+        code = code | inf_bits(mut s, d, 1)?.to_i64()
+        let count = h.count[len].to_i64()
+        if code - count < first {
+            let idx = (index + (code - first)).to_u64()
+            if idx >= h.symbol.len() { fail zip_err("zip: bad Huffman code") }
+            return h.symbol[idx]
+        }
+        index = index + count
+        first = first + count
+        first = first * 2
+        code = code * 2
+    }
+    fail zip_err("zip: bad Huffman code")
+}
+
+priv fn len_base(sym: u64) -> u64 {
+    let t: [u64; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    if sym < 257 || sym > 285 { 0 } else { t[sym - 257] }
+}
+
+priv fn len_extra(sym: u64) -> u64 {
+    let t: [u64; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    if sym < 257 || sym > 285 { 0 } else { t[sym - 257] }
+}
+
+priv fn dist_base(sym: u64) -> u64 {
+    let t: [u64; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    if sym > 29 { 0 } else { t[sym] }
+}
+
+priv fn dist_extra(sym: u64) -> u64 {
+    let t: [u64; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+    if sym > 29 { 0 } else { t[sym] }
+}
+
+priv fn inflate_codes(mut s: Inf, d: [u8], lit: Huff, dist: Huff, move out: Vec<u8>, limit: u64) -> Vec<u8> fails { ZipError } {
+    loop {
+        let sym = huff_decode(mut s, d, lit)?
+        if sym < 256 {
+            if out.len() >= limit { fail zip_err("zip: deflate output larger than declared size") }
+            out.push(sym.to_u8())
+        } else if sym == 256 {
+            return out
+        } else {
+            if sym > 285 { fail zip_err("zip: bad length code ${sym}") }
+            let len = len_base(sym) + inf_bits(mut s, d, len_extra(sym))?
+            let ds = huff_decode(mut s, d, dist)?
+            if ds > 29 { fail zip_err("zip: bad distance code ${ds}") }
+            let dsv = dist_base(ds) + inf_bits(mut s, d, dist_extra(ds))?
+            if dsv > out.len() { fail zip_err("zip: distance too far back") }
+            if out.len() + len > limit { fail zip_err("zip: deflate output larger than declared size") }
+            for _k in 0..len {
+                let b = out[out.len() - dsv]
+                out.push(b)
+            }
+        }
+    }
+}
+
+// Inflate a raw deflate stream (no zlib header). 'expected' is the
+// declared uncompressed size, used as an output limit.
+pub fn inflate_raw(d: [u8], expected: u64) -> Vec<u8> fails { ZipError } {
+    let s = Inf { pos: 0, bitbuf: 0, bitcnt: 0 }
+    let out = Vec.with_capacity<u8>(expected)
+    let limit = expected
+    loop {
+        let last = inf_bits(mut s, d, 1)?
+        let btype = inf_bits(mut s, d, 2)?
+        if btype == 0 {
+            // Stored: discard bits to the byte boundary.
+            let drop = s.bitcnt & 7
+            let _ = inf_bits(mut s, d, drop)?
+            let len = inf_bits(mut s, d, 16)?
+            let nlen = inf_bits(mut s, d, 16)?
+            if (len ^ 0xffff) != nlen { fail zip_err("zip: stored block length check failed") }
+            if out.len() + len > limit { fail zip_err("zip: deflate output larger than declared size") }
+            for _k in 0..len {
+                // Buffered whole bytes first, then fresh input.
+                let b = if s.bitcnt >= 8 {
+                    let v = s.bitbuf & 0xff
+                    s.bitbuf = s.bitbuf >> 8
+                    s.bitcnt = s.bitcnt - 8
+                    v
+                } else {
+                    if s.pos >= d.len() { fail zip_err("zip: deflate stream truncated") }
+                    s.pos = s.pos + 1
+                    d[s.pos - 1].to_u64()
+                }
+                out.push(b.to_u8())
+            }
+        } else if btype == 1 {
+            let ll = Vec.filled<u64>(288, 8)
+            for i in 144..256 { ll[i] = 9 }
+            for i in 256..280 { ll[i] = 7 }
+            let dl = Vec.filled<u64>(30, 5)
+            let lit = huff_build(ll)?
+            let dist = huff_build(dl)?
+            out = inflate_codes(mut s, d, lit, dist, move out, limit)?
+        } else if btype == 2 {
+            let hlit = inf_bits(mut s, d, 5)? + 257
+            let hdist = inf_bits(mut s, d, 5)? + 1
+            let hclen = inf_bits(mut s, d, 4)? + 4
+            let order: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+            let cl = Vec.filled<u64>(19, 0)
+            for i in 0..hclen { cl[order[i]] = inf_bits(mut s, d, 3)? }
+            let clh = huff_build(cl)?
+            let lengths = Vec.new<u64>()
+            while lengths.len() < hlit + hdist {
+                let sym = huff_decode(mut s, d, clh)?
+                if sym < 16 {
+                    lengths.push(sym)
+                } else if sym == 16 {
+                    if lengths.len() == 0 { fail zip_err("zip: bad code length repeat") }
+                    let prev = lengths[lengths.len() - 1]
+                    let n = 3 + inf_bits(mut s, d, 2)?
+                    for _k in 0..n { lengths.push(prev) }
+                } else if sym == 17 {
+                    let n = 3 + inf_bits(mut s, d, 3)?
+                    for _k in 0..n { lengths.push(0) }
+                } else {
+                    let n = 11 + inf_bits(mut s, d, 7)?
+                    for _k in 0..n { lengths.push(0) }
+                }
+            }
+            if lengths.len() != hlit + hdist { fail zip_err("zip: bad code length repeat") }
+            let lit = huff_build(lengths[0..hlit])?
+            let dist = huff_build(lengths[hlit..])?
+            out = inflate_codes(mut s, d, lit, dist, move out, limit)?
+        } else {
+            fail zip_err("zip: bad deflate block type")
+        }
+        if last == 1 { break }
+    }
+    out
+}
+
+// ---- archive image selection (VICE zfile.c) ----
+
+priv fn has_ext(name: str, ext: str) -> bool {
+    std.text.lower(name).ends_with(ext)
+}
+
+// Extensions bloodC64 can autostart.
+pub fn zip_is_image(name: str) -> bool {
+    if name.ends_with("/") { return false }
+    has_ext(name, ".d64") || has_ext(name, ".t64") || has_ext(name, ".prg") || has_ext(name, ".crt") || has_ext(name, ".p00")
+}
+
+pub fn is_zip_name(name: str) -> bool { has_ext(name, ".zip") }
+
+priv fn base_name(name: str) -> str {
+    let parts = name.split("/")
+    if parts.len() == 0 { name.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+// Pick the first C64 image in central directory order and extract it.
+// When the archive holds several .d64 files and the chosen image is a
+// .d64, also build a fliplist of all of them sorted by name, and boot
+// the first of that list.
+pub fn zip_pick_image(d: [u8]) -> ZipImage fails { ZipError } {
+    let entries = zip_entries(d)?
+    let first: i64 = -1
+    for i in 0..entries.len() {
+        if zip_is_image(entries[i].name) { first = i.to_i64(); break }
+    }
+    if first < 0 { fail zip_err("zip: no C64 image (.d64, .t64, .prg, .crt, .p00) in archive") }
+    let fi = first.to_u64()
+    let flip_names = Vec.new<str>()
+    let flip_data = Vec.new<Vec<u8>>()
+    if has_ext(entries[fi].name, ".d64") {
+        let idx = Vec.new<u64>()
+        for i in 0..entries.len() {
+            if has_ext(entries[i].name, ".d64") && !entries[i].name.ends_with("/") { idx.push(i) }
+        }
+        if idx.len() > 1 {
+            idx.sort_by { (a: u64, b: u64) -> std.Ordering => std.text.lower(base_name(entries[a].name)).cmp(std.text.lower(base_name(entries[b].name))) }
+            for i in idx {
+                flip_names.push(entries[i].name.clone())
+                flip_data.push(zip_extract(d, entries[i])?)
+            }
+            return ZipImage { name: flip_names[0].clone(), data: flip_data[0].clone(), flip_names, flip_data }
+        }
+    }
+    let data = zip_extract(d, entries[fi])?
+    ZipImage { name: entries[fi].name.clone(), data, flip_names, flip_data }
+}
+
+// For -cartcrt x.zip: the first .crt in the archive, else the first image.
+pub fn zip_pick_crt(d: [u8]) -> ZipImage fails { ZipError } {
+    let entries = zip_entries(d)?
+    for en in entries {
+        if has_ext(en.name, ".crt") {
+            let data = zip_extract(d, en)?
+            return ZipImage { name: en.name.clone(), data, flip_names: Vec.new(), flip_data: Vec.new() }
+        }
+    }
+    zip_pick_image(d)?
+}
+
+// P00: 26-byte header ("C64File", name, record size) then a PRG.
+pub fn p00_payload(d: [u8]) -> Vec<u8> fails { ZipError } {
+    if d.len() < 28 { fail zip_err("p00: too small") }
+    let v = Vec.new<u8>()
+    for i in 26..d.len() { v.push(d[i]) }
+    v
+}

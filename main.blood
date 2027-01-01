@@ -241,6 +241,30 @@ Available command-line options:
 
 priv fn need_arg(args: Vec<str>, i: u64) -> bool { i + 1 < args.len() }
 
+
+// A file to load: its (inner) name decides the image type, and a
+// multi-disk zip also carries a fliplist.
+pub struct LoadedImage {
+    pub name: str
+    pub data: Vec<u8>
+    pub flip_names: Vec<str>
+    pub flip_data: Vec<Vec<u8>>
+}
+
+// Read an image file; a .zip is unpacked in memory (Blood zip reader,
+// no temp files) and the first C64 image inside is used, as VICE zfile.c.
+// cart: prefer a .crt inside the zip.
+pub fn load_image(path: str, cart: bool) -> LoadedImage needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ZipError } {
+    let data = load_if_exists(path)?
+    if is_zip_name(path) && data.len() > 0 {
+        let img = if cart { zip_pick_crt(data)? } else { zip_pick_image(data)? }
+        let msg = "zip: ${path}: using '${img.name}'"
+        std.sys.Stdio.eprintln(msg)
+        return LoadedImage { name: img.name, data: img.data, flip_names: img.flip_names, flip_data: img.flip_data }
+    }
+    LoadedImage { name: path.clone(), data, flip_names: Vec.new(), flip_data: Vec.new() }
+}
+
 priv fn load_if_exists(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { Vec.new<u8>() }
 }
@@ -429,6 +453,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         }
         let need_drive = drive_path != ""
             || autostart_path.ends_with(".d64") || autostart_path.ends_with(".D64")
+            || is_zip_name(autostart_path) || is_zip_name(autoload_path) || is_zip_name(drive_path)
         if need_drive {
             let drom = load_if_exists("res/rom/dos1541.bin")?
             if drom.len() < 16384 {
@@ -439,31 +464,48 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             }
         }
         if drive_path != "" {
-            Machine.attach_drive(mut m, load_if_exists(drive_path)?, drive_path.clone())
+            let img = try { load_image(drive_path, false)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
+            Machine.attach_drive(mut m, img.data, img.name)
+            if img.flip_names.len() > 1 { Machine.set_fliplist(mut m, move img.flip_names, move img.flip_data) }
         }
         if cart_path != "" {
-            let data = load_if_exists(cart_path)?
+            let cimg = try { load_image(cart_path, true)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
+            let data = cimg.data
             if data.len() > 0 {
                 if cart_reset { Machine.attach_crt(mut m, data)? }
                 else { Machine.attach_crt_no_reset(mut m, data)? }
             }
         }
         if autostart_path != "" {
-            let data = load_if_exists(autostart_path)?
+            let img = try { load_image(autostart_path, false)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
+            let data = img.data
+            let iname = std.text.lower(img.name)
+            if img.flip_names.len() > 1 { Machine.set_fliplist(mut m, move img.flip_names, move img.flip_data) }
             if data.len() > 0 {
-                if detect_kind(autostart_path) == .Crt {
+                if detect_kind(img.name) == .Crt {
                     Machine.attach_crt(mut m, data)?
-                } else if autostart_path.ends_with(".d64") || autostart_path.ends_with(".D64") {
-                    Machine.autostart_d64(mut m, data, autostart_path.clone())
-                } else if autostart_path.ends_with(".t64") || autostart_path.ends_with(".T64") {
+                } else if iname.ends_with(".d64") {
+                    Machine.autostart_d64(mut m, data, img.name.clone())
+                } else if iname.ends_with(".t64") {
                     Machine.autostart_t64(mut m, data)?
+                } else if iname.ends_with(".p00") {
+                    let prg = try { p00_payload(data)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 } }
+                    Machine.autostart(mut m, prg)?
                 } else {
                     Machine.autostart(mut m, data)?
                 }
             }
         } else if autoload_path != "" {
-            let data = load_if_exists(autoload_path)?
-            if data.len() > 0 { Machine.load_prg(mut m, data)? }
+            let img = try { load_image(autoload_path, false)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
+            let data = img.data
+            let iname = std.text.lower(img.name)
+            if img.flip_names.len() > 1 { Machine.set_fliplist(mut m, move img.flip_names, move img.flip_data) }
+            if data.len() > 0 {
+                if iname.ends_with(".d64") { Machine.autostart_d64(mut m, data, img.name.clone()) }
+                else if iname.ends_with(".t64") { Machine.autostart_t64(mut m, data)? }
+                else if detect_kind(img.name) == .Crt { Machine.attach_crt(mut m, data)? }
+                else { Machine.load_prg(mut m, data)? }
+            }
         }
         if console {
             std.sys.Stdio.write_out("*** VICE Version 3.11 ***\n\nThis is the condensed log, for the full log use --verbose or --debug.\n\n")?

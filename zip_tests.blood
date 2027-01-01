@@ -1,0 +1,173 @@
+namespace bloodC64
+
+// Tests for the Blood zip reader (zip.blood): CRC-32, inflate block
+// types, EOCD with a comment, data descriptors, error reporting, image
+// selection / fliplist, and autostart from a zip.
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn zip_error_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = std.sys.Fs.read(path)?
+    try { let _ = zip_pick_image(d)?; "" } catch { ZipError { message } => message }
+}
+
+test "zip crc32 known value" {
+    assert zip_crc32(std.bytes.of_str("123456789")) == 0xcbf43926
+    assert zip_crc32(std.bytes.of_str("")) == 0
+}
+
+test "zip inflate fixed Huffman block" {
+    provide { std.sys.Host } {
+        let z = std.sys.Fs.read("testdata/zip/fixed.zip")?
+        let entries = zip_entries(z)?
+        assert entries.len() == 1
+        let data = zip_extract(z, entries[0])?
+        let want = std.bytes.of_str("hello hello hello hello world ")
+        assert data.len() == want.len() * 20
+        for i in 0..data.len() { assert data[i] == want[i % want.len()] }
+    }
+}
+
+test "zip inflate dynamic Huffman block" {
+    provide { std.sys.Host } {
+        let z = std.sys.Fs.read("testdata/zip/dynamic.zip")?
+        let prg = std.sys.Fs.read("testdata/zip/tetris.prg")?
+        let img = zip_pick_image(z)?
+        assert img.name == "TETRIS.PRG"
+        assert same_bytes(img.data, prg)
+    }
+}
+
+test "zip stored entries and archive comment" {
+    provide { std.sys.Host } {
+        let z = std.sys.Fs.read("testdata/zip/stored.zip")?
+        let entries = zip_entries(z)?
+        assert entries.len() == 2
+        assert entries[0].name == "readme.txt"
+        assert entries[1].method == 0
+        let img = zip_pick_image(z)?
+        assert img.name == "game.Prg"
+        let prg = std.sys.Fs.read("testdata/zip/tetris.prg")?
+        assert same_bytes(img.data, prg)
+    }
+}
+
+test "zip data descriptor (flag bit 3)" {
+    provide { std.sys.Host } {
+        let z = std.sys.Fs.read("testdata/zip/descriptor.zip")?
+        let entries = zip_entries(z)?
+        assert entries[0].flags & 8 != 0
+        let img = zip_pick_image(z)?
+        let prg = std.sys.Fs.read("testdata/zip/tetris.prg")?
+        assert same_bytes(img.data, prg)
+    }
+}
+
+test "zip multi-disk fliplist sorted by name" {
+    provide { std.sys.Host } {
+        let z = std.sys.Fs.read("testdata/zip/multi.zip")?
+        let img = zip_pick_image(z)?
+        assert img.flip_names.len() == 3
+        assert img.flip_names[0] == "lemming0.d64"
+        assert img.flip_names[1] == "LEMMING1.D64"
+        assert img.flip_names[2] == "LEMMING2.D64"
+        assert img.name == "lemming0.d64"
+        assert same_bytes(img.data, std.bytes.of_str("DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 DISK0 "))
+        assert img.flip_data[2][4] == 50
+    }
+}
+
+test "zip errors: encrypted, method, ZIP64, CRC, no image, garbage" {
+    provide { std.sys.Host } {
+        let e1 = zip_error_of("testdata/zip/encrypted.zip")?
+        assert e1.contains("encrypted")
+        let e2 = zip_error_of("testdata/zip/method.zip")?
+        assert e2.contains("unsupported compression method 12")
+        let e3 = zip_error_of("testdata/zip/zip64.zip")?
+        assert e3.contains("ZIP64")
+        let e4 = zip_error_of("testdata/zip/badcrc.zip")?
+        assert e4.contains("CRC-32 mismatch")
+        let e5 = zip_error_of("testdata/zip/noimage.zip")?
+        assert e5.contains("no C64 image")
+        let e6 = zip_error_of("testdata/zip/stored.zip")?
+        assert e6 == ""
+        let bad = try { zip_entries(std.bytes.of_str("not a zip file at all, really"))?; false } catch { ZipError { .. } => true }
+        let failed = bad
+        assert failed
+    }
+}
+
+test "zip image selection is case-insensitive and skips docs" {
+    assert zip_is_image("GAME.D64")
+    assert zip_is_image("a/b/Game.T64")
+    assert zip_is_image("x.PrG")
+    assert zip_is_image("CART.crt")
+    assert zip_is_image("FILE.p00")
+    assert !zip_is_image("VERSION.NFO")
+    assert !zip_is_image("readme.txt")
+    assert !zip_is_image("dir.d64/")
+    assert is_zip_name("Lemmings_C64_EN.ZIP")
+}
+
+priv fn zip_replay(zip_path: str, frames: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed, ZipError } {
+    let basic = std.sys.Fs.read("res/rom/basic.bin")?
+    let kernal = std.sys.Fs.read("res/rom/kernal.bin")?
+    let chargen = std.sys.Fs.read("res/rom/chargen.bin")?
+    let z = std.sys.Fs.read(zip_path)?
+    let img = zip_pick_image(z)?
+    let m = Machine.new(model_for(.Pal), basic.clone(), kernal.clone(), chargen.clone(), false)
+    Machine.autostart(mut m, img.data)?
+    for _ in 0..frames { Machine.run_frame(mut m)? }
+    let prg = std.sys.Fs.read("testdata/zip/tetris.prg")?
+    let m2 = Machine.new(model_for(.Pal), basic.clone(), kernal.clone(), chargen.clone(), false)
+    Machine.autostart(mut m2, prg)?
+    for _ in 0..frames { Machine.run_frame(mut m2)? }
+    (state_hash(m), state_hash(m2))
+}
+
+test "zip autostart integration matches plain PRG" {
+    provide { std.sys.Host } {
+        let (a, b) = zip_replay("testdata/zip/dynamic.zip", 300)?
+        assert a == b
+        let (c, d) = zip_replay("testdata/zip/stored.zip", 300)?
+        assert c == d
+    }
+}
+
+test "fliplist hotkeys Alt+N and Shift+Alt+N" {
+    provide { std.sys.Host } {
+        let z = std.sys.Fs.read("testdata/zip/multi.zip")?
+        let img = zip_pick_image(z)?
+        let basic = std.sys.Fs.read("res/rom/basic.bin")?
+        let kernal = std.sys.Fs.read("res/rom/kernal.bin")?
+        let chargen = std.sys.Fs.read("res/rom/chargen.bin")?
+        let m = Machine.new(model_for(.Pal), basic, kernal, chargen, false)
+        Machine.attach_drive(mut m, img.data, img.name.clone())
+        Machine.set_fliplist(mut m, move img.flip_names, move img.flip_data)
+        // Alt+N -> next
+        Machine.host_key_shift(mut m, 57, 110, 110, true, true, false)
+        Machine.host_key_shift(mut m, 57, 110, 110, false, true, false)
+        assert m.flip_index == 1
+        assert m.drive_name == "LEMMING1.D64"
+        assert m.flip_notice_pending
+        // Shift+Alt+N -> previous
+        Machine.host_key_shift(mut m, 57, 78, 110, true, true, true)
+        Machine.host_key_shift(mut m, 57, 78, 110, false, true, true)
+        assert m.flip_index == 0
+        // previous wraps to the last disk
+        Machine.host_key_shift(mut m, 57, 78, 110, true, true, true)
+        Machine.host_key_shift(mut m, 57, 78, 110, false, true, true)
+        assert m.flip_index == 2
+        assert m.drive_name == "LEMMING2.D64"
+        // plain N (no Alt) is not a flip
+        Machine.host_key_shift(mut m, 57, 110, 110, true, false, false)
+        Machine.host_key_shift(mut m, 57, 110, 110, false, false, false)
+        assert m.flip_index == 2
+    }
+}

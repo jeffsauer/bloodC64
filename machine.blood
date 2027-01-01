@@ -51,7 +51,12 @@ pub struct Machine {
     pub joy_keys: u8 // keypad joystick directions/fire held, bits up down left right fire
     pub joy_active_port: u64 // 1 or 2: which C64 port the keypad joystick drives
     pub shift_lock: bool
-    pub host_events: Vec<(u64, u32, u32, bool, bool)>
+    pub host_events: Vec<(u64, u32, u32, bool, bool, bool)>
+    pub flip_names: Vec<str> // fliplist from a multi-disk zip (sorted by name)
+    pub flip_data: Vec<Vec<u8>>
+    pub flip_index: u64
+    pub flip_notice: str // message for the GUI/stderr after a disk flip
+    pub flip_notice_pending: bool
     pub host_gap_until: u64
     pub sid_samples: Vec<i16>
     pub warp: bool
@@ -78,7 +83,7 @@ pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>,
         model: model_for(standard), cpu: Cpu.new(), cycles: 0, irq_line: false, nmi_line: false, nmi_pending: false,
         keyboard: [false; 64], held: [false; 64], typed: [false; 64], queue: Vec.new(), queue_delay: 0, pending_prg: Vec.new(), pending_delay: 0, tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
         drive: Vec.new(), drive_name: "", joy1: 0x1f, joy_port1: 0x1f, restore_down: false, host_row: [-1; 256], host_col: [0; 256], host_flags: [0; 256], host_down: [false; 256], host_since: [0; 256], host_release: [false; 256], joy_keys: 0, joy_active_port: 2, shift_lock: false, host_events: Vec.new(), host_gap_until: 0, sid_samples: Vec.new(), warp: false, cia_writes: Vec.new(), in_cpu_step: false, step_bus_cycles: 0,
-        drive1541: Drive1541.new(model_for(standard).cpu_freq), d64_autostart_stage: 0, d64_ready_row: 0, d64_load_cycle: 0, cart: Cart.none()
+        drive1541: Drive1541.new(model_for(standard).cpu_freq), d64_autostart_stage: 0, d64_ready_row: 0, d64_load_cycle: 0, cart: Cart.none(), flip_names: Vec.new(), flip_data: Vec.new(), flip_index: 0, flip_notice: "", flip_notice_pending: false
     }
     Machine.reset(mut m)
     m
@@ -714,6 +719,31 @@ pub fn Machine.autostart_d64(mut m: Machine, data: Vec<u8>, name: str) {
     m.d64_load_cycle = 0
 }
 
+pub fn Machine.set_fliplist(mut m: Machine, move names: Vec<str>, move data: Vec<Vec<u8>>) {
+    m.flip_names = names
+    m.flip_data = data
+    m.flip_index = 0
+}
+
+// Attach the next (or previous) disk of the fliplist to unit 8, wrapping
+// around, without resetting the machine (VICE fliplist_attach_head).
+pub fn Machine.flip_disk(mut m: Machine, prev: bool) {
+    let n = m.flip_names.len()
+    if n == 0 { return }
+    if prev { m.flip_index = if m.flip_index == 0 { n - 1 } else { m.flip_index - 1 } }
+    else { m.flip_index = if m.flip_index + 1 >= n { 0 } else { m.flip_index + 1 } }
+    let i = m.flip_index
+    Machine.attach_drive(mut m, m.flip_data[i].clone(), m.flip_names[i].clone())
+    m.flip_notice = "fliplist: attached disk "
+    std.text.push_u64(mut m.flip_notice, i + 1)
+    m.flip_notice.push(" of ")
+    std.text.push_u64(mut m.flip_notice, n)
+    m.flip_notice.push(": ")
+    m.flip_notice.push(m.flip_names[i])
+    m.flip_notice.push(" (unit 8)")
+    m.flip_notice_pending = true
+}
+
 // Extract the first PRG entry from a T64 tape archive and autostart it.
 pub fn Machine.autostart_t64(mut m: Machine, data: [u8]) fails { std.Malformed } {
     if data.len() < 96 { fail std.Malformed { at: 0 } }
@@ -747,14 +777,18 @@ priv fn min_hold() -> u64 { 120000 }
 // waits until any earlier tap whose release is pending has been held
 // for the minimum hold, so batched events still appear one after another.
 pub fn Machine.host_key(mut m: Machine, code: u64, sym: u32, base: u32, pressed: bool, alt: bool) {
-    m.host_events.push((code, sym, base, pressed, alt))
+    Machine.host_key_shift(mut m, code, sym, base, pressed, alt, false)
+}
+
+pub fn Machine.host_key_shift(mut m: Machine, code: u64, sym: u32, base: u32, pressed: bool, alt: bool, shift: bool) {
+    m.host_events.push((code, sym, base, pressed, alt, shift))
     try { Machine.host_pump(mut m)? } catch { std.NotFound { .. } => () }
 }
 
 pub fn Machine.host_pump(mut m: Machine) fails { std.NotFound } {
     loop {
         if m.host_events.len() == 0 { return }
-        let (code, sym, base, pressed, alt) = m.host_events[0]
+        let (code, sym, base, pressed, alt, shift) = m.host_events[0]
         if pressed {
             if m.cycles < m.host_gap_until { return }
             // Same key pressed again while its release is still pending.
@@ -785,11 +819,19 @@ pub fn Machine.host_pump(mut m: Machine) fails { std.NotFound } {
             if flushed { Machine.rebuild_keys(mut m) }
         }
         m.host_events.remove(0)?
-        Machine.apply_host_key(mut m, code, sym, base, pressed, alt)
+        Machine.apply_host_key(mut m, code, sym, base, pressed, alt, shift)
     }
 }
 
-pub fn Machine.apply_host_key(mut m: Machine, code: u64, sym: u32, base: u32, pressed: bool, alt: bool) {
+pub fn Machine.apply_host_key(mut m: Machine, code: u64, sym: u32, base: u32, pressed: bool, alt: bool, shift: bool) {
+    if code >= 256 { return }
+    // Fliplist (VICE hotkeys-fliplist.vhk): Alt+N next disk,
+    // Shift+Alt+N previous disk, unit 8.
+    if pressed && alt && (base == 110 || base == 78 || sym == 110 || sym == 78) && m.flip_names.len() > 0 {
+        let prev = shift || sym == 78
+        Machine.flip_disk(mut m, prev)
+        return
+    }
     if code >= 256 { return }
     if pressed {
         if alt && (sym == 106 || sym == 74) {

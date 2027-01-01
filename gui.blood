@@ -96,6 +96,7 @@ priv fn queue_list(s: GuiState) {
 extern service HostKeys {
     fn blood_hk_next() -> u64 = "blood_hk_next"
     fn blood_hk_alt() -> u32 = "blood_hk_alt"
+    fn blood_hk_shift() -> u32 = "blood_hk_shift"
     fn blood_hk_seen() -> u32 = "blood_hk_seen"
 }
 
@@ -110,7 +111,8 @@ priv fn poll_host_keys(mut m: Machine) -> bool needs { HostKeys } {
         let base = ((e >> 32) & 0xffffff).to_u32()
         let pressed = (e >> 63) & 1 == 1
         let alt = HostKeys.blood_hk_alt() != 0
-        Machine.host_key(mut m, code, sym, base, pressed, alt)
+        let shift = HostKeys.blood_hk_shift() != 0
+        Machine.host_key_shift(mut m, code, sym, base, pressed, alt, shift)
     }
     HostKeys.blood_hk_seen() != 0
 }
@@ -202,7 +204,7 @@ priv fn stream_samples(chunk: Vec<i16>) needs { std.sys.Fs, std.sys.Net, std.os.
     let _ = try { std.os.Libc.write(raw_fd, raw)? } catch { std.os.Errno { .. } => { return } }
 }
 
-priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Stdio } {
     // Advance the machine from draw, not from the .Tick chain: the
     // chain only starts on an .On event (mouse focus), so without
     // this the screen stays black until the window is clicked.
@@ -228,6 +230,10 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, std.sys.
                 try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
             }
             let _ = poll_host_keys(mut m)
+            if m.flip_notice_pending {
+                m.flip_notice_pending = false
+                std.sys.Stdio.eprintln(m.flip_notice)
+            }
             // Stream SID samples to pw-cat via a FIFO (same as console mode).
             stream_samples(Machine.take_samples(mut m))
         }
@@ -316,7 +322,7 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
 }
 
 
-pub fn gui_main(move machine: Machine) -> u8 needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc } fails { std.NotFound, std.sys.IoError } {
+pub fn gui_main(move machine: Machine) -> u8 needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc, std.sys.Stdio } fails { std.NotFound, std.sys.IoError } {
     // Stream SID samples to pw-cat via a FIFO (same as console mode).
     let cmd: std.sys.Command = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
