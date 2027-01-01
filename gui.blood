@@ -577,11 +577,238 @@ priv fn apply_emulator_action(mut s: GuiState, action: Action, now_ns: u64) need
     }
 }
 
-priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { HostKeys, std.sys.Clock, ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { HostKeys, std.sys.Clock, ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let is_tick = msg is .Tick
     std.sync.Shared.with_mutex<GuiScreen, ()>(s.screen_image) { mut screen => screen.pace = is_tick }
     let now_ns = std.sys.Clock.wall().ns.to_u64()
     let screen_id = ui.key("root").child("chrome").child("screen")
+
+    // ---- file chooser ----
+    let chooser_handled = false
+    let chooser_opened = false
+    match msg {
+        .RunAction { action } => {
+            let purpose: Option<ChooserPurpose> = match action {
+                .SmartAttach => Option.Some(.Smart)
+                .DriveAttach8 => Option.Some(.Disk8)
+                .CartAttach => Option.Some(.Cart)
+                .SettingsLoadFrom => Option.Some(.LoadSettings)
+                .SettingsLoadExtra => Option.Some(.LoadExtra)
+                .SettingsSaveTo => Option.Some(.SaveSettings)
+                _ => Option.None
+            }
+            if purpose is Option.Some(pp) {
+                let last = s.chrome.res.chooser_last_dir.clone()
+                let games = fc_find_games_dir(fc_exe_dir())
+                let start = if last.len() > 0 && fc_is_dir(last) { last.clone() } else { "".clone() }
+                s.chrome.chooser = FileChooser.open(pp, start, last, games)
+                s.chrome.dialog = .Chooser
+                s.chrome.open_menu = .None
+                s.chrome.open_submenu = .None
+                chooser_handled = true
+                chooser_opened = true
+            }
+        }
+        .ChooserKey { key } => {
+            if s.chrome.dialog is .Chooser {
+                s.chrome.chooser.typeahead = ""
+                match key {
+                    .Up => FileChooser.move_sel(mut s.chrome.chooser, -1)
+                    .Down => FileChooser.move_sel(mut s.chrome.chooser, 1)
+                    .PageUp => FileChooser.move_sel(mut s.chrome.chooser, 0 - fc_rows().to_i64())
+                    .PageDown => FileChooser.move_sel(mut s.chrome.chooser, fc_rows().to_i64())
+                    .Home => FileChooser.move_sel(mut s.chrome.chooser, 0 - 1000000)
+                    .End => FileChooser.move_sel(mut s.chrome.chooser, 1000000)
+                    .Backspace => FileChooser.up(mut s.chrome.chooser)
+                    .Enter => {
+                        if !(FileChooser.activate(mut s.chrome.chooser)) {
+                            let auto = s.chrome.chooser.purpose is .Smart
+                            ui.Cmds.send(mut cmds, .ChooserSubmit { autostart: auto })
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            chooser_handled = true
+        }
+        .ChooserChar { ch } => {
+            if s.chrome.dialog is .Chooser && ch < 127 {
+                let t = ""
+                t.push_byte(ch.to_u8())
+                FileChooser.type_char(mut s.chrome.chooser, t)
+            }
+            chooser_handled = true
+        }
+        .ChooserClick { ix } => {
+            if s.chrome.dialog is .Chooser {
+                let dbl = s.chrome.chooser.last_click == ix.to_i64() && now_ns - s.chrome.chooser.last_click_ns < 500000000
+                FileChooser.select(mut s.chrome.chooser, ix)
+                s.chrome.chooser.last_click = ix.to_i64()
+                s.chrome.chooser.last_click_ns = now_ns
+                if dbl {
+                    s.chrome.chooser.last_click = -1
+                    if !(FileChooser.activate(mut s.chrome.chooser)) {
+                        let auto = s.chrome.chooser.purpose is .Smart
+                        ui.Cmds.send(mut cmds, .ChooserSubmit { autostart: auto })
+                    }
+                }
+            }
+            chooser_handled = true
+        }
+        .ChooserPreviewClick { entry } => {
+            if s.chrome.dialog is .Chooser { s.chrome.chooser.psel = entry }
+            chooser_handled = true
+        }
+        .ChooserUp => {
+            if s.chrome.dialog is .Chooser { FileChooser.up(mut s.chrome.chooser) }
+            chooser_handled = true
+        }
+        .ChooserCrumb { depth } => {
+            if s.chrome.dialog is .Chooser {
+                let parts = std.text.split(s.chrome.chooser.dir, "/")
+                let path = ""
+                let seen: u64 = 0
+                for part in parts {
+                    if part.len() == 0 { continue }
+                    if seen >= depth { break }
+                    path.push("/")
+                    path.push(part)
+                    seen = seen + 1
+                }
+                if path.len() == 0 { path = "/" }
+                FileChooser.go(mut s.chrome.chooser, path)
+            }
+            chooser_handled = true
+        }
+        .ChooserPlace { which } => {
+            if s.chrome.dialog is .Chooser {
+                let target = if which == 0 { fc_home() } else if which == 1 { s.chrome.chooser.last_dir.clone() } else { s.chrome.chooser.games_dir.clone() }
+                if target.len() > 0 { FileChooser.go(mut s.chrome.chooser, target) }
+            }
+            chooser_handled = true
+        }
+        .ChooserGo => {
+            if s.chrome.dialog is .Chooser {
+                let f = FileChooser.apply_path(mut s.chrome.chooser)
+                if f.len() > 0 { ui.Cmds.send(mut cmds, .ChooserSubmit { autostart: false }) }
+            }
+            chooser_handled = true
+        }
+        .ChooserPathChanged { path } => {
+            if s.chrome.dialog is .Chooser { s.chrome.chooser.path_text = path.clone() }
+            chooser_handled = true
+        }
+        .ChooserSaveName { name } => {
+            if s.chrome.dialog is .Chooser { s.chrome.chooser.save_name = name.clone() }
+            chooser_handled = true
+        }
+        .ChooserFilterToggle => {
+            if s.chrome.dialog is .Chooser { s.chrome.chooser.filter_open = !s.chrome.chooser.filter_open }
+            chooser_handled = true
+        }
+        .ChooserFilter { ix } => {
+            if s.chrome.dialog is .Chooser {
+                s.chrome.chooser.filter = ix
+                s.chrome.chooser.filter_open = false
+                FileChooser.refresh(mut s.chrome.chooser)
+            }
+            chooser_handled = true
+        }
+        .ChooserHiddenToggle => {
+            if s.chrome.dialog is .Chooser {
+                s.chrome.chooser.show_hidden = !s.chrome.chooser.show_hidden
+                FileChooser.refresh(mut s.chrome.chooser)
+            }
+            chooser_handled = true
+        }
+        .ChooserNoop => { chooser_handled = true }
+        .ChooserSubmit { autostart } => {
+            if s.chrome.dialog is .Chooser {
+                let fc = s.chrome.chooser.clone()
+                let purpose = fc.purpose
+                let path = FileChooser.selected_file(fc)
+                if path.len() == 0 && fc.path_text != fc.dir {
+                    path = FileChooser.apply_path(mut s.chrome.chooser)
+                }
+                if purpose is .SaveSettings {
+                    let nm = std.text.trim(fc.save_name)
+                    if nm.len() > 0 { path = if nm.starts_with("/") { nm.clone() } else { fc_join(fc.dir, nm) } }
+                }
+                if path.len() == 0 {
+                    s.chrome.chooser.error = "No file selected"
+                } else {
+                    s.chrome.res.chooser_last_dir = s.chrome.chooser.dir.clone()
+                    let _ = try { Resources.save_file(s.chrome.res, s.config_path)? } catch { _ => () }
+                    if purpose is .LoadSettings || purpose is .LoadExtra {
+                        let ok = try { Resources.load_file(mut s.chrome.res, path)? } catch { _ => false }
+                        if ok {
+                            s.chrome.dialog = .None
+                            GuiChrome.set_notice(mut s.chrome, "Loaded settings from ${path}", now_ns)
+                        } else {
+                            s.chrome.chooser.error = "Could not load settings from ${path}"
+                        }
+                    } else if purpose is .SaveSettings {
+                        let ok = try { Resources.save_file(s.chrome.res, path)?; true } catch { _ => false }
+                        if ok {
+                            s.chrome.dialog = .None
+                            GuiChrome.set_notice(mut s.chrome, "Saved settings to ${path}", now_ns)
+                        } else {
+                            s.chrome.chooser.error = "Could not save settings to ${path}"
+                        }
+                    } else {
+                        let mode: AttachMode = match purpose {
+                            .Smart => if autostart { .SmartAutostart } else { .SmartAttach }
+                            .Disk8 => .DiskAttach
+                            _ => .CartAttach
+                        }
+                        let dos = s.chrome.res.dos1541_name.clone()
+                        let crst = s.chrome.res.cartridge_reset
+                        let psel = s.chrome.chooser.psel
+                        let pname = if psel >= 0 && psel.to_u64() < s.chrome.chooser.preview.names.len() { s.chrome.chooser.preview.names[psel.to_u64()].clone() } else { "".clone() }
+                        let res_msg = std.sync.Shared.with_mutex<Machine, str>(s.machine) { mut m =>
+                            try {
+                                let r = attach_media_file(mut m, path, mode, dos, crst)?
+                                if pname.len() > 0 && (purpose is .Smart || purpose is .Disk8) && m.d64_autostart_stage >= 0 {
+                                    if purpose is .Disk8 || !autostart {
+                                        // attach only, then load the selected program without RUN
+                                        m.d64_autostart_run = autostart
+                                    }
+                                    if m.d64_autostart_stage == 0 {
+                                        m.d64_autostart_stage = 1
+                                        m.d64_ready_row = 0
+                                        m.d64_load_cycle = 0
+                                    }
+                                    m.d64_autostart_name = pname.clone()
+                                }
+                                r
+                            } catch {
+                                ZipError { message } => "ERR:${message}"
+                                std.sys.IoError { .. } => "ERR:Could not read file"
+                                std.Malformed { .. } => "ERR:Invalid or unsupported image format"
+                            }
+                        }
+                        if res_msg.starts_with("ERR:") {
+                            s.chrome.chooser.error = res_msg[4..res_msg.len()].clone()
+                        } else {
+                            s.chrome.dialog = .None
+                            GuiChrome.set_notice(mut s.chrome, res_msg, now_ns)
+                            ui.Cmds.focus(mut cmds, screen_id)
+                        }
+                    }
+                }
+            }
+            chooser_handled = true
+        }
+        _ => ()
+    }
+    if chooser_opened {
+        std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+            let _ = poll_host_keys(s, mut m, true)
+            Machine.release_all_keys(mut m)
+        }
+    }
+    if chooser_handled { return cmds }
+
     // Sync live status & drain any hotkey actions or notices posted during draw.
     let (queued_acts, notice) = std.sync.Shared.with_mutex<GuiMeter, (Vec<Action>, str)>(s.meter) { mut mt =>
         s.chrome.status = mt.status
@@ -611,6 +838,14 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
             return cmds
         }
         .Text { text } => {
+            if s.chrome.dialog is .Chooser {
+                for ch in text.chars() {
+                    let t = ""
+                    t.push_byte(ch.to_u8())
+                    FileChooser.type_char(mut s.chrome.chooser, t)
+                }
+                return cmds
+            }
             if !s.chrome.has_modal_open() {
                 let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(s, mut m, false) }
                 let single = text.len() <= 4
@@ -714,7 +949,7 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
     next_cmds
 }
 
-pub fn gui_main(move machine: Machine, res: Resources, config_path: str) -> u8 needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc, std.sys.Stdio } fails { std.NotFound, std.sys.IoError } {
+pub fn gui_main(move machine: Machine, res: Resources, config_path: str) -> u8 needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Env } fails { std.NotFound, std.sys.IoError } {
     // FIFO in $XDG_RUNTIME_DIR (or /tmp), removed on exit.
     HostKeys.blood_hk_audio_start(0u32)
     HostKeys.blood_hk_audio_write([])

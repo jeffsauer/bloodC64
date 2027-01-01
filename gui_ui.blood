@@ -22,6 +22,7 @@ pub enum GuiDialog {
     None
     About
     AttachPath { kind: AttachDialogKind, path: str, error: str }
+    Chooser
 }
 
 @derive(Eq)
@@ -39,6 +40,21 @@ pub enum GuiMsg {
     AttachPathChanged { path: str }
     AttachSubmit { autostart: bool }
     CloseDialog
+    ChooserKey { key: ui.KeyIn }
+    ChooserChar { ch: u64 }
+    ChooserClick { ix: u64 }
+    ChooserPreviewClick { entry: i64 }
+    ChooserUp
+    ChooserCrumb { depth: u64 }
+    ChooserPlace { which: u64 }
+    ChooserGo
+    ChooserPathChanged { path: str }
+    ChooserSaveName { name: str }
+    ChooserFilterToggle
+    ChooserFilter { ix: u64 }
+    ChooserHiddenToggle
+    ChooserSubmit { autostart: bool }
+    ChooserNoop
     SetVolume { vol: u64 }
     ToggleMute
 }
@@ -72,6 +88,7 @@ pub struct GuiChrome {
     pub c64_text_received: u64 = 0
     pub quit_requested: bool = false
     pub last_action: Option<Action> = .None
+    pub chooser: FileChooser = FileChooser {}
 }
 
 pub fn GuiChrome.has_modal_open(c: GuiChrome) -> bool {
@@ -580,6 +597,7 @@ pub fn gui_draw_overlays(c: GuiChrome, mut v: ui.View<GuiMsg>) {
                 }
             }
         }
+        .Chooser => { gui_draw_chooser(c, mut v) }
         .AttachPath { kind, path, error } => {
             let title = match kind {
                 .Smart => "Smart-attach a file"

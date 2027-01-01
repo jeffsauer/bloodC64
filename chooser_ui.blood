@@ -1,0 +1,173 @@
+
+namespace bloodC64
+
+// In-window VICE-style file chooser dialog.
+
+fn fc_title(p: ChooserPurpose) -> str {
+    match p {
+        .Smart => "Smart-attach a file"
+        .Disk8 => "Attach a disk image"
+        .Cart => "Attach a cartridge image"
+        .LoadSettings => "Load settings from file"
+        .LoadExtra => "Load extra settings from file"
+        .SaveSettings => "Save settings to file"
+    }
+}
+
+fn fc_crumbs(dir: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in std.text.split(dir, "/") {
+        if part.len() > 0 { out.push(part.clone()) }
+    }
+    out
+}
+
+pub fn gui_draw_chooser(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    let fc = c.chooser
+    let mono = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.srgb(200, 220, 255, 1.0)) })
+    let mono_sel = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.srgb(255, 255, 255, 1.0)) })
+    let plain = v.style(ui.Style { color: .Some(ui.Color.srgb(225, 228, 236, 1.0)) })
+    let dim = v.style(ui.Style { color: .Some(ui.Color.srgb(150, 156, 170, 1.0)) })
+    let row_st = v.style(ui.Style { pad: ui.Insets.xy(6.0, 2.0), radius: 3.0 })
+    let row_sel = v.style(ui.Style { pad: ui.Insets.xy(6.0, 2.0), radius: 3.0, bg: .Some(ui.Color.srgb(52, 96, 170, 1.0)) })
+    let btn_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 4.0, bg: .Some(ui.Color.srgb(58, 62, 72, 1.0)), color: .Some(ui.Color.srgb(235, 237, 242, 1.0)) })
+    let btn_pri = v.style(ui.Style { pad: ui.Insets.xy(10.0, 4.0), radius: 4.0, bg: .Some(ui.Color.srgb(52, 96, 170, 1.0)), color: .Some(ui.Color.srgb(255, 255, 255, 1.0)) })
+    let btn_off = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 4.0, bg: .Some(ui.Color.srgb(44, 46, 52, 1.0)), color: .Some(ui.Color.srgb(110, 114, 124, 1.0)) })
+    let crumb_st = v.style(ui.Style { pad: ui.Insets.xy(5.0, 3.0), radius: 3.0, color: .Some(ui.Color.srgb(170, 200, 255, 1.0)) })
+    let box_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(22, 24, 29, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(70, 76, 90, 1.0)), radius: 4.0, pad: ui.Insets.all(3.0) })
+    let field_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(26, 28, 34, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(90, 96, 110, 1.0)), radius: 4.0, pad: ui.Insets.xy(8.0, 5.0), color: .Some(ui.Color.srgb(240, 242, 248, 1.0)) })
+
+    let ov_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.45)) })
+    v.stack("chooser_overlay", ui.Box { w: .Fill, h: .Fill, style: ov_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseDialog)
+        v.key(.Up, ui.Mods {}, .ChooserKey { key: .Up })
+        v.key(.Down, ui.Mods {}, .ChooserKey { key: .Down })
+        v.key(.PageUp, ui.Mods {}, .ChooserKey { key: .PageUp })
+        v.key(.PageDown, ui.Mods {}, .ChooserKey { key: .PageDown })
+        v.key(.Home, ui.Mods {}, .ChooserKey { key: .Home })
+        v.key(.End, ui.Mods {}, .ChooserKey { key: .End })
+        v.key(.Backspace, ui.Mods {}, .ChooserKey { key: .Backspace })
+        v.key(.Enter, ui.Mods {}, .ChooserKey { key: .Enter })
+        v.col("chooser_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(36, 39, 46, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(90, 96, 110, 1.0)), radius: 8.0, pad: ui.Insets.all(10.0) })
+            v.col("chooser_panel", ui.Box { w: .Fixed { pt: 760.0 }, h: .Hug, gap: 6.0, style: panel_st }) { mut v =>
+                let title_st = v.style(ui.Style { font: ui.Font { face: ui.FACE_BOLD, ..ui.Font.body() }, color: .Some(ui.Color.srgb(240, 242, 248, 1.0)) })
+                v.text("fc_title", fc_title(fc.purpose), title_st)
+
+                v.row("fc_crumbs", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    v.button_styled("fc_up", "Up", btn_st, .ChooserUp)
+                    v.button_styled("fc_root", "/", crumb_st, .ChooserCrumb { depth: 0 })
+                    let parts = fc_crumbs(fc.dir)
+                    for i in 0..parts.len() {
+                        v.text("sep_${i}", "/", dim)
+                        v.button_styled("crumb_${i}", parts[i], crumb_st, .ChooserCrumb { depth: i + 1 })
+                    }
+                }
+                v.row("fc_places", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("pl", "Places:", dim)
+                    v.button_styled("pl_home", "Home", btn_st, .ChooserPlace { which: 0 })
+                    if fc.last_dir.len() > 0 {
+                        v.button_styled("pl_last", "Last directory", btn_st, .ChooserPlace { which: 1 })
+                    }
+                    if fc.games_dir.len() > 0 {
+                        v.button_styled("pl_games", "C64Games", btn_st, .ChooserPlace { which: 2 })
+                    }
+                    v.text("cur", fc.dir, plain)
+                }
+                v.row("fc_path", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("pl_lbl", "Path:", dim)
+                    v.col("path_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        v.field("fc_path_field", "Path", fc.path_text, ui.FieldSpec { style: field_st }, { move next => .ChooserPathChanged { path: next } })
+                    }
+                    v.button_styled("fc_go", "Go", btn_st, .ChooserGo)
+                }
+
+                v.row("fc_body", ui.Box { w: .Fill, h: .Fixed { pt: 350.0 }, gap: 8.0 }) { mut v =>
+                    v.col("fc_list", ui.Box { w: .Fixed { pt: 380.0 }, h: .Fill, style: box_st }) { mut v =>
+                        let shown = fc_rows()
+                        for r in 0..shown {
+                            let ix = fc.top + r
+                            if ix < fc.items.len() {
+                                let it = fc.items[ix]
+                                let selected = fc.sel >= 0 && fc.sel.to_u64() == ix
+                                let label = if it.is_dir { "[${it.name}]" } else { " ${it.name}" }
+                                v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: 21.0 }, style: if selected { row_sel } else { row_st } }) { mut v =>
+                                    v.text("nm", label, if selected { mono_sel } else { mono })
+                                    v.on_click(.ChooserClick { ix })
+                                }
+                            }
+                        }
+                        if fc.items.len() == 0 {
+                            v.text("empty", "  (empty)", dim)
+                        }
+                    }
+                    v.col("fc_preview", ui.Box { w: .Fill, h: .Fill, style: box_st }) { mut v =>
+                        if fc.preview.lines.len() == 0 {
+                            v.text("pv_none", "  (no preview)", dim)
+                        }
+                        for i in 0..fc.preview.lines.len() {
+                            if i < 18 {
+                                let l = fc.preview.lines[i]
+                                let psel = l.entry >= 0 && l.entry == fc.psel
+                                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 19.0 }, style: if psel { row_sel } else { row_st } }) { mut v =>
+                                    v.text("pv", l.text, if psel { mono_sel } else { mono })
+                                    if l.entry >= 0 {
+                                        v.on_click(.ChooserPreviewClick { entry: l.entry })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if fc.items.len() > fc_rows() {
+                    v.text("fc_scroll", "Showing ${fc.top + 1}-${fc.top + fc_rows()} of ${fc.items.len()}", dim)
+                }
+
+                v.row("fc_filters", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let labels = fc_filter_labels(fc.purpose)
+                    let cur = if fc.filter < labels.len() { labels[fc.filter].clone() } else { "All files".clone() }
+                    v.text("flt_lbl", "File type:", dim)
+                    v.button_styled("fc_filter", "${cur}  v", btn_st, .ChooserFilterToggle)
+                    let hid = if fc.show_hidden { "[x] Show hidden files" } else { "[ ] Show hidden files" }
+                    v.button_styled("fc_hidden", hid, btn_st, .ChooserHiddenToggle)
+                    if fc.purpose is .Smart || fc.purpose is .Disk8 {
+                        v.button_styled("fc_ro", "[ ] Attach read-only", btn_off, .ChooserNoop)
+                    }
+                }
+                if fc.filter_open {
+                    v.row("fc_filter_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        let labels = fc_filter_labels(fc.purpose)
+                        for i in 0..labels.len() {
+                            v.button_styled("flt_${i}", labels[i], if i == fc.filter { btn_pri } else { btn_st }, .ChooserFilter { ix: i })
+                        }
+                    }
+                }
+                if fc.purpose is .SaveSettings {
+                    v.row("fc_save", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.text("sv_lbl", "Filename:", dim)
+                        v.col("sv_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.field("fc_save_field", "Filename", fc.save_name, ui.FieldSpec { style: field_st }, { move next => .ChooserSaveName { name: next } })
+                        }
+                    }
+                }
+                if fc.error.len() > 0 {
+                    let err_st = v.style(ui.Style { color: .Some(ui.Color.srgb(240, 108, 108, 1.0)) })
+                    v.text("fc_err", fc.error, err_st)
+                }
+                v.row("fc_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    match fc.purpose {
+                        .Smart | .Disk8 => {
+                            v.button_styled("fc_attach", "Attach / Load", btn_st, .ChooserSubmit { autostart: false })
+                            v.button_styled("fc_auto", "Autostart", btn_pri, .ChooserSubmit { autostart: true })
+                        }
+                        .Cart => { v.button_styled("fc_attach", "Attach", btn_pri, .ChooserSubmit { autostart: false }) }
+                        .LoadSettings | .LoadExtra => { v.button_styled("fc_attach", "Load", btn_pri, .ChooserSubmit { autostart: false }) }
+                        .SaveSettings => { v.button_styled("fc_attach", "Save", btn_pri, .ChooserSubmit { autostart: false }) }
+                    }
+                    v.button_styled("fc_close", "Close", btn_st, .CloseDialog)
+                }
+            }
+        }
+    }
+}
+

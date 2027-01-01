@@ -67,6 +67,8 @@ pub struct Machine {
     pub step_bus_cycles: u64
     pub drive1541: Drive1541
     pub d64_autostart_stage: u8
+    pub d64_autostart_name: str
+    pub d64_autostart_run: bool
     pub d64_ready_row: u64
     pub d64_load_cycle: u64
     pub cart: Cart
@@ -86,7 +88,7 @@ pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>,
         model: model_for(standard), cpu: Cpu.new(), cycles: 0, irq_line: false, nmi_line: false, nmi_pending: false,
         keyboard: [false; 64], held: [false; 64], typed: [false; 64], queue: Vec.new(), queue_delay: 0, pending_prg: Vec.new(), pending_delay: 0, tape: Vec.new(), tape_pos: 0, tape_state: .Stopped,
         drive: Vec.new(), drive_name: "", joy1: 0x1f, joy_port1: 0x1f, restore_down: false, host_row: [-1; 256], host_col: [0; 256], host_flags: [0; 256], host_down: [false; 256], host_since: [0; 256], host_release: [false; 256], joy_keys: 0, joy_active_port: 2, shift_lock: false, host_events: Vec.new(), host_gap_until: 0, sid_samples: Vec.new(), warp: false, cia_writes: Vec.new(), in_cpu_step: false, step_bus_cycles: 0,
-        drive1541: Drive1541.new(model_for(standard).cpu_freq), d64_autostart_stage: 0, d64_ready_row: 0, d64_load_cycle: 0, cart: Cart.none(), flip_names: Vec.new(), flip_data: Vec.new(), flip_index: 0, flip_notice: "", flip_notice_pending: false
+        drive1541: Drive1541.new(model_for(standard).cpu_freq), d64_autostart_stage: 0, d64_autostart_name: "", d64_autostart_run: true, d64_ready_row: 0, d64_load_cycle: 0, cart: Cart.none(), flip_names: Vec.new(), flip_data: Vec.new(), flip_index: 0, flip_notice: "", flip_notice_pending: false
     }
     Machine.reset(mut m)
     m
@@ -575,8 +577,12 @@ priv fn Machine.tick_d64_autostart(mut m: Machine) {
         if r >= 0 {
             m.d64_ready_row = r.to_u64()
             m.d64_load_cycle = m.cycles
-            Machine.queue_text(mut m, "LOAD\"*\",8,1
-")
+            let lname = if m.d64_autostart_name.len() > 0 { m.d64_autostart_name.clone() } else { "*".clone() }
+            let lcmd = "LOAD\"" 
+            lcmd.push(lname)
+            lcmd.push("\",8,1\n")
+            Machine.queue_text(mut m, lcmd)
+            m.d64_autostart_name = ""
             m.queue_delay = m.cycles + 10000
             m.d64_autostart_stage = 2
         }
@@ -585,6 +591,11 @@ priv fn Machine.tick_d64_autostart(mut m: Machine) {
         if m.cycles < m.d64_load_cycle + 1500000 { return }
         let r = find_last_ready_row(m)
         if r >= 0 && r.to_u64() != m.d64_ready_row {
+            if !m.d64_autostart_run {
+                m.d64_autostart_stage = 0
+                m.d64_autostart_run = true
+                return
+            }
             Machine.queue_text(mut m, "RUN
 ")
             m.queue_delay = m.cycles + 10000

@@ -29,6 +29,7 @@ pub struct Resources {
     pub dos1541_name: str = "res/rom/dos1541.bin"
     pub window_width: u64 = 800
     pub window_height: u64 = 660
+    pub chooser_last_dir: str = ""
 }
 
 pub fn Resources.default() -> Resources {
@@ -125,6 +126,8 @@ pub fn Resources.format(r: Resources) -> str {
     out.push(r.chargen_name)
     out.push("\"\nDosName1541=\"")
     out.push(r.dos1541_name)
+    out.push("\"\nBloodFileChooserDir=\"")
+    out.push(r.chooser_last_dir)
     out.push("\"\nWindow0Width=")
     std.text.push_u64(mut out, r.window_width)
     out.push("\nWindow0Height=")
@@ -221,6 +224,7 @@ pub fn Resources.parse_into(mut r: Resources, text: str) {
             "BasicName" => { if val.len() > 0 { r.basic_name = val } }
             "ChargenName" => { if val.len() > 0 { r.chargen_name = val } }
             "DosName1541" => { if val.len() > 0 { r.dos1541_name = val } }
+            "BloodFileChooserDir" => { r.chooser_last_dir = val }
             "Window0Width" => { if parse_u64_opt(val) is .Some(v) && v >= 320 && v <= 7680 { r.window_width = v } }
             "Window0Height" => { if parse_u64_opt(val) is .Some(v) && v >= 240 && v <= 4320 { r.window_height = v } }
             _ => ()
@@ -414,6 +418,7 @@ pub fn Action.is_supported(a: Action) -> bool {
         .Speed200 | .Speed100 | .Speed50 | .Speed25 | .Speed10 => true
         .SwapJoysticks | .KeysetToggle => true
         .SettingsLoad | .SettingsSave | .SettingsDefault => true
+        .SettingsLoadFrom | .SettingsLoadExtra | .SettingsSaveTo => true
         .HelpAbout => true
         _ => false
     }
