@@ -172,3 +172,52 @@ uint32_t blood_hk_alt(void) {
     return xkb_state_mod_name_is_active(hk_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0 ? 1 : 0;
 }
 
+
+// Audio output to pw-cat through sid.fifo.
+//
+// The FIFO fd stays open for the whole session: pw-cat exits on EOF once
+// every writer has closed, and the GUI used to open and close the FIFO on
+// every frame. Writes are non-blocking so a stalled pw-cat never freezes
+// the UI. Before each write, audio queued in the FIFO beyond the latency
+// target is discarded (oldest first), like VICE keeping its sound buffer
+// near the target fill, so latency cannot grow when emulation runs ahead
+// or catches up after a stall.
+#include <fcntl.h>
+#include <sys/ioctl.h>
+
+// 40 ms of 48 kHz mono s16.
+#define HK_AUDIO_TARGET_BYTES (48000 * 2 * 40 / 1000)
+
+static int hk_audio_fd = -1;
+
+static void hk_audio_open(void) {
+    if (hk_audio_fd >= 0) return;
+    hk_audio_fd = open("sid.fifo", O_RDWR | O_NONBLOCK);
+}
+
+static uint64_t hk_audio_queued(void) {
+    hk_audio_open();
+    int n = 0;
+    if (hk_audio_fd < 0 || ioctl(hk_audio_fd, FIONREAD, &n) < 0) return 0;
+    return (uint64_t)n;
+}
+
+void blood_hk_audio_write(const uint8_t *p, size_t n) {
+    hk_audio_open();
+    if (hk_audio_fd < 0 || n == 0) return;
+    int q = (int)hk_audio_queued();
+    int drop = q - HK_AUDIO_TARGET_BYTES;
+    char buf[4096];
+    while (drop > 0) {
+        size_t want = drop > (int)sizeof buf ? sizeof buf : (size_t)drop;
+        ssize_t r = read(hk_audio_fd, buf, want);
+        if (r <= 0) break;
+        drop -= (int)r;
+    }
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(hk_audio_fd, p + off, n - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+}

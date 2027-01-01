@@ -118,6 +118,7 @@ extern service HostKeys {
     fn blood_hk_alt() -> u32 = "blood_hk_alt"
     fn blood_hk_shift() -> u32 = "blood_hk_shift"
     fn blood_hk_seen() -> u32 = "blood_hk_seen"
+    fn blood_hk_audio_write(p: [u8]) = "blood_hk_audio_write"
 }
 
 // Drain host key press/release events recorded by hostkeys.c.
@@ -293,23 +294,18 @@ priv fn petscii_to_ascii(c: u8) -> u8 {
     }
 }
 
-// Stream SID samples to the pw-cat FIFO. The fd is non-blocking and
-// the write is a single bounded raw call: a full pipe or a dead
-// pw-cat drops the chunk instead of freezing the UI thread.
-// write_all would loop here on EAGAIN, which is exactly what froze
-// the screen, so a raw single write is used instead.
-priv fn stream_samples(chunk: Vec<i16>) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+// Stream SID samples to pw-cat through the sid.fifo kept open in
+// hostkeys.c. The write is non-blocking, and audio already queued in
+// the FIFO beyond ~40 ms is dropped there, so sound stays close to
+// the picture instead of lagging behind it.
+priv fn stream_samples(chunk: Vec<i16>) needs { HostKeys } {
     if chunk.len() == 0 { return }
     let raw: Vec<u8> = Vec.new()
     for smp in chunk {
         raw.push((smp & 0xff).to_u8())
         raw.push(((smp >> 8) & 0xff).to_u8())
     }
-    let fd = try { std.sys.Fs.open("sid.fifo", std.sys.OpenHow.ReadWrite)? } catch { std.sys.IoError { .. } => { return } }
-    defer std.sys.close_quiet(move fd)
-    try { std.sys.Net.set_nonblocking(fd, true)? } catch { std.sys.IoError { .. } => { return } }
-    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
-    let _ = try { std.os.Libc.write(raw_fd, raw)? } catch { std.os.Errno { .. } => { return } }
+    HostKeys.blood_hk_audio_write(raw.view_of())
 }
 
 priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Stdio } {
@@ -450,13 +446,21 @@ pub fn gui_main(move machine: Machine) -> u8 needs { HostKeys, ui.WindowHost, st
     // Stream SID samples to pw-cat via a FIFO (same as console mode).
     let cmd: std.sys.Command = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --rate 48000 --channels 1 --format s16 --raw -p sid.fifo >/dev/null 2>&1 &")
+    std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --latency 20ms --rate 48000 --channels 1 --format s16 --raw -p sid.fifo >/dev/null 2>&1 &")
     let _ = std.sys.Process.run_status(cmd)?
+    // Hold the FIFO open before pw-cat starts reading, so it never sees EOF.
+    HostKeys.blood_hk_audio_write([])
     let state = GuiState.new(machine)
     for _ in 0..20 {
         std.sync.Shared.with_mutex<Machine, ()>(state.machine) { mut m =>
             try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
         }
+    }
+    // These frames run before the window opens and before any audio is
+    // played. Keeping their samples would queue ~400 ms in the pw-cat
+    // FIFO for the whole session, delaying every sound effect.
+    std.sync.Shared.with_mutex<Machine, ()>(state.machine) { mut m =>
+        let _ = Machine.take_samples(mut m)
     }
     // Open the window by hand (not `ui.app.run`) so `on` can read the
     // system clipboard via `sh.host_handle()`.
