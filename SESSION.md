@@ -1,5 +1,25 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2026-12-31, late night: Lemmings, BA timing, drive sync)
+
+`blood check` ok, **123/123 tests**. Pushed as `2c0c11b`.
+
+- **VIC BA timing** (`vic.blood` `step_cycle`): BA was computed before
+  advancing raster_cycle/raster_y, so it went low 1 cycle late. Now
+  computed for the upcoming cycle like viciisc (incl. sprite DMA
+  lookahead). A `STX $DD00` starting at cycle 9 of a badline now stalls.
+- **1541 sync** (`drive.blood`, `machine.blood`): `catch_up_at` keeps a
+  persistent `stop_cycles` (VICE drivecpu.c) so instruction overshoot is
+  not dropped; CIA2 `$DD00/$DD02` writes catch up to `cycles + 1`
+  (c64cia2.c write offset).
+- Symptom: Lemmings' 2-bit fast loader corrupted bytes (black screen
+  after trainer). Now: menu, Alt+N disk swap, level 1 play. Arkanoid DOH
+  reaches its title.
+- Tests: badline BA stall of `STX abs` (cycle 9 vs 8), catch_up phase.
+  Replay self-baselines re-recorded for MusicIrq, SimpleSplits, SID_Player
+  (1-cycle BA shift); not yet visually rechecked against x64sc.
+- Rechecked in omabox: tetris.prg, ARKANOI1.T64, Tetris zip/TETRIS1.D64.
+
 ## Current status (2026-12-31, night: zip autostart, fliplist)
 
 `blood check` ok, **121/121 tests** (replay hashes unchanged). Pushed as
