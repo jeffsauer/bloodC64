@@ -270,3 +270,41 @@ test "cia icr read returns pending flags and bit 7 without mask bits" {
     assert Cia.read(mut c, 0x0d) == 0x00
 }
 
+// DOH crack intro routes voices 2 and 3 through the 8580 filter (LP).
+// The filter input summer table offset for N filtered voices was wrong
+// (copied from the mixer offsets), so the filtered output railed and
+// only the initial DC step (removed by the external high-pass) got out.
+priv fn filtered_voice_pp(is_8580: bool, filt: u8) -> i64 {
+    let sr: u8 = 0x0a
+    let s = Sid.new(is_8580, 985248, 48000)
+    Sid.write(mut s, 0xd407, 0xcf)
+    Sid.write(mut s, 0xd408, 0x05)
+    Sid.write(mut s, 0xd409, 0x00)
+    Sid.write(mut s, 0xd40a, 0x04)
+    Sid.write(mut s, 0xd40c, 0x8a)
+    Sid.write(mut s, 0xd40d, sr)
+    Sid.write(mut s, 0xd416, 125)
+    Sid.write(mut s, 0xd417, filt)
+    Sid.write(mut s, 0xd418, 0x1f)
+    Sid.write(mut s, 0xd40b, 0x41)
+    let _ = Sid.take_samples(mut s)
+    for _ in 0..20000 { Sid.clock(mut s) }
+    let _ = Sid.take_samples(mut s)
+    for _ in 0..20000 { Sid.clock(mut s) }
+    let prev: i64 = 0
+    let first = true
+    let diff: i64 = 0
+    for v in Sid.take_samples(mut s) {
+        if !first { let d = v.to_i64() - prev; diff = diff + (if d < 0 { -d } else { d }) }
+        prev = v.to_i64()
+        first = false
+    }
+    diff
+}
+
+test "sid 8580 filter passes a voice routed through it" {
+    let filtered = filtered_voice_pp(true, 0xd6)
+    // Sum of sample-to-sample changes over ~0.4 s. With the bad summer
+    // offset this was ~12k (near-DC output); fixed it is ~64k.
+    assert filtered > 30000
+}

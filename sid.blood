@@ -957,7 +957,7 @@ priv fn update_mixing(mut sid: Sid) {
     if sid.bp { nmix = nmix + 1 }
     if sid.hp { nmix = nmix + 1 }
     // summer_offset: section i starts at [0, 2<<16, 5<<16, 9<<16, 14<<16]
-    sid.summer_base = match nsum { 0 => 0, 1 => 1, 2 => 1 + (3 << 16), 3 => 1 + (7 << 16), _ => 1 + (11 << 16) }
+    sid.summer_base = match nsum { 0 => 0, 1 => 2 << 16, 2 => 5 << 16, 3 => 9 << 16, _ => 14 << 16 }
     // mixer_offset: [0, 1, 1+(1<<16), 1+(1+2)<<16, ...]
     sid.mixer_base = match nmix {
         0 => 0, 1 => 1, 2 => 1 + (1 << 16), 3 => 1 + (3 << 16), 4 => 1 + (6 << 16),
