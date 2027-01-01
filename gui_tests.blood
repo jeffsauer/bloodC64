@@ -44,13 +44,13 @@ priv fn test_draw_chrome(c: GuiChrome, mut v: ui.View<GuiMsg>) {
 }
 
 priv fn test_on_chrome(mut c: GuiChrome, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> {
-    let (_, next) = gui_on_chrome(mut c, move msg, move cmds)
+    let (_, _, next) = gui_on_chrome(mut c, move msg, move cmds)
     next
 }
 
 test "gui menubar opens dropdown, dialog takes focus, and keys do not leak to c64" {
     let c = GuiChrome {}
-    let w = ui.Scene.open<GuiMsg>(64, 800.0, 620.0)
+    let w = ui.Scene.open<GuiMsg>(64, 800.0, 660.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
 
@@ -59,16 +59,14 @@ test "gui menubar opens dropdown, dialog takes focus, and keys do not leak to c6
     w.input_with(mut c, .Activate { id: file_btn }, test_draw_chrome, test_on_chrome)
     assert c.open_menu is .Some(0u64)
     assert c.has_modal_open()
-
     let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
 
     // Open Smart attach dialog from File menu.
-    let attach_btn = ui.key("root").child("menu_overlay").child("menu_pos").child("menu_panel").child("mi_attach")
+    let attach_btn = ui.key("root").child("menu_overlay").child("menu_pos").child("menu_panel").child("f_smart")
     w.input_with(mut c, .Activate { id: attach_btn }, test_draw_chrome, test_on_chrome)
     assert c.open_menu is .None
-    assert c.dialog is .AttachPath { .. }
+    assert c.dialog is .AttachPath { kind: .Smart, .. }
     assert c.has_modal_open()
-
     let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
 
     // Sending text while dialog is open must not reach the C64 handler.
@@ -80,6 +78,91 @@ test "gui menubar opens dropdown, dialog takes focus, and keys do not leak to c6
     w.input_with(mut c, .Key { key: .Escape, mods: ui.Mods {} }, test_draw_chrome, test_on_chrome)
     assert c.dialog is .None
     assert !c.has_modal_open()
+}
+
+test "gui cascading submenu triggers reset and greyed-out items do nothing" {
+    let c = GuiChrome {}
+    let w = ui.Scene.open<GuiMsg>(64, 800.0, 660.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+
+    // Open File menu -> Reset submenu -> Reset machine CPU.
+    let file_btn = ui.key("root").child("chrome").child("menubar").child("menu_file")
+    w.input_with(mut c, .Activate { id: file_btn }, test_draw_chrome, test_on_chrome)
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+
+    let rst_sub = ui.key("root").child("menu_overlay").child("menu_pos").child("menu_panel").child("f_rst")
+    w.input_with(mut c, .Activate { id: rst_sub }, test_draw_chrome, test_on_chrome)
+    assert c.open_submenu is .Some(6u64)
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+
+    let rst_cpu = ui.key("root").child("menu_overlay").child("menu_pos").child("submenu_wrap").child("submenu_panel").child("rst_cpu")
+    w.input_with(mut c, .Activate { id: rst_cpu }, test_draw_chrome, test_on_chrome)
+    assert c.open_menu is .None
+    assert c.last_action is .Some(.ResetCpu)
+
+    // Snapshot menu -> greyed-out Load snapshot does not fire or close the menu.
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+    let snap_btn = ui.key("root").child("chrome").child("menubar").child("menu_snapshot")
+    w.input_with(mut c, .Activate { id: snap_btn }, test_draw_chrome, test_on_chrome)
+    assert c.open_menu is .Some(2u64)
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+    let sn_ld = ui.key("root").child("menu_overlay").child("menu_pos").child("menu_panel").child("sn_ld")
+    w.input_with(mut c, .Activate { id: sn_ld }, test_draw_chrome, test_on_chrome)
+    assert c.open_menu is .Some(2u64)
+    assert c.last_action is .Some(.ResetCpu)
+}
+
+test "gui preferences menu and statusbar toggle pause, warp, statusbar, and speed" {
+    let c = GuiChrome {}
+    let w = ui.Scene.open<GuiMsg>(64, 800.0, 660.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+
+    // Click Pause pill in statusbar.
+    let pause_pill = ui.key("root").child("chrome").child("statusbar").child("sb_main_row").child("sb_pause")
+    w.input_with(mut c, .Activate { id: pause_pill }, test_draw_chrome, test_on_chrome)
+    assert c.status.paused
+
+    // Click Warp pill in statusbar.
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+    let warp_pill = ui.key("root").child("chrome").child("statusbar").child("sb_main_row").child("sb_warp")
+    w.input_with(mut c, .Activate { id: warp_pill }, test_draw_chrome, test_on_chrome)
+    assert c.status.warp
+
+    // Open Preferences -> Emulation speed -> 200% CPU.
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+    let pref_btn = ui.key("root").child("chrome").child("menubar").child("menu_preferences")
+    w.input_with(mut c, .Activate { id: pref_btn }, test_draw_chrome, test_on_chrome)
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+    let spd_sub = ui.key("root").child("menu_overlay").child("menu_pos").child("menu_panel").child("p_spd")
+    w.input_with(mut c, .Activate { id: spd_sub }, test_draw_chrome, test_on_chrome)
+    assert c.open_submenu is .Some(7u64)
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+    let sp200 = ui.key("root").child("menu_overlay").child("menu_pos").child("submenu_wrap").child("submenu_panel").child("sp200")
+    w.input_with(mut c, .Activate { id: sp200 }, test_draw_chrome, test_on_chrome)
+    assert c.res.speed == 200
+
+    // Toggle statusbar visibility via Preferences.
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+    w.input_with(mut c, .Activate { id: pref_btn }, test_draw_chrome, test_on_chrome)
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, test_draw_chrome)
+    let sb_item = ui.key("root").child("menu_overlay").child("menu_pos").child("menu_panel").child("p_sb")
+    w.input_with(mut c, .Activate { id: sb_item }, test_draw_chrome, test_on_chrome)
+    assert !c.res.show_statusbar
+    assert !c.show_statusbar()
+}
+
+test "hotkey_to_action maps VICE default Linux hotkeys" {
+    assert hotkey_to_action(97, 97, true, false, false) is .Some(.SmartAttach)
+    assert hotkey_to_action(112, 112, true, false, false) is .Some(.PauseToggle)
+    assert hotkey_to_action(112, 112, true, true, false) is .Some(.AdvanceFrame)
+    assert hotkey_to_action(119, 119, true, false, false) is .Some(.WarpToggle)
+    assert hotkey_to_action(100, 100, true, false, false) is .Some(.FullscreenToggle)
+    assert hotkey_to_action(56, 56, true, false, true) is .Some(.DriveDetach8_0)
+    assert hotkey_to_action(0xffc6, 0xffc6, true, false, false) is .Some(.ResetCpu)
+    assert hotkey_to_action(0xffc9, 0xffc9, true, false, false) is .Some(.PowerCycle)
+    assert hotkey_to_action(97, 97, false, false, false) is .None
 }
 
 test "machine release_all_keys clears held keys and joystick state" {

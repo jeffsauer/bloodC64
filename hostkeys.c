@@ -167,6 +167,11 @@ uint32_t blood_hk_mods(void) { return hk_mods; }
 uint32_t blood_hk_seen(void) { return (uint32_t)hk_seen; }
 
 // Alt modifier active (xkb Mod1 index 3 typically; check Mod1 name).
+uint32_t blood_hk_ctrl(void) {
+    if (!hk_state) return 0;
+    return xkb_state_mod_name_is_active(hk_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0 ? 1 : 0;
+}
+
 uint32_t blood_hk_alt(void) {
     if (!hk_state) return 0;
     return xkb_state_mod_name_is_active(hk_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0 ? 1 : 0;

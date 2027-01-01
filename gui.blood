@@ -1,36 +1,9 @@
 namespace bloodC64
 
 // GUI: pkg/ui window painting the VIC framebuffer, VICE-style menubar,
-// in-window dialogs, keyboard focus gate, and tick loop running one
-// frame per frame_ns (derived from the model, as VICE vsync does).
+// status bar, in-window dialogs, keyboard focus gate, and tick loop running
+// one frame per frame_ns (derived from the model, as VICE vsync does).
 
-pub const MENUBAR_H: f32 = 28.0
-
-@derive(Eq)
-pub enum GuiDialog {
-    None
-    About
-    AttachPath { path: str }
-}
-
-@derive(Eq)
-pub enum GuiMsg {
-    Tick
-    Text { text: str }
-    Key { key: ui.KeyIn }
-    Paste
-    Copy
-    Focus
-    ToggleMenu { ix: u64 }
-    CloseMenus
-    OpenAbout
-    OpenAttachPath
-    AttachPathChanged { path: str }
-    CloseDialog
-    Quit
-}
-
-// Cached texture and reusable conversion buffer.
 pub struct GuiScreen {
     pub id: u64
     pub cycles: u64
@@ -40,36 +13,46 @@ pub struct GuiScreen {
     pub pace: bool = false
 }
 
-// UI-only chrome state (kept separate so headless tests can drive it directly).
-pub struct GuiChrome {
-    pub open_menu: Option<u64> = .None
-    pub dialog: GuiDialog = .None
-    pub c64_keys_received: u64 = 0
-    pub c64_text_received: u64 = 0
-    pub quit_requested: bool = false
-}
-
-pub fn GuiChrome.has_modal_open(c: GuiChrome) -> bool {
-    c.open_menu is .Some(_) || !(c.dialog is .None)
+// Live speed/FPS meter updated every ~500 ms.
+pub struct GuiMeter {
+    pub last_ns: u64 = 0
+    pub frames: u64 = 0
+    pub cycles: u64 = 0
+    pub status: GuiStatus = GuiStatus {}
+    pub pending_actions: Vec<Action> = Vec.new<Action>()
+    pub pending_notice: str = ""
 }
 
 pub struct GuiState {
     pub machine: std.sync.Shared<std.sync.Mutex<Machine>>
     pub next_frame: std.sync.Shared<std.sync.Mutex<u64>>
+    pub meter: std.sync.Shared<std.sync.Mutex<GuiMeter>>
     pub frame_ns: u64
     pub host_handle: u64 = 0
-    pub host_keys: bool = false
     pub screen_image: std.sync.Shared<std.sync.Mutex<GuiScreen>>
     pub chrome: GuiChrome = GuiChrome {}
-    pub res: Resources = Resources {}
     pub config_path: str = ""
 }
 
 pub fn GuiState.new(move machine: Machine, res: Resources, config_path: str) -> GuiState {
     let frame_ns = Resources.frame_ns_for(res, machine.model)
+    let init_status = GuiStatus {
+        warp: machine.warp,
+        paused: machine.paused,
+        shift_lock: machine.shift_lock,
+        drive8_enabled: machine.drive1541.enabled,
+        drive8_half_track: machine.drive1541.half_track,
+        drive8_led: machine.drive1541.led_on,
+        joy_port: machine.joy_active_port,
+    }
+    let chrome = GuiChrome {
+        status: init_status,
+        res: res.clone(),
+    }
     GuiState {
         machine: std.sync.Shared.new_mutex<Machine>(machine),
         next_frame: std.sync.Shared.new_mutex<u64>(0),
+        meter: std.sync.Shared.new_mutex<GuiMeter>(GuiMeter { status: init_status }),
         frame_ns,
         screen_image: std.sync.Shared.new_mutex<GuiScreen>(GuiScreen {
             id: 0,
@@ -78,7 +61,7 @@ pub fn GuiState.new(move machine: Machine, res: Resources, config_path: str) -> 
             ky: 0,
             rgba: Vec.new<u8>(),
         }),
-        res: res.clone(),
+        chrome,
         config_path: config_path.clone(),
     }
 }
@@ -131,12 +114,16 @@ priv fn queue_list(s: GuiState) {
 extern service HostKeys {
     fn blood_hk_next() -> u64 = "blood_hk_next"
     fn blood_hk_alt() -> u32 = "blood_hk_alt"
+    fn blood_hk_ctrl() -> u32 = "blood_hk_ctrl"
     fn blood_hk_shift() -> u32 = "blood_hk_shift"
     fn blood_hk_seen() -> u32 = "blood_hk_seen"
     fn blood_hk_audio_write(p: [u8]) = "blood_hk_audio_write"
 }
 
-priv fn poll_host_keys(mut m: Machine, discard: bool) -> bool needs { HostKeys } {
+// Drain Wayland key press/release events from hostkeys.c.
+// When discard is true (a menu or dialog is open), events are dropped.
+// Alt+... VICE hotkeys are routed to pending_actions instead of the C64 matrix.
+priv fn poll_host_keys(s: GuiState, mut m: Machine, discard: bool) -> bool needs { HostKeys } {
     loop {
         let e = HostKeys.blood_hk_next()
         if e == 0 { break }
@@ -146,7 +133,16 @@ priv fn poll_host_keys(mut m: Machine, discard: bool) -> bool needs { HostKeys }
             let base = ((e >> 32) & 0xffffff).to_u32()
             let pressed = (e >> 63) & 1 == 1
             let alt = HostKeys.blood_hk_alt() != 0
+            let ctrl = HostKeys.blood_hk_ctrl() != 0
             let shift = HostKeys.blood_hk_shift() != 0
+            if pressed && alt {
+                if hotkey_to_action(sym, base, alt, shift, ctrl) is .Some(act) && Action.is_supported(act) {
+                    std.sync.Shared.with_mutex<GuiMeter, ()>(s.meter) { mut mt =>
+                        mt.pending_actions.push(act)
+                    }
+                    continue
+                }
+            }
             Machine.host_key_shift(mut m, code, sym, base, pressed, alt, shift)
         }
     }
@@ -312,203 +308,6 @@ priv fn stream_samples(chunk: Vec<i16>, volume: u64, enabled: bool) needs { Host
     HostKeys.blood_hk_audio_write(raw.view_of())
 }
 
-pub fn gui_draw_menubar(c: GuiChrome, mut v: ui.View<GuiMsg>) {
-    let bar_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(36, 38, 44, 1.0))
-        border_w: 1.0
-        border: .Some(ui.Color.srgb(58, 62, 70, 1.0))
-        pad: ui.Insets.xy(6.0, 2.0)
-    })
-    let item_st = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 4.0)
-        radius: 4.0
-        color: .Some(ui.Color.srgb(230, 232, 238, 1.0))
-        hover_bg: .Some(ui.Color.srgb(62, 66, 76, 1.0))
-        pressed_bg: .Some(ui.Color.srgb(76, 82, 96, 1.0))
-    })
-    let active_st = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 4.0)
-        radius: 4.0
-        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
-        bg: .Some(ui.Color.srgb(56, 98, 178, 1.0))
-        hover_bg: .Some(ui.Color.srgb(64, 108, 192, 1.0))
-    })
-    v.row("menubar", ui.Box { w: .Fill, h: .Fixed { pt: MENUBAR_H }, gap: 2.0, align: .Center, style: bar_st }) { mut v =>
-        let f_st = if c.open_menu is .Some(0u64) { active_st } else { item_st }
-        let h_st = if c.open_menu is .Some(1u64) { active_st } else { item_st }
-        v.button_styled("menu_file", "File", f_st, .ToggleMenu { ix: 0u64 })
-        v.button_styled("menu_help", "Help", h_st, .ToggleMenu { ix: 1u64 })
-    }
-}
-
-priv fn draw_menu_item(mut v: ui.View<GuiMsg>, key: str, label: str, shortcut: str, enabled: bool, move msg: GuiMsg) {
-    let row_st = if enabled {
-        v.style(ui.Style {
-            pad: ui.Insets.xy(10.0, 5.0)
-            radius: 4.0
-            color: .Some(ui.Color.srgb(232, 234, 240, 1.0))
-            hover_bg: .Some(ui.Color.srgb(56, 98, 178, 1.0))
-            pressed_bg: .Some(ui.Color.srgb(48, 86, 160, 1.0))
-        })
-    } else {
-        v.style(ui.Style {
-            pad: ui.Insets.xy(10.0, 5.0)
-            radius: 4.0
-            color: .Some(ui.Color.srgb(122, 126, 136, 1.0))
-        })
-    }
-    let sc_st = v.style(ui.Style {
-        color: .Some(ui.Color.srgb(154, 160, 172, 1.0))
-    })
-    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, style: row_st }) { mut v =>
-        if enabled { v.on_click(move msg) }
-        v.label(label)
-        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-        if shortcut.len() > 0 {
-            v.text("sc", shortcut, sc_st)
-        }
-    }
-}
-
-pub fn gui_draw_overlays(c: GuiChrome, mut v: ui.View<GuiMsg>) {
-    if c.open_menu is .Some(ix) {
-        let ov_st = v.style(ui.Style { overlay: true, blocks_input: true })
-        v.stack("menu_overlay", ui.Box { w: .Fill, h: .Fill, style: ov_st }) { mut v =>
-            v.key(.Escape, ui.Mods {}, .CloseMenus)
-            let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-            v.col("backdrop", ui.Box { w: .Fill, h: .Fill, style: back_st }) { mut v =>
-                v.on_click(.CloseMenus)
-            }
-            let left_pad: f32 = if ix == 0u64 { 6.0 } else { 52.0 }
-            let pos_st = v.style(ui.Style { pad: ui.Insets { left: left_pad, top: MENUBAR_H + 2.0, right: 0.0, bottom: 0.0 } })
-            let panel_st = v.style(ui.Style {
-                overlay: true
-                blocks_input: true
-                bg: .Some(ui.Color.srgb(42, 45, 52, 1.0))
-                border_w: 1.0
-                border: .Some(ui.Color.srgb(82, 88, 100, 1.0))
-                radius: 6.0
-                pad: ui.Insets.all(4.0)
-            })
-            v.col("menu_pos", ui.Box { w: .Fill, h: .Fill, style: pos_st }) { mut v =>
-                v.col("menu_panel", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug, gap: 2.0, style: panel_st }) { mut v =>
-                    if ix == 0u64 {
-                        draw_menu_item(mut v, "mi_attach", "Smart attach...", "Alt+A", true, .OpenAttachPath)
-                        draw_menu_item(mut v, "mi_snap", "Load snapshot...", "Alt+L", false, .CloseMenus)
-                        draw_menu_item(mut v, "mi_quit", "Exit emulator", "Alt+Q", true, .Quit)
-                    } else {
-                        draw_menu_item(mut v, "mi_about", "About VICE...", "", true, .OpenAbout)
-                    }
-                }
-            }
-        }
-    }
-    match c.dialog {
-        .None => ()
-        .About => {
-            ui.kit.dialog(mut v, "about_dialog", true, "About bloodC64", .Dark, .CloseDialog) { mut v =>
-                v.label("bloodC64 (VICE 3.11)")
-                v.label("Commodore 64SC Emulator in Blood")
-                v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
-                    ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .CloseDialog)
-                }
-            }
-        }
-        .AttachPath { path } => {
-            ui.kit.dialog(mut v, "attach_dialog", true, "Smart attach", .Dark, .CloseDialog) { mut v =>
-                v.label("Enter path to .d64, .prg, .t64, .crt, or .zip:")
-                let field_st = v.style(ui.Style {
-                    bg: .Some(ui.Color.srgb(26, 28, 34, 1.0))
-                    border_w: 1.0
-                    border: .Some(ui.Color.srgb(90, 96, 110, 1.0))
-                    radius: 4.0
-                    pad: ui.Insets.xy(8.0, 6.0)
-                    color: .Some(ui.Color.srgb(240, 242, 248, 1.0))
-                })
-                v.field("path_field", "File path", path, ui.FieldSpec { style: field_st }, { move next => .AttachPathChanged { path: next } })
-                v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
-                    ui.kit.button(mut v, "cancel", "Close", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .CloseDialog)
-                }
-            }
-        }
-    }
-}
-
-pub fn gui_draw_shell(c: GuiChrome, mut v: ui.View<GuiMsg>, paint_screen: |mut ui.View<GuiMsg>| -> ()) {
-    let modal = c.has_modal_open()
-    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.col("chrome", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            gui_draw_menubar(c, mut v)
-            v.col("screen", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                paint_screen(mut v)
-                if !modal {
-                    v.on_input { move event =>
-                        match event.kind {
-                            .Text { text } => .Send(.Text { text: text.clone() })
-                            .Key { key: .Char { ch }, .. } if (ch == 118 || ch == 86) && (event.mods.ctrl || event.mods.cmd) => .Send(.Paste)
-                            .Key { key: .Char { ch }, .. } if (ch == 99 || ch == 67) && (event.mods.ctrl || event.mods.cmd) => .Send(.Copy)
-                            .Key { key, .. } => .Send(.Key { key })
-                            .Down { button: .Middle, .. } => .Send(.Paste)
-                            .Move => .Send(.Focus)
-                            .Down { .. } => .Send(.Focus)
-                            _ => .Pass
-                        }
-                    }
-                }
-            }
-        }
-        gui_draw_overlays(c, mut v)
-    }
-}
-
-pub fn gui_on_chrome(mut c: GuiChrome, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> (bool, ui.Cmds<GuiMsg>) {
-    let opened_modal = false
-    match msg {
-        .ToggleMenu { ix } => {
-            if c.open_menu is .Some(cur) && cur == ix {
-                c.open_menu = .None
-            } else {
-                c.open_menu = .Some(ix)
-                opened_modal = true
-            }
-        }
-        .CloseMenus => {
-            c.open_menu = .None
-        }
-        .OpenAbout => {
-            c.open_menu = .None
-            c.dialog = .About
-            opened_modal = true
-        }
-        .OpenAttachPath => {
-            c.open_menu = .None
-            c.dialog = .AttachPath { path: "" }
-            opened_modal = true
-            ui.Cmds.focus(mut cmds, ui.key("root").child("attach_dialog").child("center").child("middle").child("panel").child("path_field"))
-        }
-        .AttachPathChanged { path } => {
-            c.dialog = .AttachPath { path }
-        }
-        .CloseDialog => {
-            c.dialog = .None
-        }
-        .Quit => {
-            c.open_menu = .None
-            c.dialog = .None
-            c.quit_requested = true
-            ui.Cmds.quit(mut cmds)
-        }
-        .Text { .. } => {
-            if !c.has_modal_open() { c.c64_text_received = c.c64_text_received + 1 }
-        }
-        .Key { .. } => {
-            if !c.has_modal_open() { c.c64_keys_received = c.c64_keys_received + 1 }
-        }
-        _ => ()
-    }
-    (opened_modal, cmds)
-}
-
 priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Stdio } {
     let pace = std.sync.Shared.with_mutex<GuiScreen, bool>(s.screen_image) { mut screen =>
         let p = screen.pace && screen.id != 0
@@ -545,7 +344,6 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, ui.Windo
             }
         }
     }
-    let modal = s.chrome.has_modal_open()
     let step_now = std.sync.Shared.with_mutex<Machine, u64>(s.machine) { mut m =>
         if m.paused && m.step_frames > 0 {
             let k = m.step_frames
@@ -554,32 +352,255 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, ui.Windo
         } else { 0 }
     }
     let run_n = if step_now > 0 { step_now } else { frames }
+    let modal = s.chrome.has_modal_open()
+    let cyc_ran: u64 = 0
+    let cpu_freq: u64 = 985248
     if run_n > 0 {
         std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
-            let _ = poll_host_keys(mut m, modal)
+            let _ = poll_host_keys(s, mut m, modal)
+            let c0 = m.cycles
+            cpu_freq = m.model.cpu_freq
             for _ in 0..run_n {
                 try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
             }
-            let _ = poll_host_keys(mut m, modal)
+            cyc_ran = if m.cycles >= c0 { m.cycles - c0 } else { 0 }
+            let _ = poll_host_keys(s, mut m, modal)
             if m.flip_notice_pending {
                 m.flip_notice_pending = false
-                std.sys.Stdio.eprintln(m.flip_notice)
+                let notice = m.flip_notice.clone()
+                std.sys.Stdio.eprintln(notice)
+                std.sync.Shared.with_mutex<GuiMeter, ()>(s.meter) { mut mt =>
+                    mt.pending_notice = notice
+                }
             }
             let samples = Machine.take_samples(mut m)
             if !m.warp && !m.paused {
-                stream_samples(samples, s.res.sound_volume, s.res.sound)
+                stream_samples(samples, s.chrome.res.sound_volume, s.chrome.res.sound)
             }
         }
+    } else {
+        // Still drain Wayland hotkeys / discard events while paused.
+        std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+            let _ = poll_host_keys(s, mut m, modal)
+        }
     }
-    gui_draw_shell(s.chrome, mut v) { mut v =>
-        gui_paint(s, mut v, MENUBAR_H)
+    // Refresh live telemetry snapshot for status bar.
+    let live_status = std.sync.Shared.with_mutex<Machine, GuiStatus>(s.machine) { mut m =>
+        GuiStatus {
+            warp: m.warp,
+            paused: m.paused,
+            shift_lock: m.shift_lock,
+            drive8_enabled: m.drive1541.enabled,
+            drive8_half_track: m.drive1541.half_track,
+            drive8_led: m.drive1541.led_on,
+            joy_port: m.joy_active_port,
+            joy1_active: (m.joy_port1 & 0x1f) != 0x1f,
+            joy2_active: (m.joy1 & 0x1f) != 0x1f,
+        }
+    }
+    let status_snap = std.sync.Shared.with_mutex<GuiMeter, GuiStatus>(s.meter) { mut mt =>
+        mt.frames = mt.frames + run_n
+        mt.cycles = mt.cycles + cyc_ran
+        if mt.last_ns == 0 {
+            mt.last_ns = now
+        } else if now >= mt.last_ns + 500000000 {
+            let dt_ns = now - mt.last_ns
+            if dt_ns > 0 {
+                mt.status.fps_tenths = (mt.frames * 10000000000) / dt_ns
+                mt.status.cpu_pct_tenths = (mt.cycles * 1000000000000) / (cpu_freq * dt_ns)
+            }
+            mt.frames = 0
+            mt.cycles = 0
+            mt.last_ns = now
+        }
+        mt.status.warp = live_status.warp
+        mt.status.paused = live_status.paused
+        mt.status.shift_lock = live_status.shift_lock
+        mt.status.drive8_enabled = live_status.drive8_enabled
+        mt.status.drive8_half_track = live_status.drive8_half_track
+        mt.status.drive8_led = live_status.drive8_led
+        mt.status.joy_port = live_status.joy_port
+        mt.status.joy1_active = live_status.joy1_active
+        mt.status.joy2_active = live_status.joy2_active
+        mt.status
+    }
+    let view_chrome = s.chrome.clone()
+    view_chrome.status = status_snap
+    if view_chrome.status_msg_until_ns != 0 && now >= view_chrome.status_msg_until_ns {
+        view_chrome.status_msg = ""
+    }
+    let chrome_h = view_chrome.chrome_height()
+    gui_draw_shell(view_chrome, mut v) { mut v =>
+        gui_paint(s, mut v, chrome_h)
     }
 }
 
-priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { HostKeys, std.sys.Clock, ui.WindowHost } {
+priv fn apply_emulator_action(mut s: GuiState, action: Action, now_ns: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    match action {
+        .DriveDetach8_0 | .DriveDetachAll => {
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.detach_drive(mut m) }
+            GuiChrome.set_notice(mut s.chrome, "Detached disk from drive #8", now_ns)
+        }
+        .FliplistAdd8 => {
+            let added = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => Machine.fliplist_add_current(mut m) }
+            GuiChrome.set_notice(mut s.chrome, if added { "Added current image to fliplist (#8)" } else { "Fliplist: no new disk image to add" }, now_ns)
+        }
+        .FliplistRemove8 => {
+            let removed = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => Machine.fliplist_remove_current(mut m) }
+            GuiChrome.set_notice(mut s.chrome, if removed { "Removed current image from fliplist (#8)" } else { "Fliplist is empty" }, now_ns)
+        }
+        .FliplistNext8 => {
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.flip_disk(mut m, false) }
+        }
+        .FliplistPrev8 => {
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.flip_disk(mut m, true) }
+        }
+        .FliplistClear8 => {
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.fliplist_clear(mut m) }
+            GuiChrome.set_notice(mut s.chrome, "Cleared fliplist (#8)", now_ns)
+        }
+        .CartDetach => {
+            let do_reset = s.chrome.res.cartridge_reset
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+                if do_reset { Machine.detach_cart(mut m) } else { Machine.detach_cart_no_reset(mut m) }
+            }
+            GuiChrome.set_notice(mut s.chrome, "Detached cartridge", now_ns)
+        }
+        .ResetCpu => {
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.reset_soft(mut m) }
+            GuiChrome.set_notice(mut s.chrome, "Reset machine CPU (soft)", now_ns)
+        }
+        .PowerCycle => {
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.power_cycle(mut m) }
+            GuiChrome.set_notice(mut s.chrome, "Power cycled machine", now_ns)
+        }
+        .ResetDrive8 => {
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.reset_drive8(mut m) }
+            GuiChrome.set_notice(mut s.chrome, "Reset drive #8", now_ns)
+        }
+        .EditCopy => {
+            let text = std.sync.Shared.with_mutex<Machine, str>(s.machine) { mut m => screen_text(mut m) }
+            let _ = ui.engine.host_clipboard_write(s.host_handle, text)
+            GuiChrome.set_notice(mut s.chrome, "Copied screen text to clipboard", now_ns)
+        }
+        .EditPaste => {
+            if ui.engine.host_clipboard_read(s.host_handle) is .Some(text) && text.len() > 0 {
+                if handle_pasted_text(s, text) { queue_list(s) }
+                GuiChrome.set_notice(mut s.chrome, "Pasted clipboard text", now_ns)
+            }
+        }
+        .RestoreDisplay => {
+            if s.host_handle != 0 {
+                ui.WindowHost.set_logical_size(s.host_handle, s.chrome.res.window_width.to_u32(), s.chrome.res.window_height.to_u32())
+            }
+            GuiChrome.set_notice(mut s.chrome, "Restored display size", now_ns)
+        }
+        .WarpToggle => {
+            let w = s.chrome.status.warp
+            s.chrome.res.warp_mode = w
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => m.warp = w }
+            GuiChrome.set_notice(mut s.chrome, if w { "Warp mode ON" } else { "Warp mode OFF" }, now_ns)
+        }
+        .PauseToggle => {
+            let p = s.chrome.status.paused
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => m.paused = p }
+            GuiChrome.set_notice(mut s.chrome, if p { "Emulation paused" } else { "Emulation resumed" }, now_ns)
+        }
+        .AdvanceFrame => {
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+                m.paused = true
+                m.step_frames = m.step_frames + 1
+            }
+            s.chrome.status.paused = true
+            GuiChrome.set_notice(mut s.chrome, "Advanced 1 frame", now_ns)
+        }
+        .Speed200 | .Speed100 | .Speed50 | .Speed25 | .Speed10 => {
+            let model = std.sync.Shared.with_mutex<Machine, Model>(s.machine) { mut m => m.model.clone() }
+            s.frame_ns = Resources.frame_ns_for(s.chrome.res, model)
+            let msg = "Emulation speed: "
+            std.text.push_u64(mut msg, s.chrome.res.speed.to_u64())
+            msg.push("%")
+            GuiChrome.set_notice(mut s.chrome, msg, now_ns)
+        }
+        .SwapJoysticks => {
+            let port = Resources.joy_active_port(s.chrome.res)
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+                m.joy_active_port = port
+                Machine.apply_joy_keys(mut m)
+            }
+            let msg = "Active joystick port: "
+            std.text.push_u64(mut msg, port)
+            GuiChrome.set_notice(mut s.chrome, msg, now_ns)
+        }
+        .KeysetToggle => {
+            let on = s.chrome.res.keyset_enable
+            std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
+                m.keyset_enabled = on
+                Machine.apply_joy_keys(mut m)
+            }
+            GuiChrome.set_notice(mut s.chrome, if on { "Keyset joysticks enabled" } else { "Keyset joysticks disabled" }, now_ns)
+        }
+        .SettingsLoad => {
+            let ok = try { Resources.load_file(mut s.chrome.res, s.config_path)? } catch { std.sys.IoError { .. } => false }
+            if ok {
+                let model = std.sync.Shared.with_mutex<Machine, Model>(s.machine) { mut m =>
+                    m.joy_active_port = Resources.joy_active_port(s.chrome.res)
+                    m.keyset_enabled = s.chrome.res.keyset_enable
+                    m.warp = s.chrome.res.warp_mode
+                    Machine.apply_joy_keys(mut m)
+                    m.model.clone()
+                }
+                s.frame_ns = Resources.frame_ns_for(s.chrome.res, model)
+                GuiChrome.set_notice(mut s.chrome, "Loaded settings from ${s.config_path}", now_ns)
+            } else {
+                GuiChrome.set_notice(mut s.chrome, "No saved config at ${s.config_path}", now_ns)
+            }
+        }
+        .SettingsSave => {
+            let ok = try { Resources.save_file(s.chrome.res, s.config_path)?; true } catch { std.sys.IoError { .. } => false }
+            GuiChrome.set_notice(mut s.chrome, if ok { "Saved settings to ${s.config_path}" } else { "Failed to save settings" }, now_ns)
+        }
+        .SettingsDefault => {
+            s.chrome.res = Resources.default()
+            let model = std.sync.Shared.with_mutex<Machine, Model>(s.machine) { mut m =>
+                m.joy_active_port = Resources.joy_active_port(s.chrome.res)
+                m.keyset_enabled = s.chrome.res.keyset_enable
+                m.warp = s.chrome.res.warp_mode
+                Machine.apply_joy_keys(mut m)
+                m.model.clone()
+            }
+            s.frame_ns = Resources.frame_ns_for(s.chrome.res, model)
+            GuiChrome.set_notice(mut s.chrome, "Restored default settings", now_ns)
+        }
+        _ => ()
+    }
+}
+
+priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { HostKeys, std.sys.Clock, ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
     let is_tick = msg is .Tick
     std.sync.Shared.with_mutex<GuiScreen, ()>(s.screen_image) { mut screen => screen.pace = is_tick }
+    let now_ns = std.sys.Clock.wall().ns.to_u64()
     let screen_id = ui.key("root").child("chrome").child("screen")
+    // Sync live status & drain any hotkey actions or notices posted during draw.
+    let (queued_acts, notice) = std.sync.Shared.with_mutex<GuiMeter, (Vec<Action>, str)>(s.meter) { mut mt =>
+        s.chrome.status = mt.status
+        let acts = mt.pending_actions.clone()
+        mt.pending_actions.clear()
+        let n = mt.pending_notice.clone()
+        mt.pending_notice = ""
+        (acts, n)
+    }
+    if notice.len() > 0 {
+        GuiChrome.set_notice(mut s.chrome, notice, now_ns)
+    }
+    for act in queued_acts {
+        ui.Cmds.send(mut cmds, .RunAction { action: act })
+    }
+    if s.chrome.status_msg_until_ns != 0 && now_ns >= s.chrome.status_msg_until_ns {
+        s.chrome.status_msg = ""
+        s.chrome.status_msg_until_ns = 0
+    }
+
     match msg {
         .Tick => {
             if !s.chrome.has_modal_open() {
@@ -590,7 +611,7 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
         }
         .Text { text } => {
             if !s.chrome.has_modal_open() {
-                let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(mut m, false) }
+                let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(s, mut m, false) }
                 let single = text.len() <= 4
                 if tracked && single {
                     // typed by the held host key
@@ -601,24 +622,21 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
         }
         .Paste => {
             if !s.chrome.has_modal_open() {
-                if ui.engine.host_clipboard_read(s.host_handle) is .Some(text) && text.len() > 0 {
-                    if handle_pasted_text(s, text) { queue_list(s) }
-                }
+                apply_emulator_action(mut s, .EditPaste, now_ns)
                 ui.Cmds.focus(mut cmds, screen_id)
             }
             return cmds
         }
         .Copy => {
             if !s.chrome.has_modal_open() {
-                let text = std.sync.Shared.with_mutex<Machine, str>(s.machine) { mut m => screen_text(mut m) }
-                let _ = ui.engine.host_clipboard_write(s.host_handle, text)
+                apply_emulator_action(mut s, .EditCopy, now_ns)
                 ui.Cmds.focus(mut cmds, screen_id)
             }
             return cmds
         }
         .Key { key } => {
             if !s.chrome.has_modal_open() {
-                let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(mut m, false) }
+                let tracked = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => poll_host_keys(s, mut m, false) }
                 if !tracked {
                     match key {
                         .Enter => std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m => Machine.queue_text(mut m, "\n") }
@@ -646,12 +664,47 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
             }
             return cmds
         }
+        .AttachSubmit { autostart } => {
+            let attach_req: Option<(AttachDialogKind, str)> = match s.chrome.dialog {
+                .AttachPath { kind, path, .. } => .Some((kind, path.clone()))
+                _ => .None
+            }
+            if attach_req is .Some((kind, path)) {
+                let mode: AttachMode = match kind {
+                    .Smart => if autostart { .SmartAutostart } else { .SmartAttach }
+                    .Disk8 => .DiskAttach
+                    .Cart => .CartAttach
+                }
+                let dos = s.chrome.res.dos1541_name.clone()
+                let crst = s.chrome.res.cartridge_reset
+                let res_msg = std.sync.Shared.with_mutex<Machine, str>(s.machine) { mut m =>
+                    try {
+                        attach_media_file(mut m, path, mode, dos, crst)?
+                    } catch {
+                        ZipError { message } => "ERR:${message}"
+                        std.sys.IoError { .. } => "ERR:Could not read file"
+                        std.Malformed { .. } => "ERR:Invalid or unsupported image format"
+                    }
+                }
+                if res_msg.starts_with("ERR:") {
+                    s.chrome.dialog = .AttachPath { kind, path, error: res_msg[4..res_msg.len()].clone() }
+                } else {
+                    s.chrome.dialog = .None
+                    GuiChrome.set_notice(mut s.chrome, res_msg, now_ns)
+                    ui.Cmds.focus(mut cmds, screen_id)
+                }
+            }
+            return cmds
+        }
         _ => ()
     }
-    let (opened_modal, next_cmds) = gui_on_chrome(mut s.chrome, move msg, move cmds)
+    let (opened_modal, run_action, next_cmds) = gui_on_chrome(mut s.chrome, move msg, move cmds)
+    if run_action is .Some(act) {
+        apply_emulator_action(mut s, act, now_ns)
+    }
     if opened_modal {
         std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
-            let _ = poll_host_keys(mut m, true)
+            let _ = poll_host_keys(s, mut m, true)
             Machine.release_all_keys(mut m)
         }
     } else if !s.chrome.has_modal_open() {
@@ -675,12 +728,13 @@ pub fn gui_main(move machine: Machine, res: Resources, config_path: str) -> u8 n
     std.sync.Shared.with_mutex<Machine, ()>(state.machine) { mut m =>
         let _ = Machine.take_samples(mut m)
     }
-    let win_w = state.res.window_width.to_f32()
-    let win_h = state.res.window_height.to_f32()
+    let win_w = state.chrome.res.window_width.to_f32()
+    let win_h = state.chrome.res.window_height.to_f32()
     let sh = ui.Window.open(win_w, win_h, "bloodC64", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
         std.sync.Shared.release_mutex(move state.machine)
         std.sync.Shared.release_mutex(move state.next_frame)
+        std.sync.Shared.release_mutex(move state.meter)
         std.sync.Shared.release_mutex(move state.screen_image)
         return 2u8
     }
@@ -712,6 +766,7 @@ pub fn gui_main(move machine: Machine, res: Resources, config_path: str) -> u8 n
     done = true
     std.sync.Shared.release_mutex(move state.machine)
     std.sync.Shared.release_mutex(move state.next_frame)
+    std.sync.Shared.release_mutex(move state.meter)
     std.sync.Shared.release_mutex(move state.screen_image)
     0u8
 }

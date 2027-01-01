@@ -1,0 +1,815 @@
+namespace bloodC64
+
+// VICE x64sc GTK3-equivalent UI chrome built on pkg/ui:
+// - Top menubar (File, Edit, Snapshot, Preferences, Help) with cascading submenus,
+//   checked states, default hotkeys, and greyed-out unsupported items.
+// - Bottom status bar (message line, CPU%/FPS, warp/pause/shift-lock LEDs,
+//   drive #8 track & LED, joystick port indicators, and volume slider).
+// - In-window dialogs (About, temporary path-based Attach dialog until Phase 3).
+
+pub const MENUBAR_H: f32 = 28.0
+pub const STATUSBAR_H: f32 = 46.0
+
+@derive(Copy, Eq)
+pub enum AttachDialogKind {
+    Smart
+    Disk8
+    Cart
+}
+
+@derive(Eq)
+pub enum GuiDialog {
+    None
+    About
+    AttachPath { kind: AttachDialogKind, path: str, error: str }
+}
+
+@derive(Eq)
+pub enum GuiMsg {
+    Tick
+    Text { text: str }
+    Key { key: ui.KeyIn }
+    Paste
+    Copy
+    Focus
+    ToggleMenu { ix: u64 }
+    OpenSubmenu { sub: u64 }
+    CloseMenus
+    RunAction { action: Action }
+    AttachPathChanged { path: str }
+    AttachSubmit { autostart: bool }
+    CloseDialog
+    SetVolume { vol: u64 }
+    ToggleMute
+}
+
+// Live emulator telemetry snapshot for the status bar.
+@derive(Copy, Eq)
+pub struct GuiStatus {
+    pub cpu_pct_tenths: u64 = 1000   // 100.0%
+    pub fps_tenths: u64 = 500        // 50.0 fps
+    pub warp: bool = false
+    pub paused: bool = false
+    pub shift_lock: bool = false
+    pub drive8_enabled: bool = false
+    pub drive8_half_track: u64 = 36
+    pub drive8_led: bool = false
+    pub joy_port: u64 = 2
+    pub joy1_active: bool = false
+    pub joy2_active: bool = false
+}
+
+// UI chrome state (pure, headless-testable with ui.FakeShell).
+pub struct GuiChrome {
+    pub open_menu: Option<u64> = .None
+    pub open_submenu: Option<u64> = .None
+    pub dialog: GuiDialog = .None
+    pub status: GuiStatus = GuiStatus {}
+    pub status_msg: str = ""
+    pub status_msg_until_ns: u64 = 0
+    pub res: Resources = Resources {}
+    pub c64_keys_received: u64 = 0
+    pub c64_text_received: u64 = 0
+    pub quit_requested: bool = false
+    pub last_action: Option<Action> = .None
+}
+
+pub fn GuiChrome.has_modal_open(c: GuiChrome) -> bool {
+    c.open_menu is .Some(_) || !(c.dialog is .None)
+}
+
+pub fn GuiChrome.show_menubar(c: GuiChrome) -> bool {
+    !c.res.fullscreen || c.res.fullscreen_decorations
+}
+
+pub fn GuiChrome.show_statusbar(c: GuiChrome) -> bool {
+    c.res.show_statusbar && (!c.res.fullscreen || c.res.fullscreen_decorations)
+}
+
+pub fn GuiChrome.chrome_height(c: GuiChrome) -> f32 {
+    let h: f32 = 0.0
+    if c.show_menubar() { h = h + MENUBAR_H }
+    if c.show_statusbar() { h = h + STATUSBAR_H }
+    h
+}
+
+pub fn GuiChrome.set_notice(mut c: GuiChrome, msg: str, now_ns: u64) {
+    c.status_msg = msg.clone()
+    c.status_msg_until_ns = now_ns + 4000000000
+}
+
+// Submenu IDs
+pub const SUB_DISK_ATTACH: u64 = 1
+pub const SUB_DISK_DETACH: u64 = 2
+pub const SUB_FLIPLIST: u64 = 3
+pub const SUB_DATASETTE: u64 = 4
+pub const SUB_PRINTER: u64 = 5
+pub const SUB_RESET: u64 = 6
+pub const SUB_SPEED: u64 = 7
+
+priv fn fmt_tenths(tenths: u64) -> str {
+    let whole = tenths / 10
+    let frac = tenths % 10
+    let s = ""
+    std.text.push_u64(mut s, whole)
+    s.push(".")
+    std.text.push_u64(mut s, frac)
+    s
+}
+
+priv fn fmt_track(half_track: u64) -> str {
+    let whole = half_track / 2
+    let half = (half_track % 2) * 5
+    let s = if whole < 10 { " " } else { "" }
+    std.text.push_u64(mut s, whole)
+    s.push(".")
+    std.text.push_u64(mut s, half)
+    s
+}
+
+pub fn gui_draw_menubar(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    if !c.show_menubar() { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(34, 36, 42, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(56, 60, 68, 1.0))
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let item_st = v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 3.0)
+        radius: 4.0
+        color: .Some(ui.Color.srgb(230, 232, 238, 1.0))
+        hover_bg: .Some(ui.Color.srgb(60, 64, 74, 1.0))
+        pressed_bg: .Some(ui.Color.srgb(74, 80, 94, 1.0))
+    })
+    let active_st = v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 3.0)
+        radius: 4.0
+        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        bg: .Some(ui.Color.srgb(56, 98, 178, 1.0))
+        hover_bg: .Some(ui.Color.srgb(64, 108, 192, 1.0))
+    })
+    v.row("menubar", ui.Box { w: .Fill, h: .Fixed { pt: MENUBAR_H }, gap: 2.0, align: .Center, style: bar_st }) { mut v =>
+        let st0 = if c.open_menu is .Some(0u64) { active_st } else { item_st }
+        let st1 = if c.open_menu is .Some(1u64) { active_st } else { item_st }
+        let st2 = if c.open_menu is .Some(2u64) { active_st } else { item_st }
+        let st3 = if c.open_menu is .Some(3u64) { active_st } else { item_st }
+        let st4 = if c.open_menu is .Some(4u64) { active_st } else { item_st }
+        v.button_styled("menu_file", "File", st0, .ToggleMenu { ix: 0u64 })
+        v.button_styled("menu_edit", "Edit", st1, .ToggleMenu { ix: 1u64 })
+        v.button_styled("menu_snapshot", "Snapshot", st2, .ToggleMenu { ix: 2u64 })
+        v.button_styled("menu_preferences", "Preferences", st3, .ToggleMenu { ix: 3u64 })
+        v.button_styled("menu_help", "Help", st4, .ToggleMenu { ix: 4u64 })
+    }
+}
+
+priv fn draw_menu_sep(mut v: ui.View<GuiMsg>, key: str) {
+    let sep_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(68, 72, 82, 1.0))
+    })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+}
+
+priv fn draw_action_item(mut v: ui.View<GuiMsg>, key: str, label: str, shortcut: str, action: Action, checked: Option<bool>) {
+    let enabled = Action.is_supported(action)
+    let row_st = if enabled {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 4.0)
+            radius: 4.0
+            color: .Some(ui.Color.srgb(232, 234, 240, 1.0))
+            hover_bg: .Some(ui.Color.srgb(56, 98, 178, 1.0))
+            pressed_bg: .Some(ui.Color.srgb(48, 86, 160, 1.0))
+        })
+    } else {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 4.0)
+            radius: 4.0
+            color: .Some(ui.Color.srgb(112, 116, 126, 1.0))
+        })
+    }
+    let sc_st = v.style(ui.Style {
+        color: .Some(if enabled { ui.Color.srgb(164, 170, 184, 1.0) } else { ui.Color.srgb(96, 100, 110, 1.0) })
+    })
+    let prefix = match checked {
+        .Some(true) => "[x] "
+        .Some(false) => "   "
+        .None => ""
+    }
+    let full_label = if prefix.len() > 0 { "${prefix}${label}" } else { label }
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, style: row_st }) { mut v =>
+        if enabled { v.on_click(.RunAction { action }) }
+        v.label(full_label)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        if shortcut.len() > 0 {
+            v.text("sc", shortcut, sc_st)
+        }
+    }
+}
+
+priv fn draw_submenu_item(mut v: ui.View<GuiMsg>, key: str, label: str, sub: u64, enabled: bool, active: bool) {
+    let row_st = if !enabled {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 4.0)
+            radius: 4.0
+            color: .Some(ui.Color.srgb(112, 116, 126, 1.0))
+        })
+    } else if active {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 4.0)
+            radius: 4.0
+            color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+            bg: .Some(ui.Color.srgb(56, 98, 178, 1.0))
+        })
+    } else {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 4.0)
+            radius: 4.0
+            color: .Some(ui.Color.srgb(232, 234, 240, 1.0))
+            hover_bg: .Some(ui.Color.srgb(56, 98, 178, 1.0))
+            pressed_bg: .Some(ui.Color.srgb(48, 86, 160, 1.0))
+        })
+    }
+    let arrow_st = v.style(ui.Style {
+        color: .Some(if enabled { ui.Color.srgb(180, 186, 198, 1.0) } else { ui.Color.srgb(96, 100, 110, 1.0) })
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, style: row_st }) { mut v =>
+        if enabled { v.on_click(.OpenSubmenu { sub }) }
+        v.label(label)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        v.text("arr", ">", arrow_st)
+    }
+}
+
+priv fn draw_submenu_panel(c: GuiChrome, sub: u64, mut v: ui.View<GuiMsg>) {
+    match sub {
+        1u64 => { // Attach disk image
+            draw_action_item(mut v, "da8", "Drive #8", "Alt+8", .DriveAttach8, .None)
+            draw_action_item(mut v, "da9", "Drive #9", "Alt+9", .DriveAttach9, .None)
+            draw_action_item(mut v, "da10", "Drive #10", "Alt+0", .DriveAttach10, .None)
+            draw_action_item(mut v, "da11", "Drive #11", "Alt+1", .DriveAttach11, .None)
+        }
+        2u64 => { // Detach disk image
+            draw_action_item(mut v, "dd80", "Drive 8:0", "Ctrl+Alt+8", .DriveDetach8_0, .None)
+            draw_action_item(mut v, "dd81", "Drive 8:1", "", .DriveDetach8_1, .None)
+            draw_action_item(mut v, "dd90", "Drive 9:0", "Ctrl+Alt+9", .DriveDetach9_0, .None)
+            draw_action_item(mut v, "dd91", "Drive 9:1", "", .DriveDetach9_1, .None)
+            draw_action_item(mut v, "dd100", "Drive 10:0", "Ctrl+Alt+0", .DriveDetach10_0, .None)
+            draw_action_item(mut v, "dd101", "Drive 10:1", "", .DriveDetach10_1, .None)
+            draw_action_item(mut v, "dd110", "Drive 11:0", "Ctrl+Alt+1", .DriveDetach11_0, .None)
+            draw_action_item(mut v, "dd111", "Drive 11:1", "", .DriveDetach11_1, .None)
+            draw_menu_sep(mut v, "dd_sep")
+            draw_action_item(mut v, "ddall", "Detach all", "", .DriveDetachAll, .None)
+        }
+        3u64 => { // Flip list
+            draw_action_item(mut v, "fl_add", "Add current image (unit #8)", "Alt+I", .FliplistAdd8, .None)
+            draw_action_item(mut v, "fl_rem", "Remove current image (unit #8)", "Alt+K", .FliplistRemove8, .None)
+            draw_action_item(mut v, "fl_nxt", "Attach next image (unit #8)", "Alt+N", .FliplistNext8, .None)
+            draw_action_item(mut v, "fl_prv", "Attach previous image (unit #8)", "Shift+Alt+N", .FliplistPrev8, .None)
+            draw_action_item(mut v, "fl_clr", "Clear fliplist (unit #8)", "", .FliplistClear8, .None)
+            draw_menu_sep(mut v, "fl_sep")
+            draw_action_item(mut v, "fl_ld", "Load flip list file...", "", .FliplistLoad8, .None)
+            draw_action_item(mut v, "fl_sv", "Save flip list file...", "", .FliplistSave8, .None)
+        }
+        4u64 => { // Datasette controls
+            draw_action_item(mut v, "ds_stop", "Stop", "", .TapeStop, .None)
+            draw_action_item(mut v, "ds_play", "Play", "", .TapePlay, .None)
+            draw_action_item(mut v, "ds_ff", "Forward", "", .TapeFfwd, .None)
+            draw_action_item(mut v, "ds_rw", "Rewind", "", .TapeRewind, .None)
+            draw_action_item(mut v, "ds_rec", "Record", "", .TapeRecord, .None)
+            draw_action_item(mut v, "ds_rst", "Reset", "", .TapeReset, .None)
+            draw_action_item(mut v, "ds_cnt", "Reset Counter", "", .TapeResetCounter, .None)
+        }
+        5u64 => { // Printer/plotter
+            draw_action_item(mut v, "pr4", "Send formfeed to printer #4", "Alt+4", .PrinterFormfeed4, .None)
+            draw_action_item(mut v, "pr5", "Send formfeed to printer #5", "Alt+5", .PrinterFormfeed5, .None)
+            draw_action_item(mut v, "pr6", "Send formfeed to plotter #6", "Alt+6", .PrinterFormfeed6, .None)
+            draw_action_item(mut v, "pru", "Send formfeed to userport printer", "Alt+3", .PrinterFormfeedUserport, .None)
+        }
+        6u64 => { // Reset
+            draw_action_item(mut v, "rst_cpu", "Reset machine CPU", "Alt+F9", .ResetCpu, .None)
+            draw_action_item(mut v, "rst_pwr", "Power cycle machine", "Alt+F12", .PowerCycle, .None)
+            draw_menu_sep(mut v, "rst_sep")
+            draw_action_item(mut v, "rst_d8", "Reset drive #8", "", .ResetDrive8, .None)
+            draw_action_item(mut v, "rst_d9", "Reset drive #9", "", .ResetDrive9, .None)
+            draw_action_item(mut v, "rst_d10", "Reset drive #10", "", .ResetDrive10, .None)
+            draw_action_item(mut v, "rst_d11", "Reset drive #11", "", .ResetDrive11, .None)
+        }
+        7u64 => { // Emulation speed
+            draw_action_item(mut v, "sp200", "200% CPU", "", .Speed200, .Some(c.res.speed == 200))
+            draw_action_item(mut v, "sp100", "100% CPU", "", .Speed100, .Some(c.res.speed == 100))
+            draw_action_item(mut v, "sp50", "50% CPU", "", .Speed50, .Some(c.res.speed == 50))
+            draw_action_item(mut v, "sp25", "25% CPU", "", .Speed25, .Some(c.res.speed == 25))
+            draw_action_item(mut v, "sp10", "10% CPU", "", .Speed10, .Some(c.res.speed == 10))
+            draw_action_item(mut v, "sp_cust", "Custom CPU speed...", "", .SpeedCustom, .None)
+            draw_menu_sep(mut v, "sp_sep")
+            draw_action_item(mut v, "fps_nat", "C64 FPS", "", .FpsNative, .None)
+            draw_action_item(mut v, "fps_50", "50 FPS", "", .Fps50, .None)
+            draw_action_item(mut v, "fps_60", "60 FPS", "", .Fps60, .None)
+            draw_action_item(mut v, "fps_cust", "Custom FPS", "", .FpsCustom, .None)
+        }
+        _ => ()
+    }
+}
+
+priv fn menu_left_offset(ix: u64) -> f32 {
+    match ix {
+        0u64 => 6.0
+        1u64 => 48.0
+        2u64 => 92.0
+        3u64 => 172.0
+        _ => 266.0
+    }
+}
+
+priv fn submenu_top_offset(sub: u64) -> f32 {
+    match sub {
+        1u64 => 34.0
+        2u64 => 84.0
+        3u64 => 108.0
+        4u64 => 210.0
+        5u64 => 316.0
+        6u64 => 368.0
+        7u64 => 186.0
+        _ => 0.0
+    }
+}
+
+pub fn gui_draw_statusbar(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    if !c.show_statusbar() { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(30, 32, 38, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(54, 58, 66, 1.0))
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let dim_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(176, 182, 194, 1.0))
+    })
+    let msg_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(218, 224, 236, 1.0))
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(44, 48, 56, 1.0))
+        hover_bg: .Some(ui.Color.srgb(58, 64, 76, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(66, 72, 84, 1.0))
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        color: .Some(ui.Color.srgb(220, 224, 232, 1.0))
+    })
+    let pill_active_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(48, 62, 84, 1.0))
+        hover_bg: .Some(ui.Color.srgb(58, 76, 104, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(88, 128, 196, 1.0))
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        color: .Some(ui.Color.srgb(245, 248, 255, 1.0))
+    })
+    let led_on_green = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(48, 220, 96, 1.0))
+        corners: .Circle
+    })
+    let led_on_red = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(232, 68, 68, 1.0))
+        corners: .Circle
+    })
+    let led_off = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(68, 72, 82, 1.0))
+        corners: .Circle
+    })
+
+    v.col("statusbar", ui.Box { w: .Fill, h: .Fixed { pt: STATUSBAR_H }, gap: 2.0, style: bar_st }) { mut v =>
+        // Top row: message line
+        v.row("sb_msg_row", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, align: .Center }) { mut v =>
+            let msg_text = if c.status_msg.len() > 0 { c.status_msg } else { "Ready" }
+            v.text("sb_msg", msg_text, msg_st)
+        }
+        // Bottom row: speed/fps, LEDs, drive #8, joysticks, volume
+        v.row("sb_main_row", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, gap: 8.0, align: .Center }) { mut v =>
+            // Speed & FPS
+            let cpu_s = fmt_tenths(c.status.cpu_pct_tenths)
+            let fps_s = fmt_tenths(c.status.fps_tenths)
+            v.text("sb_speed", "${cpu_s}% cpu  ${fps_s} fps", dim_st)
+
+            // Warp LED (clickable)
+            v.row("sb_warp", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: if c.status.warp { pill_active_st } else { pill_st } }) { mut v =>
+                v.on_click(.RunAction { action: .WarpToggle })
+                v.rect("led", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: if c.status.warp { led_on_green } else { led_off } })
+                v.label("warp")
+            }
+
+            // Pause LED (clickable)
+            v.row("sb_pause", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: if c.status.paused { pill_active_st } else { pill_st } }) { mut v =>
+                v.on_click(.RunAction { action: .PauseToggle })
+                v.rect("led", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: if c.status.paused { led_on_red } else { led_off } })
+                v.label("pause")
+            }
+
+            // Shift-Lock LED
+            v.row("sb_slock", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }) { mut v =>
+                v.rect("led", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: if c.status.shift_lock { led_on_red } else { led_off } })
+                v.label("shift-lock")
+            }
+
+            // Drive #8: unit, track, LED (clickable -> attach disk #8)
+            v.row("sb_drv8", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }) { mut v =>
+                v.on_click(.RunAction { action: .DriveAttach8 })
+                let trk = if c.status.drive8_enabled { fmt_track(c.status.drive8_half_track) } else { "--.-" }
+                v.label("8: ${trk}")
+                v.rect("led", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: if c.status.drive8_led { led_on_green } else { led_off } })
+            }
+
+            // Joysticks (clickable -> swap joysticks)
+            v.row("sb_joy", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }) { mut v =>
+                v.on_click(.RunAction { action: .SwapJoysticks })
+                let j1_led = if c.status.joy1_active { led_on_green } else if c.status.joy_port == 1 && c.res.keyset_enable { led_on_red } else { led_off }
+                let j2_led = if c.status.joy2_active { led_on_green } else if c.status.joy_port == 2 && c.res.keyset_enable { led_on_red } else { led_off }
+                v.label("Joy:")
+                v.rect("j1", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: j1_led })
+                v.label("1")
+                v.rect("j2", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: j2_led })
+                v.label("2")
+            }
+
+            v.spacer("sb_sp", .Fill, .Fixed { pt: 1.0 })
+
+            // Volume mute toggle + slider + percentage
+            v.row("sb_vol", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                let mute_lbl = if c.res.sound && c.res.sound_volume > 0 { "Vol" } else { "Mute" }
+                v.button_styled("mute_btn", mute_lbl, pill_st, .ToggleMute)
+                let cur_v = if c.res.sound { c.res.sound_volume.to_f32() } else { 0.0 }
+                ui.kit.slider(mut v, "vol_slider", "Volume", cur_v, ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 5.0, width: 72.0 }, .Dark, |val| { .SetVolume { vol: std.f32.round(val).to_u64() } })
+                let pct_s = ""
+                std.text.push_u64(mut pct_s, if c.res.sound { c.res.sound_volume } else { 0 })
+                pct_s.push("%")
+                v.text("vol_pct", pct_s, dim_st)
+            }
+        }
+    }
+}
+
+pub fn gui_draw_overlays(c: GuiChrome, mut v: ui.View<GuiMsg>) {
+    if c.open_menu is .Some(ix) {
+        let bar_top: f32 = if c.show_menubar() { MENUBAR_H } else { 0.0 }
+        let ov_st = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { top: bar_top, left: 0.0, right: 0.0, bottom: 0.0 } })
+        v.stack("menu_overlay", ui.Box { w: .Fill, h: .Fill, style: ov_st }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .CloseMenus)
+            let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), blocks_input: true })
+            v.col("backdrop", ui.Box { w: .Fill, h: .Fill, style: back_st }) { mut v =>
+                v.on_click(.CloseMenus)
+            }
+            let left_pad = menu_left_offset(ix)
+            let top_pad: f32 = 2.0
+            let pos_st = v.style(ui.Style { pad: ui.Insets { left: left_pad, top: top_pad, right: 0.0, bottom: 0.0 } })
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(ui.Color.srgb(40, 43, 50, 1.0))
+                border_w: 1.0
+                border: .Some(ui.Color.srgb(82, 88, 100, 1.0))
+                radius: 6.0
+                pad: ui.Insets.all(4.0)
+            })
+            let panel_w: f32 = 276.0
+            v.row("menu_pos", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Start, style: pos_st }) { mut v =>
+                v.col("menu_panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Hug, gap: 1.0, style: panel_st }) { mut v =>
+                    match ix {
+                        0u64 => { // File
+                            draw_action_item(mut v, "f_smart", "Smart attach...", "Alt+A", .SmartAttach, .None)
+                            draw_menu_sep(mut v, "f_s1")
+                            draw_submenu_item(mut v, "f_da", "Attach disk image", SUB_DISK_ATTACH, true, c.open_submenu is .Some(1u64))
+                            draw_action_item(mut v, "f_dc", "Create and attach an empty disk image...", "", .DriveCreate, .None)
+                            draw_submenu_item(mut v, "f_dd", "Detach disk image", SUB_DISK_DETACH, true, c.open_submenu is .Some(2u64))
+                            draw_submenu_item(mut v, "f_fl", "Flip list", SUB_FLIPLIST, true, c.open_submenu is .Some(3u64))
+                            draw_menu_sep(mut v, "f_s2")
+                            draw_action_item(mut v, "f_ta", "Attach datasette image...", "Alt+T", .TapeAttach, .None)
+                            draw_action_item(mut v, "f_tc", "Create and attach datasette image...", "", .TapeCreate, .None)
+                            draw_action_item(mut v, "f_td", "Detach datasette image", "Alt+Shift+T", .TapeDetach, .None)
+                            draw_submenu_item(mut v, "f_tctl", "Datasette controls", SUB_DATASETTE, false, false)
+                            draw_menu_sep(mut v, "f_s3")
+                            draw_action_item(mut v, "f_ca", "Attach cartridge image...", "Alt+C", .CartAttach, .None)
+                            draw_action_item(mut v, "f_cd", "Detach cartridge image(s)", "Alt+Shift+C", .CartDetach, .None)
+                            draw_action_item(mut v, "f_cf", "Cartridge freeze", "Alt+Z", .CartFreeze, .None)
+                            draw_menu_sep(mut v, "f_s4")
+                            draw_submenu_item(mut v, "f_pr", "Printer/plotter", SUB_PRINTER, false, false)
+                            draw_menu_sep(mut v, "f_s5")
+                            draw_action_item(mut v, "f_mon", "Activate monitor", "Alt+H", .MonitorOpen, .None)
+                            draw_menu_sep(mut v, "f_s6")
+                            draw_submenu_item(mut v, "f_rst", "Reset", SUB_RESET, true, c.open_submenu is .Some(6u64))
+                            draw_menu_sep(mut v, "f_s7")
+                            draw_action_item(mut v, "f_quit", "Exit emulator", "Alt+Q", .Quit, .None)
+                        }
+                        1u64 => { // Edit
+                            draw_action_item(mut v, "e_copy", "Copy", "Alt+Delete", .EditCopy, .None)
+                            draw_action_item(mut v, "e_paste", "Paste", "Alt+Insert", .EditPaste, .None)
+                        }
+                        2u64 => { // Snapshot
+                            draw_action_item(mut v, "sn_ld", "Load snapshot image...", "Alt+L", .SnapshotLoad, .None)
+                            draw_action_item(mut v, "sn_sv", "Save snapshot image...", "Alt+S", .SnapshotSave, .None)
+                            draw_menu_sep(mut v, "sn_s1")
+                            draw_action_item(mut v, "sn_ql", "Quickload snapshot", "Alt+F10", .SnapshotQuickload, .None)
+                            draw_action_item(mut v, "sn_qs", "Quicksave snapshot", "Alt+F11", .SnapshotQuicksave, .None)
+                            draw_menu_sep(mut v, "sn_s2")
+                            draw_action_item(mut v, "sn_rs", "Start recording events", "", .HistoryRecordStart, .None)
+                            draw_action_item(mut v, "sn_re", "Stop recording events", "", .HistoryRecordStop, .None)
+                            draw_action_item(mut v, "sn_ps", "Start playing back events", "", .HistoryPlaybackStart, .None)
+                            draw_action_item(mut v, "sn_pe", "Stop playing back events", "", .HistoryPlaybackStop, .None)
+                            draw_action_item(mut v, "sn_ms", "Set recording milestone", "Alt+E", .HistoryMilestoneSet, .None)
+                            draw_action_item(mut v, "sn_mr", "Return to milestone", "Alt+U", .HistoryMilestoneReset, .None)
+                            draw_menu_sep(mut v, "sn_s3")
+                            draw_action_item(mut v, "sn_med", "Save/Record media...", "Alt+Shift+R", .MediaRecord, .None)
+                            draw_action_item(mut v, "sn_mst", "Stop media recording", "Alt+Shift+S", .MediaStop, .None)
+                            draw_menu_sep(mut v, "sn_s4")
+                            draw_action_item(mut v, "sn_scr", "Quicksave screenshot", "Pause", .ScreenshotQuicksave, .None)
+                        }
+                        3u64 => { // Preferences
+                            draw_action_item(mut v, "p_fs", "Fullscreen", "Alt+D", .FullscreenToggle, .Some(c.res.fullscreen))
+                            draw_action_item(mut v, "p_rd", "Restore display state", "Alt+R", .RestoreDisplay, .None)
+                            draw_action_item(mut v, "p_fsd", "Show menu/status in fullscreen", "Alt+B", .FullscreenDecorationsToggle, .Some(c.res.fullscreen_decorations))
+                            draw_action_item(mut v, "p_sb", "Show status bar", "", .ShowStatusbarToggle, .Some(c.res.show_statusbar))
+                            draw_menu_sep(mut v, "p_s1")
+                            draw_action_item(mut v, "p_warp", "Warp mode", "Alt+W", .WarpToggle, .Some(c.status.warp))
+                            draw_action_item(mut v, "p_pause", "Pause emulation", "Alt+P", .PauseToggle, .Some(c.status.paused))
+                            draw_action_item(mut v, "p_adv", "Advance frame", "Alt+Shift+P", .AdvanceFrame, .None)
+                            draw_menu_sep(mut v, "p_s2")
+                            draw_submenu_item(mut v, "p_spd", "Emulation speed", SUB_SPEED, true, c.open_submenu is .Some(7u64))
+                            draw_menu_sep(mut v, "p_s3")
+                            draw_action_item(mut v, "p_mg", "Mouse grab", "Alt+M", .MouseGrabToggle, .Some(false))
+                            draw_action_item(mut v, "p_js", "Swap joysticks", "Alt+J", .SwapJoysticks, .Some(c.status.joy_port == 1))
+                            draw_action_item(mut v, "p_ks", "Allow keyset joysticks", "Alt+Shift+J", .KeysetToggle, .Some(c.res.keyset_enable))
+                            draw_menu_sep(mut v, "p_s4")
+                            draw_action_item(mut v, "p_set", "Settings...", "Alt+O", .SettingsDialog, .None)
+                            draw_action_item(mut v, "p_ld", "Load settings", "", .SettingsLoad, .None)
+                            draw_action_item(mut v, "p_ldf", "Load settings from...", "", .SettingsLoadFrom, .None)
+                            draw_action_item(mut v, "p_lde", "Load extra settings from...", "", .SettingsLoadExtra, .None)
+                            draw_action_item(mut v, "p_sv", "Save settings", "", .SettingsSave, .None)
+                            draw_action_item(mut v, "p_svt", "Save settings to...", "", .SettingsSaveTo, .None)
+                            draw_action_item(mut v, "p_def", "Restore default settings", "Alt+Shift+O", .SettingsDefault, .None)
+                        }
+                        _ => { // Help
+                            draw_action_item(mut v, "h_man", "Browse manual...", "", .HelpManual, .None)
+                            draw_action_item(mut v, "h_cli", "Command line options...", "", .HelpCommandLine, .None)
+                            draw_action_item(mut v, "h_fea", "Compile time features...", "", .HelpCompileTime, .None)
+                            draw_action_item(mut v, "h_hk", "Hotkeys...", "", .HelpHotkeys, .None)
+                            draw_action_item(mut v, "h_abt", "About VICE...", "", .HelpAbout, .None)
+                        }
+                    }
+                }
+                if c.open_submenu is .Some(sub) {
+                    let sub_top = submenu_top_offset(sub)
+                    let sub_wrap_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: sub_top, right: 0.0, bottom: 0.0 } })
+                    v.col("submenu_wrap", ui.Box { w: .Hug, h: .Hug, style: sub_wrap_st }) { mut v =>
+                        v.col("submenu_panel", ui.Box { w: .Fixed { pt: 260.0 }, h: .Hug, gap: 1.0, style: panel_st }) { mut v =>
+                            draw_submenu_panel(c, sub, mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match c.dialog {
+        .None => ()
+        .About => {
+            ui.kit.dialog(mut v, "about_dialog", true, "About VICE", .Dark, .CloseDialog) { mut v =>
+                v.label("bloodC64 (VICE 3.11)")
+                v.label("The Commodore 64SC Emulator in Blood")
+                v.label("GUI powered by Blood pkg/ui")
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                    ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .CloseDialog)
+                }
+            }
+        }
+        .AttachPath { kind, path, error } => {
+            let title = match kind {
+                .Smart => "Smart-attach a file"
+                .Disk8 => "Attach disk image to drive #8"
+                .Cart => "Attach cartridge image"
+            }
+            let hint = match kind {
+                .Smart => "Path to .d64, .prg, .p00, .t64, .crt, or .zip:"
+                .Disk8 => "Path to .d64 or .zip disk image:"
+                .Cart => "Path to .crt or .zip cartridge image:"
+            }
+            ui.kit.dialog(mut v, "attach_dialog", true, title, .Dark, .CloseDialog) { mut v =>
+                v.label(hint)
+                let field_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(26, 28, 34, 1.0))
+                    border_w: 1.0
+                    border: .Some(ui.Color.srgb(90, 96, 110, 1.0))
+                    radius: 4.0
+                    pad: ui.Insets.xy(8.0, 6.0)
+                    color: .Some(ui.Color.srgb(240, 242, 248, 1.0))
+                })
+                v.field("path_field", "File path", path, ui.FieldSpec { style: field_st }, { move next => .AttachPathChanged { path: next } })
+                v.on_key(.Enter, ui.Mods {}, .AttachSubmit { autostart: kind is .Smart })
+                if error.len() > 0 {
+                    let err_st = v.style(ui.Style { color: .Some(ui.Color.srgb(240, 108, 108, 1.0)) })
+                    v.text("err", error, err_st)
+                }
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .CloseDialog)
+                    if kind is .Smart {
+                        ui.kit.button(mut v, "attach", "Attach / Load", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .AttachSubmit { autostart: false })
+                        ui.kit.button(mut v, "autostart", "Autostart", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .AttachSubmit { autostart: true })
+                    } else {
+                        ui.kit.button(mut v, "attach", "Attach", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .AttachSubmit { autostart: false })
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn gui_draw_shell(c: GuiChrome, mut v: ui.View<GuiMsg>, paint_screen: |mut ui.View<GuiMsg>| -> ()) {
+    let modal = c.has_modal_open()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("chrome", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            gui_draw_menubar(c, mut v)
+            v.col("screen", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                paint_screen(mut v)
+                if !modal {
+                    v.on_input { move event =>
+                        match event.kind {
+                            .Text { text } => .Send(.Text { text: text.clone() })
+                            .Key { key: .Char { ch }, .. } if (ch == 118 || ch == 86) && (event.mods.ctrl || event.mods.cmd) => .Send(.Paste)
+                            .Key { key: .Char { ch }, .. } if (ch == 99 || ch == 67) && (event.mods.ctrl || event.mods.cmd) => .Send(.Copy)
+                            .Key { key, .. } => .Send(.Key { key })
+                            .Down { button: .Middle, .. } => .Send(.Paste)
+                            .Move => .Send(.Focus)
+                            .Down { .. } => .Send(.Focus)
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+            gui_draw_statusbar(c, mut v)
+        }
+        gui_draw_overlays(c, mut v)
+    }
+}
+
+// Map Wayland/XKB keysym + modifiers to a VICE default hotkey Action (non-macOS).
+pub fn hotkey_to_action(sym: u32, base: u32, alt: bool, shift: bool, ctrl: bool) -> Option<Action> {
+    if !alt { return .None }
+    let k = if base != 0 { base } else { sym }
+    // Lowercase ASCII
+    let lo = if k >= 65 && k <= 90 { k + 32 } else { k }
+    if ctrl {
+        if lo == 56 { return .Some(.DriveDetach8_0) } // Ctrl+Alt+8
+        return .None
+    }
+    if shift {
+        return match lo {
+            110 => .Some(.FliplistPrev8)        // Shift+Alt+N
+            99 => .Some(.CartDetach)            // Shift+Alt+C
+            112 => .Some(.AdvanceFrame)         // Shift+Alt+P
+            106 => .Some(.KeysetToggle)         // Shift+Alt+J
+            111 => .Some(.SettingsDefault)      // Shift+Alt+O
+            _ => .None
+        }
+    }
+    match lo {
+        97 => .Some(.SmartAttach)               // Alt+A
+        56 => .Some(.DriveAttach8)              // Alt+8
+        105 => .Some(.FliplistAdd8)             // Alt+I
+        107 => .Some(.FliplistRemove8)          // Alt+K
+        110 => .Some(.FliplistNext8)            // Alt+N
+        99 => .Some(.CartAttach)                // Alt+C
+        113 => .Some(.Quit)                     // Alt+Q
+        100 => .Some(.FullscreenToggle)         // Alt+D
+        114 => .Some(.RestoreDisplay)           // Alt+R
+        98 => .Some(.FullscreenDecorationsToggle) // Alt+B
+        119 => .Some(.WarpToggle)               // Alt+W
+        112 => .Some(.PauseToggle)              // Alt+P
+        106 => .Some(.SwapJoysticks)            // Alt+J
+        0xffc6 => .Some(.ResetCpu)              // Alt+F9
+        0xffc9 => .Some(.PowerCycle)            // Alt+F12
+        0xffff => .Some(.EditCopy)              // Alt+Delete
+        0xff63 => .Some(.EditPaste)             // Alt+Insert
+        _ => .None
+    }
+}
+
+// Pure chrome reducer (handles menus, dialogs, and UI-only state; returns
+// (opened_modal, action_to_run, cmds) so live gui_on can apply emulator side effects).
+pub fn gui_on_chrome(mut c: GuiChrome, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> (bool, Option<Action>, ui.Cmds<GuiMsg>) {
+    let opened_modal = false
+    let run_action: Option<Action> = .None
+    match msg {
+        .ToggleMenu { ix } => {
+            if c.open_menu is .Some(cur) && cur == ix {
+                c.open_menu = .None
+                c.open_submenu = .None
+            } else {
+                c.open_menu = .Some(ix)
+                c.open_submenu = .None
+                opened_modal = true
+            }
+        }
+        .OpenSubmenu { sub } => {
+            if c.open_submenu is .Some(cur) && cur == sub {
+                c.open_submenu = .None
+            } else {
+                c.open_submenu = .Some(sub)
+            }
+        }
+        .CloseMenus => {
+            c.open_menu = .None
+            c.open_submenu = .None
+        }
+        .RunAction { action } => {
+            if !Action.is_supported(action) {
+                return (false, .None, cmds)
+            }
+            c.open_menu = .None
+            c.open_submenu = .None
+            c.last_action = .Some(action)
+            match action {
+                .HelpAbout => {
+                    c.dialog = .About
+                    opened_modal = true
+                }
+                .SmartAttach => {
+                    c.dialog = .AttachPath { kind: .Smart, path: "", error: "" }
+                    opened_modal = true
+                    ui.Cmds.focus(mut cmds, ui.key("root").child("attach_dialog").child("center").child("middle").child("panel").child("path_field"))
+                }
+                .DriveAttach8 => {
+                    c.dialog = .AttachPath { kind: .Disk8, path: "", error: "" }
+                    opened_modal = true
+                    ui.Cmds.focus(mut cmds, ui.key("root").child("attach_dialog").child("center").child("middle").child("panel").child("path_field"))
+                }
+                .CartAttach => {
+                    c.dialog = .AttachPath { kind: .Cart, path: "", error: "" }
+                    opened_modal = true
+                    ui.Cmds.focus(mut cmds, ui.key("root").child("attach_dialog").child("center").child("middle").child("panel").child("path_field"))
+                }
+                .ShowStatusbarToggle => {
+                    c.res.show_statusbar = !c.res.show_statusbar
+                }
+                .FullscreenToggle => {
+                    c.res.fullscreen = !c.res.fullscreen
+                    ui.Cmds.fullscreen(mut cmds)
+                }
+                .FullscreenDecorationsToggle => {
+                    c.res.fullscreen_decorations = !c.res.fullscreen_decorations
+                }
+                .WarpToggle => {
+                    c.status.warp = !c.status.warp
+                    run_action = .Some(action)
+                }
+                .PauseToggle => {
+                    c.status.paused = !c.status.paused
+                    run_action = .Some(action)
+                }
+                .Speed200 => { c.res.speed = 200; run_action = .Some(action) }
+                .Speed100 => { c.res.speed = 100; run_action = .Some(action) }
+                .Speed50 => { c.res.speed = 50; run_action = .Some(action) }
+                .Speed25 => { c.res.speed = 25; run_action = .Some(action) }
+                .Speed10 => { c.res.speed = 10; run_action = .Some(action) }
+                .SwapJoysticks => {
+                    Resources.swap_joysticks(mut c.res)
+                    c.status.joy_port = Resources.joy_active_port(c.res)
+                    run_action = .Some(action)
+                }
+                .KeysetToggle => {
+                    c.res.keyset_enable = !c.res.keyset_enable
+                    run_action = .Some(action)
+                }
+                .Quit => {
+                    c.dialog = .None
+                    c.quit_requested = true
+                    ui.Cmds.quit(mut cmds)
+                }
+                _ => {
+                    run_action = .Some(action)
+                }
+            }
+        }
+        .AttachPathChanged { path } => {
+            if c.dialog is .AttachPath { kind, .. } {
+                c.dialog = .AttachPath { kind, path, error: "" }
+            }
+        }
+        .CloseDialog => {
+            c.dialog = .None
+        }
+        .SetVolume { vol } => {
+            let v = if vol > 100 { 100 } else { vol }
+            c.res.sound_volume = v
+            if v > 0 { c.res.sound = true }
+        }
+        .ToggleMute => {
+            c.res.sound = !c.res.sound
+        }
+        .Text { .. } => {
+            if !c.has_modal_open() { c.c64_text_received = c.c64_text_received + 1 }
+        }
+        .Key { .. } => {
+            if !c.has_modal_open() { c.c64_keys_received = c.c64_keys_received + 1 }
+        }
+        _ => ()
+    }
+    (opened_modal, run_action, cmds)
+}
