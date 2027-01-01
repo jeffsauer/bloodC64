@@ -1,0 +1,113 @@
+namespace bloodC64
+
+test "resources format and parse round-trip in VICE format" {
+    let r = Resources.default()
+    r.video_standard = .Ntsc
+    r.sid_model = 0
+    r.sound = false
+    r.sound_volume = 65
+    r.speed = 200
+    r.warp_mode = true
+    r.show_statusbar = false
+    r.fullscreen_decorations = true
+    r.keyset_enable = false
+    r.joy_device1 = 2
+    r.joy_device2 = 0
+    r.cartridge_reset = false
+    r.kernal_name = "custom/kernal.bin"
+    r.window_width = 1024
+    r.window_height = 768
+
+    let text = Resources.format(r)
+    assert text.starts_with("[C64SC]\n")
+    let parsed = Resources.default()
+    Resources.parse_into(mut parsed, text)
+    assert parsed == r
+    assert Resources.joy_active_port(parsed) == 1
+}
+
+test "resources parser clamps bounds and ignores other machine sections" {
+    let r = Resources.default()
+    let cfg = "[VIC20]\nSoundVolume=10\n[C64SC]\n# comment\nSoundVolume=999\nSpeed=5\nJoyDevice1=2\nJoyDevice2=0\nUnknownKey=123\n"
+    Resources.parse_into(mut r, cfg)
+    assert r.sound_volume == 100
+    assert r.speed == 10
+    assert r.joy_device1 == 2
+    assert r.joy_device2 == 0
+}
+
+test "resources save_file and load_file persist to config file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodc64-res")?
+        defer { try { dir.close()? } catch { std.sys.IoError { .. } => () } }
+        let path = std.path.join(std.path.join(dir.path(), "sub"), "bloodC64rc")
+        let r = Resources.default()
+        r.sound_volume = 42
+        r.speed = 50
+        Resources.save_file(r, path)?
+        let loaded = Resources.default()
+        assert Resources.load_file(mut loaded, path)?
+        assert loaded.sound_volume == 42
+        assert loaded.speed == 50
+    }
+}
+
+test "actions table marks supported and unsupported VICE items accurately" {
+    assert Action.is_supported(.SmartAttach)
+    assert Action.is_supported(.ResetCpu)
+    assert Action.is_supported(.PowerCycle)
+    assert Action.is_supported(.ResetDrive8)
+    assert Action.is_supported(.PauseToggle)
+    assert Action.is_supported(.WarpToggle)
+    assert Action.is_supported(.AdvanceFrame)
+    assert Action.is_supported(.HelpAbout)
+    assert !Action.is_supported(.SnapshotLoad)
+    assert !Action.is_supported(.TapePlay)
+    assert !Action.is_supported(.MonitorOpen)
+    assert !Action.is_supported(.CartFreeze)
+    assert !Action.is_supported(.MouseGrabToggle)
+}
+
+test "machine soft reset preserves RAM while power cycle clears RAM" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), true)
+    m.ram[0x1234] = 0xab
+    Machine.reset_soft(mut m)
+    assert m.ram[0x1234] == 0xab
+    assert m.ram[1] == 0x37
+    Machine.power_cycle(mut m)
+    assert m.ram[0x1234] == 0x00
+}
+
+test "machine detach_drive and fliplist add/remove/clear work" {
+    let m = Machine.new(model_for(.Pal), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), true)
+    let fake_d64 = Vec.filled<u8>(174848, 0)
+    Machine.attach_drive(mut m, fake_d64.clone(), "disk1.d64")
+    assert m.drive_name == "disk1.d64"
+    assert Machine.fliplist_add_current(mut m)
+    assert !Machine.fliplist_add_current(mut m) // duplicate ignored
+    assert m.flip_names.len() == 1
+    Machine.attach_drive(mut m, fake_d64.clone(), "disk2.d64")
+    assert Machine.fliplist_add_current(mut m)
+    assert m.flip_names.len() == 2
+    Machine.flip_disk(mut m, false)
+    assert m.drive_name == "disk1.d64"
+    assert Machine.fliplist_remove_current(mut m)
+    assert m.flip_names.len() == 1
+    Machine.fliplist_clear(mut m)
+    assert m.flip_names.len() == 0
+    Machine.detach_drive(mut m)
+    assert m.drive_name == ""
+    assert m.drive.len() == 0
+}
+
+test "scale_samples respects volume and mute" {
+    let s = Vec.new<i16>()
+    s.push(1000i16)
+    s.push(-2000i16)
+    assert scale_samples(s.clone(), 100, false).len() == 0
+    assert scale_samples(s.clone(), 0, true).len() == 0
+    let half = scale_samples(s.clone(), 50, true)
+    assert half.len() == 2
+    assert half[0] == 500i16
+    assert half[1] == -1000i16
+}

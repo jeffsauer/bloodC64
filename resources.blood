@@ -1,0 +1,394 @@
+namespace bloodC64
+
+// VICE-compatible resource (settings) and UI action layer.
+// Config file uses VICE resource format under [C64SC], saved to
+// ~/.config/bloodC64/bloodC64rc (never VICE's own vicerc).
+
+@derive(Eq)
+pub struct Resources {
+    pub video_standard: VideoStandard = .Pal
+    pub sid_model: u64 = 1
+    pub sound: bool = true
+    pub sound_volume: u64 = 100
+    pub speed: i64 = 100
+    pub warp_mode: bool = false
+    pub show_statusbar: bool = true
+    pub fullscreen: bool = false
+    pub fullscreen_decorations: bool = false
+    pub save_resources_on_exit: bool = false
+    pub confirm_on_exit: bool = true
+    pub pause_on_settings: bool = false
+    pub keyset_enable: bool = true
+    pub joy_device1: u64 = 0
+    pub joy_device2: u64 = 2
+    pub vicii_border_mode: u64 = 0
+    pub cartridge_reset: bool = true
+    pub kernal_name: str = "res/rom/kernal.bin"
+    pub basic_name: str = "res/rom/basic.bin"
+    pub chargen_name: str = "res/rom/chargen.bin"
+    pub dos1541_name: str = "res/rom/dos1541.bin"
+    pub window_width: u64 = 800
+    pub window_height: u64 = 660
+}
+
+pub fn Resources.default() -> Resources {
+    Resources {}
+}
+
+pub fn Resources.default_config_path() -> str needs { std.sys.Env } {
+    let xdg = try { std.os.env("XDG_CONFIG_HOME")? } catch { std.NotFound { .. } => "" }
+    if xdg.len() > 0 {
+        return std.path.join(std.path.join(xdg, "bloodC64"), "bloodC64rc")
+    }
+    let home = try { std.os.env("HOME")? } catch { std.NotFound { .. } => "." }
+    std.path.join(std.path.join(std.path.join(home, ".config"), "bloodC64"), "bloodC64rc")
+}
+
+pub fn Resources.joy_active_port(r: Resources) -> u64 {
+    if r.joy_device1 != 0 && r.joy_device2 == 0 { 1 } else { 2 }
+}
+
+pub fn Resources.swap_joysticks(mut r: Resources) {
+    let tmp = r.joy_device1
+    r.joy_device1 = r.joy_device2
+    r.joy_device2 = tmp
+}
+
+pub fn Resources.frame_ns_for(r: Resources, model: Model) -> u64 {
+    let base = (model.cycles_per_frame * 1000000000) / model.cpu_freq
+    let pct: u64 = if r.speed < 10 { 10 } else if r.speed > 2000 { 2000 } else { r.speed.to_u64() }
+    (base * 100) / pct
+}
+
+priv fn video_standard_to_vice(s: VideoStandard) -> u64 {
+    match s {
+        .Pal => 1
+        .Ntsc => 2
+        .NtscOld => 3
+        .PalN => 4
+    }
+}
+
+priv fn video_standard_from_vice(v: u64) -> VideoStandard {
+    match v {
+        2 => .Ntsc
+        3 => .NtscOld
+        4 => .PalN
+        _ => .Pal
+    }
+}
+
+priv fn bool_to_str(b: bool) -> str { if b { "1" } else { "0" } }
+
+pub fn Resources.format(r: Resources) -> str {
+    let out = "[C64SC]\n"
+    out.push("MachineVideoStandard=")
+    std.text.push_u64(mut out, video_standard_to_vice(r.video_standard))
+    out.push("\nSidModel=")
+    std.text.push_u64(mut out, r.sid_model)
+    out.push("\nSound=")
+    out.push(bool_to_str(r.sound))
+    out.push("\nSoundVolume=")
+    std.text.push_u64(mut out, r.sound_volume)
+    out.push("\nSpeed=")
+    let sp: u64 = if r.speed < 10 { 10 } else { r.speed.to_u64() }
+    std.text.push_u64(mut out, sp)
+    out.push("\nInitialWarpMode=")
+    out.push(bool_to_str(r.warp_mode))
+    out.push("\nShowStatusbar=")
+    out.push(bool_to_str(r.show_statusbar))
+    out.push("\nFullscreenEnable=")
+    out.push(bool_to_str(r.fullscreen))
+    out.push("\nFullscreenDecorations=")
+    out.push(bool_to_str(r.fullscreen_decorations))
+    out.push("\nSaveResourcesOnExit=")
+    out.push(bool_to_str(r.save_resources_on_exit))
+    out.push("\nConfirmOnExit=")
+    out.push(bool_to_str(r.confirm_on_exit))
+    out.push("\nPauseOnSettings=")
+    out.push(bool_to_str(r.pause_on_settings))
+    out.push("\nKeySetEnable=")
+    out.push(bool_to_str(r.keyset_enable))
+    out.push("\nJoyDevice1=")
+    std.text.push_u64(mut out, r.joy_device1)
+    out.push("\nJoyDevice2=")
+    std.text.push_u64(mut out, r.joy_device2)
+    out.push("\nVICIIBorderMode=")
+    std.text.push_u64(mut out, r.vicii_border_mode)
+    out.push("\nCartridgeReset=")
+    out.push(bool_to_str(r.cartridge_reset))
+    out.push("\nKernalName=\"")
+    out.push(r.kernal_name)
+    out.push("\"\nBasicName=\"")
+    out.push(r.basic_name)
+    out.push("\"\nChargenName=\"")
+    out.push(r.chargen_name)
+    out.push("\"\nDosName1541=\"")
+    out.push(r.dos1541_name)
+    out.push("\"\nWindow0Width=")
+    std.text.push_u64(mut out, r.window_width)
+    out.push("\nWindow0Height=")
+    std.text.push_u64(mut out, r.window_height)
+    out.push("\n")
+    out
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let a: u64 = 0
+    let b: u64 = s.len()
+    while a < b {
+        let c = s.byte(a)
+        if c == 32 || c == 9 || c == 13 || c == 10 { a = a + 1 } else { break }
+    }
+    while b > a {
+        let c = s.byte(b - 1)
+        if c == 32 || c == 9 || c == 13 || c == 10 { b = b - 1 } else { break }
+    }
+    s[a..b].clone()
+}
+
+priv fn unquote_value(s: str) -> str {
+    let t = trim_ascii(s)
+    if t.len() >= 2 && t.byte(0) == 34 && t.byte(t.len() - 1) == 34 {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None }
+}
+
+priv fn parse_bool_val(v: str) -> Option<bool> {
+    if v == "1" || v == "true" { .Some(true) }
+    else if v == "0" || v == "false" { .Some(false) }
+    else { .None }
+}
+
+pub fn Resources.parse_into(mut r: Resources, text: str) {
+    let in_section = true
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let start = pos
+        while pos < n && text.byte(pos) != 10 { pos = pos + 1 }
+        let line = trim_ascii(text[start..pos].clone())
+        if pos < n { pos = pos + 1 }
+        if line.len() == 0 || line.byte(0) == 35 || line.byte(0) == 59 { continue }
+        if line.byte(0) == 91 && line.byte(line.len() - 1) == 93 {
+            let sec = line[1..line.len() - 1].clone()
+            in_section = sec == "C64SC" || sec == "C64"
+            continue
+        }
+        if !in_section { continue }
+        let eq: u64 = line.len()
+        for i in 0..line.len() {
+            if line.byte(i) == 61 { eq = i; break }
+        }
+        if eq >= line.len() { continue }
+        let key = trim_ascii(line[0..eq].clone())
+        let val = unquote_value(line[eq + 1..line.len()].clone())
+        match key {
+            "MachineVideoStandard" => {
+                if parse_u64_opt(val) is .Some(v) { r.video_standard = video_standard_from_vice(v) }
+            }
+            "SidModel" => {
+                if parse_u64_opt(val) is .Some(v) && v <= 2 { r.sid_model = v }
+            }
+            "Sound" => { if parse_bool_val(val) is .Some(b) { r.sound = b } }
+            "SoundVolume" => {
+                if parse_u64_opt(val) is .Some(v) { r.sound_volume = if v > 100 { 100 } else { v } }
+            }
+            "Speed" => {
+                if parse_u64_opt(val) is .Some(v) {
+                    let clamped = if v < 10 { 10 } else if v > 2000 { 2000 } else { v }
+                    r.speed = clamped.to_i64()
+                }
+            }
+            "InitialWarpMode" => { if parse_bool_val(val) is .Some(b) { r.warp_mode = b } }
+            "ShowStatusbar" => { if parse_bool_val(val) is .Some(b) { r.show_statusbar = b } }
+            "FullscreenEnable" => { if parse_bool_val(val) is .Some(b) { r.fullscreen = b } }
+            "FullscreenDecorations" => { if parse_bool_val(val) is .Some(b) { r.fullscreen_decorations = b } }
+            "SaveResourcesOnExit" => { if parse_bool_val(val) is .Some(b) { r.save_resources_on_exit = b } }
+            "ConfirmOnExit" => { if parse_bool_val(val) is .Some(b) { r.confirm_on_exit = b } }
+            "PauseOnSettings" => { if parse_bool_val(val) is .Some(b) { r.pause_on_settings = b } }
+            "KeySetEnable" => { if parse_bool_val(val) is .Some(b) { r.keyset_enable = b } }
+            "JoyDevice1" => { if parse_u64_opt(val) is .Some(v) && v <= 3 { r.joy_device1 = v } }
+            "JoyDevice2" => { if parse_u64_opt(val) is .Some(v) && v <= 3 { r.joy_device2 = v } }
+            "VICIIBorderMode" => { if parse_u64_opt(val) is .Some(v) && v <= 3 { r.vicii_border_mode = v } }
+            "CartridgeReset" => { if parse_bool_val(val) is .Some(b) { r.cartridge_reset = b } }
+            "KernalName" => { if val.len() > 0 { r.kernal_name = val } }
+            "BasicName" => { if val.len() > 0 { r.basic_name = val } }
+            "ChargenName" => { if val.len() > 0 { r.chargen_name = val } }
+            "DosName1541" => { if val.len() > 0 { r.dos1541_name = val } }
+            "Window0Width" => { if parse_u64_opt(val) is .Some(v) && v >= 320 && v <= 7680 { r.window_width = v } }
+            "Window0Height" => { if parse_u64_opt(val) is .Some(v) && v >= 240 && v <= 4320 { r.window_height = v } }
+            _ => ()
+        }
+    }
+}
+
+pub fn Resources.load_file(mut r: Resources, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => return false, _ => ? }
+    Resources.parse_into(mut r, text)
+    true
+}
+
+pub fn Resources.save_file(r: Resources, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if dir.len() > 0 && !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.write_text(path, Resources.format(r))?
+}
+
+// Scale 16-bit PCM samples by volume (0..100). Returns empty when muted.
+pub fn scale_samples(chunk: Vec<i16>, volume: u64, enabled: bool) -> Vec<i16> {
+    if !enabled || volume == 0 || chunk.len() == 0 { return Vec.new<i16>() }
+    if volume >= 100 { return chunk.clone() }
+    let out = Vec.with_capacity<i16>(chunk.len())
+    let v = volume.to_i64()
+    for smp in chunk {
+        let scaled = (smp.to_i64() * v) / 100
+        out.push(scaled.to_i16())
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum AttachMode {
+    SmartAutostart
+    SmartAttach
+    DiskAttach
+    CartAttach
+}
+
+// Shared runtime/startup media attach helper (used by both CLI and GUI).
+pub fn attach_media_file(mut m: Machine, path: str, mode: AttachMode, dos1541_path: str, cart_reset: bool) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ZipError, std.Malformed } {
+    let is_cart = mode is .CartAttach
+    let img = load_image(path, is_cart)?
+    let data = img.data
+    if data.len() == 0 {
+        fail ZipError { message: "file not found or empty: ${path}" }
+    }
+    let iname = std.text.lower(img.name)
+    let needs_drive = mode is .DiskAttach || iname.ends_with(".d64")
+    if needs_drive && !m.drive1541.enabled {
+        let drom = if std.sys.Fs.exists(dos1541_path)? { std.sys.Fs.read(dos1541_path)? } else { Vec.new<u8>() }
+        if drom.len() < 16384 && std.sys.Fs.exists("../original/data/DRIVES/dos1541-325302-01+901229-05.bin")? {
+            drom = std.sys.Fs.read("../original/data/DRIVES/dos1541-325302-01+901229-05.bin")?
+        }
+        if drom.len() >= 16384 {
+            Machine.enable_drive1541(mut m, drom)
+        }
+    }
+    if img.flip_names.len() > 1 {
+        Machine.set_fliplist(mut m, move img.flip_names, move img.flip_data)
+    }
+    match mode {
+        .CartAttach => {
+            if cart_reset { Machine.attach_crt(mut m, data)? }
+            else { Machine.attach_crt_no_reset(mut m, data)? }
+            "Attached cartridge: ${img.name}"
+        }
+        .DiskAttach => {
+            Machine.attach_drive(mut m, data, img.name.clone())
+            "Attached disk #8: ${img.name}"
+        }
+        .SmartAttach => {
+            if detect_kind(img.name) == .Crt {
+                if cart_reset { Machine.attach_crt(mut m, data)? } else { Machine.attach_crt_no_reset(mut m, data)? }
+                "Attached cartridge: ${img.name}"
+            } else if iname.ends_with(".d64") {
+                Machine.attach_drive(mut m, data, img.name.clone())
+                "Attached disk #8: ${img.name}"
+            } else if iname.ends_with(".t64") {
+                Machine.autostart_t64(mut m, data)?
+                "Loaded T64: ${img.name}"
+            } else if iname.ends_with(".p00") {
+                let prg = p00_payload(data)?
+                Machine.load_prg(mut m, prg)?
+                "Loaded P00: ${img.name}"
+            } else {
+                Machine.load_prg(mut m, data)?
+                "Loaded PRG: ${img.name}"
+            }
+        }
+        .SmartAutostart => {
+            if detect_kind(img.name) == .Crt {
+                if cart_reset { Machine.attach_crt(mut m, data)? } else { Machine.attach_crt_no_reset(mut m, data)? }
+                "Autostarted cartridge: ${img.name}"
+            } else if iname.ends_with(".d64") {
+                Machine.autostart_d64(mut m, data, img.name.clone())
+                "Autostarted disk #8: ${img.name}"
+            } else if iname.ends_with(".t64") {
+                Machine.autostart_t64(mut m, data)?
+                "Autostarted T64: ${img.name}"
+            } else if iname.ends_with(".p00") {
+                let prg = p00_payload(data)?
+                Machine.autostart(mut m, prg)?
+                "Autostarted P00: ${img.name}"
+            } else {
+                Machine.autostart(mut m, data)?
+                "Autostarted PRG: ${img.name}"
+            }
+        }
+    }
+}
+
+// Full VICE x64sc UI action table (shared by menubar, statusbar, and hotkeys).
+@derive(Copy, Eq)
+pub enum Action {
+    // File
+    SmartAttach
+    DriveAttach8, DriveAttach9, DriveAttach10, DriveAttach11
+    DriveCreate
+    DriveDetach8_0, DriveDetach8_1, DriveDetach9_0, DriveDetach9_1
+    DriveDetach10_0, DriveDetach10_1, DriveDetach11_0, DriveDetach11_1
+    DriveDetachAll
+    FliplistAdd8, FliplistRemove8, FliplistNext8, FliplistPrev8, FliplistClear8
+    FliplistLoad8, FliplistSave8
+    TapeAttach, TapeCreate, TapeDetach
+    TapeStop, TapePlay, TapeFfwd, TapeRewind, TapeRecord, TapeReset, TapeResetCounter
+    CartAttach, CartDetach, CartFreeze
+    PrinterFormfeed4, PrinterFormfeed5, PrinterFormfeed6, PrinterFormfeedUserport
+    MonitorOpen
+    ResetCpu, PowerCycle
+    ResetDrive8, ResetDrive9, ResetDrive10, ResetDrive11
+    Quit
+    // Edit
+    EditCopy, EditPaste
+    // Snapshot
+    SnapshotLoad, SnapshotSave, SnapshotQuickload, SnapshotQuicksave
+    HistoryRecordStart, HistoryRecordStop, HistoryPlaybackStart, HistoryPlaybackStop
+    HistoryMilestoneSet, HistoryMilestoneReset
+    MediaRecord, MediaStop, ScreenshotQuicksave
+    // Preferences
+    FullscreenToggle, RestoreDisplay, FullscreenDecorationsToggle, ShowStatusbarToggle
+    WarpToggle, PauseToggle, AdvanceFrame
+    Speed200, Speed100, Speed50, Speed25, Speed10, SpeedCustom
+    FpsNative, Fps50, Fps60, FpsCustom
+    MouseGrabToggle, SwapJoysticks, KeysetToggle
+    SettingsDialog, SettingsLoad, SettingsLoadFrom, SettingsLoadExtra
+    SettingsSave, SettingsSaveTo, SettingsDefault
+    // Help
+    HelpManual, HelpCommandLine, HelpCompileTime, HelpHotkeys, HelpAbout
+}
+
+pub fn Action.is_supported(a: Action) -> bool {
+    match a {
+        .SmartAttach | .DriveAttach8 | .DriveDetach8_0 | .DriveDetachAll => true
+        .FliplistAdd8 | .FliplistRemove8 | .FliplistNext8 | .FliplistPrev8 | .FliplistClear8 => true
+        .CartAttach | .CartDetach => true
+        .ResetCpu | .PowerCycle | .ResetDrive8 | .Quit => true
+        .EditCopy | .EditPaste => true
+        .FullscreenToggle | .RestoreDisplay | .FullscreenDecorationsToggle | .ShowStatusbarToggle => true
+        .WarpToggle | .PauseToggle | .AdvanceFrame => true
+        .Speed200 | .Speed100 | .Speed50 | .Speed25 | .Speed10 => true
+        .SwapJoysticks | .KeysetToggle => true
+        .SettingsLoad | .SettingsSave | .SettingsDefault => true
+        .HelpAbout => true
+        _ => false
+    }
+}

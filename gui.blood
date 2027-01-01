@@ -61,10 +61,12 @@ pub struct GuiState {
     pub host_keys: bool = false
     pub screen_image: std.sync.Shared<std.sync.Mutex<GuiScreen>>
     pub chrome: GuiChrome = GuiChrome {}
+    pub res: Resources = Resources {}
+    pub config_path: str = ""
 }
 
-pub fn GuiState.new(move machine: Machine) -> GuiState {
-    let frame_ns = (machine.model.cycles_per_frame * 1000000000) / machine.model.cpu_freq
+pub fn GuiState.new(move machine: Machine, res: Resources, config_path: str) -> GuiState {
+    let frame_ns = Resources.frame_ns_for(res, machine.model)
     GuiState {
         machine: std.sync.Shared.new_mutex<Machine>(machine),
         next_frame: std.sync.Shared.new_mutex<u64>(0),
@@ -76,6 +78,8 @@ pub fn GuiState.new(move machine: Machine) -> GuiState {
             ky: 0,
             rgba: Vec.new<u8>(),
         }),
+        res: res.clone(),
+        config_path: config_path.clone(),
     }
 }
 
@@ -297,10 +301,11 @@ priv fn petscii_to_ascii(c: u8) -> u8 {
     }
 }
 
-priv fn stream_samples(chunk: Vec<i16>) needs { HostKeys } {
-    if chunk.len() == 0 { return }
+priv fn stream_samples(chunk: Vec<i16>, volume: u64, enabled: bool) needs { HostKeys } {
+    let scaled = scale_samples(chunk, volume, enabled)
+    if scaled.len() == 0 { return }
     let raw: Vec<u8> = Vec.new()
-    for smp in chunk {
+    for smp in scaled {
         raw.push((smp & 0xff).to_u8())
         raw.push(((smp >> 8) & 0xff).to_u8())
     }
@@ -510,7 +515,9 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, ui.Windo
         screen.pace = false
         p
     }
-    if pace {
+    let paused_now = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => m.paused && m.step_frames == 0 }
+    let warp_now = std.sync.Shared.with_mutex<Machine, bool>(s.machine) { mut m => m.warp }
+    if pace && !warp_now && !paused_now {
         let deadline = std.sync.Shared.with_mutex<u64, u64>(s.next_frame) { mut t => t }
         let current = std.sys.Clock.wall().ns.to_u64()
         if deadline > current && deadline - current <= s.frame_ns {
@@ -522,19 +529,35 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, ui.Windo
         }
     }
     let now = std.sys.Clock.wall().ns.to_u64()
-    let frames = std.sync.Shared.with_mutex<u64, u64>(s.next_frame) { mut t =>
-        if t == 0 { t = now + s.frame_ns; 0 }
-        else {
-            let n: u64 = 0
-            while now >= t && n < 8 { t = t + s.frame_ns; n = n + 1 }
-            n
+    let frames: u64 = if paused_now {
+        std.sync.Shared.with_mutex<u64, ()>(s.next_frame) { mut t => t = now + s.frame_ns }
+        0
+    } else if warp_now {
+        std.sync.Shared.with_mutex<u64, ()>(s.next_frame) { mut t => t = now + s.frame_ns }
+        8
+    } else {
+        std.sync.Shared.with_mutex<u64, u64>(s.next_frame) { mut t =>
+            if t == 0 { t = now + s.frame_ns; 0 }
+            else {
+                let n: u64 = 0
+                while now >= t && n < 8 { t = t + s.frame_ns; n = n + 1 }
+                n
+            }
         }
     }
     let modal = s.chrome.has_modal_open()
-    if frames > 0 {
+    let step_now = std.sync.Shared.with_mutex<Machine, u64>(s.machine) { mut m =>
+        if m.paused && m.step_frames > 0 {
+            let k = m.step_frames
+            m.step_frames = 0
+            k
+        } else { 0 }
+    }
+    let run_n = if step_now > 0 { step_now } else { frames }
+    if run_n > 0 {
         std.sync.Shared.with_mutex<Machine, ()>(s.machine) { mut m =>
             let _ = poll_host_keys(mut m, modal)
-            for _ in 0..frames {
+            for _ in 0..run_n {
                 try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
             }
             let _ = poll_host_keys(mut m, modal)
@@ -542,7 +565,10 @@ priv fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) needs { HostKeys, ui.Windo
                 m.flip_notice_pending = false
                 std.sys.Stdio.eprintln(m.flip_notice)
             }
-            stream_samples(Machine.take_samples(mut m))
+            let samples = Machine.take_samples(mut m)
+            if !m.warp && !m.paused {
+                stream_samples(samples, s.res.sound_volume, s.res.sound)
+            }
         }
     }
     gui_draw_shell(s.chrome, mut v) { mut v =>
@@ -634,13 +660,13 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
     next_cmds
 }
 
-pub fn gui_main(move machine: Machine) -> u8 needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc, std.sys.Stdio } fails { std.NotFound, std.sys.IoError } {
+pub fn gui_main(move machine: Machine, res: Resources, config_path: str) -> u8 needs { HostKeys, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc, std.sys.Stdio } fails { std.NotFound, std.sys.IoError } {
     let cmd: std.sys.Command = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --latency 20ms --rate 48000 --channels 1 --format s16 --raw -p sid.fifo >/dev/null 2>&1 &")
     let _ = std.sys.Process.run_status(cmd)?
     HostKeys.blood_hk_audio_write([])
-    let state = GuiState.new(machine)
+    let state = GuiState.new(machine, res, config_path)
     for _ in 0..20 {
         std.sync.Shared.with_mutex<Machine, ()>(state.machine) { mut m =>
             try { Machine.run_frame(mut m)? } catch { std.NotFound { .. } => (), std.Malformed { .. } => () }
@@ -649,7 +675,9 @@ pub fn gui_main(move machine: Machine) -> u8 needs { HostKeys, ui.WindowHost, st
     std.sync.Shared.with_mutex<Machine, ()>(state.machine) { mut m =>
         let _ = Machine.take_samples(mut m)
     }
-    let sh = ui.Window.open(800.0, 620.0, "bloodC64", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    let win_w = state.res.window_width.to_f32()
+    let win_h = state.res.window_height.to_f32()
+    let sh = ui.Window.open(win_w, win_h, "bloodC64", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
         std.sync.Shared.release_mutex(move state.machine)
         std.sync.Shared.release_mutex(move state.next_frame)
@@ -658,7 +686,7 @@ pub fn gui_main(move machine: Machine) -> u8 needs { HostKeys, ui.WindowHost, st
     }
     defer sh.close()
     state.host_handle = ui.Window.host_handle(sh)
-    let scene = ui.Scene.new<GuiMsg>(800.0, 620.0)
+    let scene = ui.Scene.new<GuiMsg>(win_w, win_h)
     let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
     scene.later.push(ui.engine.Later<GuiMsg> { due_ns: 16000000, msg: .Tick })
     let done = false

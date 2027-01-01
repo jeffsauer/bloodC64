@@ -289,7 +289,6 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
     provide { ui.WindowHost } {
     provide { HostKeys } {
         let args = std.os.args()
-        // Early scan (src/main.c): -version/-help stop the command line.
         for arg in args {
             if arg == "-version" || arg == "--version" {
                 std.sys.Stdio.write_out("bloodC64 (VICE 3.11)\n")?
@@ -300,11 +299,32 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 return 0
             }
         }
-        if args.len() == 0 {
-            let m = Machine.new(model_for(.Pal), load_if_exists("res/rom/basic.bin")?, load_if_exists("res/rom/kernal.bin")?, load_if_exists("res/rom/chargen.bin")?, false)
-            return gui_main(move m)?
+        // First pass: check -default, -config, -addconfig before applying CLI overrides.
+        let use_default: bool = false
+        let config_path: str = Resources.default_config_path()
+        let extra_configs = Vec.new<str>()
+        let j: u64 = 0
+        while j < args.len() {
+            let a = args[j]
+            if a == "-default" { use_default = true }
+            else if a == "-config" && need_arg(args, j) { j = j + 1; config_path = args[j].clone() }
+            else if a == "-addconfig" && need_arg(args, j) { j = j + 1; extra_configs.push(args[j].clone()) }
+            j = j + 1
         }
-        let model = model_for(.Pal)
+        let res = Resources.default()
+        if !use_default {
+            let _ = try { Resources.load_file(mut res, config_path)? } catch { std.sys.IoError { .. } => false }
+        }
+        for ec in extra_configs {
+            let _ = try { Resources.load_file(mut res, ec)? } catch { std.sys.IoError { .. } => false }
+        }
+        if args.len() == 0 {
+            let m = Machine.new(model_for(res.video_standard), load_if_exists(res.basic_name)?, load_if_exists(res.kernal_name)?, load_if_exists(res.chargen_name)?, res.sid_model != 0)
+            m.joy_active_port = Resources.joy_active_port(res)
+            m.keyset_enabled = res.keyset_enable
+            m.warp = res.warp_mode
+            return gui_main(move m, res, config_path)?
+        }
         let console: bool = false
         let limit: u64 = 0
         let autostart_path: str = ""
@@ -312,51 +332,70 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         let tape_path: str = ""
         let drive_path: str = ""
         let cart_path: str = ""
-        let cart_reset: bool = true
-        let kernal_path: str = "res/rom/kernal.bin"
-        let basic_path: str = "res/rom/basic.bin"
-        let chargen_path: str = "res/rom/chargen.bin"
-        // x64sc defaults to the 8580 for C64SC (see SID_MODEL_DEFAULT in sid-resources.c)
-        let sid_8580: bool = true
         let dump_path: str = ""
         let tokenize_path: str = ""
-        let joyport: u64 = 2
         let i: u64 = 0
         while i < args.len() {
             let arg = args[i].clone()
             match arg {
-                "-pal" | "-power50" => { model = model_for(.Pal) }
-                "-ntsc" => { model = model_for(.Ntsc) }
-                "-ntscold" => { model = model_for(.NtscOld) }
-                "-paln" => { model = model_for(.PalN) }
+                "-pal" | "-power50" => { res.video_standard = .Pal }
+                "-ntsc" => { res.video_standard = .Ntsc }
+                "-ntscold" => { res.video_standard = .NtscOld }
+                "-paln" => { res.video_standard = .PalN }
                 "-power60" => ()
                 "-console" => { console = true }
-                "-warp" => ()
-                "+warp" => ()
-                "-sound" | "+sound" => ()
+                "-warp" => { res.warp_mode = true }
+                "+warp" => { res.warp_mode = false }
+                "-sound" => { res.sound = true }
+                "+sound" => { res.sound = false }
                 "-features" => {
-                    std.sys.Stdio.write_out("Compile time options:\nresid                 yes  reSID SID engine\nresidfp               yes  reSID FP SID engine\nfastsid              yes  FastSID engine\nfakesid              yes  Fake SID engine\n")?
+                    std.sys.Stdio.write_out("Compile time options:\nresid                 yes  reSID SID engine\nresidfp               yes  reSID FP SID engine\nfastsid              yes  FastSID engine\n")?
                     return 0
                 }
-                "-default" | "-silent" | "-verbose" | "-debug" | "-core" | "-acia1" | "-sidfilters" | "-resid6581oldcaps" | "-VICIIchecksb" | "-VICIIcheckss" | "-VICIIvcache" | "-VICIIdsize" | "-VICIIdscan" | "-VICIIaudioleak" | "-VICIIintpal" | "-VICIIextpal" | "-VICIIfull" | "-VICIIflipx" | "-VICIIflipy" | "-VICIIrotate" | "-VICIIvsync" | "-logtofile" | "+logtofile" | "-logtostdout" | "+logtostdout" | "-logtomonitor" | "+logtomonitor" | "-logcolorize" | "+logcolorize" | "-kbdstatusbar" | "-dualwindow" | "-minimized" | "-maximized" | "-nativemonitor" | "-confirmonexit" | "-monitor" | "-trapdevice1" | "-trapdevice2" | "-trapdevice4" | "-trapdevice5" | "-trapdevice6" | "-trapdevice7" | "-trapdevice8" | "-trapdevice9" | "-trapdevice10" | "-trapdevice11" => ()
+                "-default" | "-silent" | "-verbose" | "-debug" | "-core" | "-acia1" | "-sidfilters" | "-resid6581oldcaps" | "-VICIIchecksb" | "-VICIIcheckss" | "-VICIIvcache" | "-VICIIdsize" | "-VICIIhwscale" | "-logtofile" | "+logtofile" | "-logtostdout" | "+logtostdout" | "-logtomonitor" | "+logtomonitor" | "-logcolorize" | "+logcolorize" | "-monitor" => ()
                 "-limitcycles" => {
                     if !need_arg(args, i) { std.sys.Stdio.eprintln("Error parsing command-line options, bailing out. For help use '-help'\n"); return 1 }
                     i = i + 1
                     limit = std.num.parse_u64(args[i]) ?? 0
                 }
-                "-seed" | "-speed" | "-soundrate" | "-soundbufsize" | "-soundfragsize" | "-soundoutput" | "-soundvolume" | "-soundwarpmode" | "-keymap" | "-keyboardmapping" | "-keyboardtype" | "-sdlbitdepth" | "-windowwidth" | "-windowheight" | "-windowxpos" | "-windowypos" | "-initbreak" | "-monscrollbacklines" | "-monchislines" | "-loglimit" | "-jamaction" | "-ciamodel" | "-cia1model" | "-cia2model" | "-burstmod" | "-iecreset" | "-sidengine" | "-sidenginemodel" | "-residsamp" | "-residpass" | "-residgain" | "-residfilterbias" | "-resid8580pass" | "-resid8580gain" | "-resid8580filterbias" | "-resid6581filtercurve" | "-resid6581filterrange" | "-resid8580filtercurve" | "-residcombinedwaveformstrength" | "-usreadmode" | "-usaudiomode" | "-usdiffsize" | "-usbuffsize" | "-usbsidboards" | "-sidextra" | "-sid2address" | "-sid3address" | "-sid4address" | "-sid5address" | "-sid6address" | "-sid7address" | "-sid8address" | "-sid9address" | "-sid10address" | "-sid2model" | "-sid3model" | "-sid4model" | "-sid5model" | "-sid6model" | "-sid7model" | "-sid8model" | "-sid9model" | "-sid10model" | "-VICIIborders" | "-VICIIfilter" | "-VICIIfullmode" | "-VICIIfullwidth" | "-VICIIfullheight" | "-VICIIaspectmode" | "-VICIIaspect" | "-VICIIglfilter" | "-VICIIsaturation" | "-VICIIcontrast" | "-VICIIbrightness" | "-VICIIgamma" | "-VICIItint" | "-VICIIcrtblur" | "-VICIIcrtscanlineshade" | "-VICIIoddlinesphase" | "-VICIIoddlinesoffset" | "-VICIIcrtdelaylinetype" | "-VICIImodel" | "-autostartprgmode" | "-autostart-drop-mode" | "-kernalrev" | "-plus60kbase" | "-plus256kbase" | "-romsetarchiveselect" => {
+                "-speed" => {
+                    if !need_arg(args, i) { std.sys.Stdio.eprintln("Error parsing command-line options, bailing out. For help use '-help'\n"); return 1 }
+                    i = i + 1
+                    if parse_u64_opt(args[i]) is .Some(v) {
+                        let clamped = if v < 10 { 10 } else if v > 2000 { 2000 } else { v }
+                        res.speed = clamped.to_i64()
+                    }
+                }
+                "-soundvolume" => {
+                    if !need_arg(args, i) { std.sys.Stdio.eprintln("Error parsing command-line options, bailing out. For help use '-help'\n"); return 1 }
+                    i = i + 1
+                    if parse_u64_opt(args[i]) is .Some(v) {
+                        res.sound_volume = if v > 100 { 100 } else { v }
+                    }
+                }
+                "-windowwidth" => {
+                    if !need_arg(args, i) { return 1 }
+                    i = i + 1
+                    if parse_u64_opt(args[i]) is .Some(v) && v >= 320 && v <= 7680 { res.window_width = v }
+                }
+                "-windowheight" => {
+                    if !need_arg(args, i) { return 1 }
+                    i = i + 1
+                    if parse_u64_opt(args[i]) is .Some(v) && v >= 240 && v <= 4320 { res.window_height = v }
+                }
+                "-seed" | "-soundrate" | "-soundbufsize" | "-soundfragsize" | "-soundoutput" | "-soundwarpmode" | "-keymap" | "-keyboardmapping" | "-keyboardtype" | "-sdlbitdepth" | "-windowxpos" | "-windowypos" | "-loglimit" | "-chdir" | "-directory" | "-kernalrev" | "-ciamodel" | "-cia1model" | "-cia2model" | "-burstmod" | "-iecreset" | "-VICIIborders" | "-VICIImodel" | "-sidenginemodel" | "-sidengine" | "-residsamp" | "-residpass" | "-residgain" | "-residfilterbias" | "-resid6581filtercurve" | "-resid6581filterrange" | "-resid8580filtercurve" | "-residcombinedwaveformstrength" | "-sidextra" | "-sid2address" | "-sid2model" | "-sid3address" | "-sid3model" | "-jamaction" | "-autostartprgmode" | "-autostart-drop-mode" => {
                     if !need_arg(args, i) { std.sys.Stdio.eprintln("Error parsing command-line options, bailing out. For help use '-help'\n"); return 1 }
                     i = i + 1
                 }
                 "-model" => {
                     if !need_arg(args, i) { return 1 }
                     i = i + 1
-                    if model_from_name(args[i]) is .Some(m) { model = m }
+                    if model_from_name(args[i]) is .Some(m) { res.video_standard = m.standard }
                 }
                 "-sidmodel" => {
                     if !need_arg(args, i) { return 1 }
                     i = i + 1
-                    sid_8580 = args[i] == "8580" || args[i] == "8580D"
+                    res.sid_model = if args[i] == "8580" || args[i] == "8580D" { 1 } else { 0 }
                 }
                 "-autostart" => {
                     if !need_arg(args, i) { return 1 }
@@ -373,15 +412,9 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                     i = i + 1
                     cart_path = args[i]
                 }
-                "+cart" => {
-                    cart_path = ""
-                }
-                "-cartreset" => {
-                    cart_reset = true
-                }
-                "+cartreset" => {
-                    cart_reset = false
-                }
+                "+cart" => { cart_path = "" }
+                "-cartreset" => { res.cartridge_reset = true }
+                "+cartreset" => { res.cartridge_reset = false }
                 "-1" => {
                     if !need_arg(args, i) { return 1 }
                     i = i + 1
@@ -392,10 +425,10 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                     i = i + 1
                     drive_path = args[i]
                 }
-                "-kernal" => { if !need_arg(args, i) { return 1 }; i = i + 1; kernal_path = args[i] }
-                "-basic" => { if !need_arg(args, i) { return 1 }; i = i + 1; basic_path = args[i] }
-                "-chargen" => { if !need_arg(args, i) { return 1 }; i = i + 1; chargen_path = args[i] }
-                "-config" | "-addconfig" | "-logfile" | "-moncommands" | "-monlogname" | "-exitscreenshot" | "-romsetfile" | "-romsetarchive" | "-symkeymap" | "-poskeymap" | "-sounddev" | "-soundarg" | "-soundrecdev" | "-soundrecarg" | "-directory" | "-chdir" | "-VICIIpalette" | "-menukey" | "-menukeyup" | "-menukeydown" | "-menukeyleft" | "-menukeyright" | "-menukeypageup" | "-menukeypagedown" | "-menukeyhome" | "-menukeyend" | "-menukeyselect" | "-menukeycancel" | "-menukeyexit" | "-menukeymap" | "-sdl2backend" | "-plus60kimage" | "-plus256kimage" | "-256kimage" => {
+                "-kernal" => { if !need_arg(args, i) { return 1 }; i = i + 1; res.kernal_name = args[i].clone() }
+                "-basic" => { if !need_arg(args, i) { return 1 }; i = i + 1; res.basic_name = args[i].clone() }
+                "-chargen" => { if !need_arg(args, i) { return 1 }; i = i + 1; res.chargen_name = args[i].clone() }
+                "-config" | "-addconfig" | "-logfile" | "-moncommands" | "-monlogname" | "-exitscreenshot" | "-romsetfile" | "-romsetarchive" | "-symkeymap" | "-poskeymap" | "-sounddev" | "-soundarg" | "-soundrecdev" | "-soundrecarg" => {
                     if !need_arg(args, i) { return 1 }
                     i = i + 1
                 }
@@ -407,7 +440,9 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 "-joyport" => {
                     if !need_arg(args, i) { return 1 }
                     i = i + 1
-                    if args[i] == "1" { joyport = 1 } else if args[i] == "2" { joyport = 2 } else {
+                    if args[i] == "1" { res.joy_device1 = 2; res.joy_device2 = 0 }
+                    else if args[i] == "2" { res.joy_device1 = 0; res.joy_device2 = 2 }
+                    else {
                         std.sys.Stdio.eprintln("-joyport expects 1 or 2.\n")
                         return 1
                     }
@@ -419,10 +454,6 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 }
                 "--" => ()
                 _ => {
-                    if arg.starts_with("-") || arg.starts_with("+") {
-                        std.sys.Stdio.eprintln("Unknown option '${arg}'.\nError parsing command-line options, bailing out. For help use '-help'\n")
-                        return 255
-                    }
                     std.sys.Stdio.eprintln("Unknown option '${arg}'.\nError parsing command-line options, bailing out. For help use '-help'\n")
                     return 255
                 }
@@ -436,91 +467,38 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             std.sys.Fs.write(out_path, prg)?
             return 0
         }
-                let basic = load_if_exists(basic_path)?
-        let kernal = load_if_exists(kernal_path)?
-        let chargen = load_if_exists(chargen_path)?
-        let model_name = model.name.clone()
-        let vic_model = model.vic_model.clone()
-        let m = Machine.new(model, basic, kernal, chargen, sid_8580)
-        m.joy_active_port = joyport
         if dump_path != "" {
-            let dump = "MachineVideoStandard ${model_name}\nSidModel ${if sid_8580 { "8580" } else { "6581" }}\nVICModel ${vic_model}\n"
-            std.sys.write_text(dump_path, dump)?
+            Resources.save_file(res, dump_path)?
             return 0
         }
+        let basic = load_if_exists(res.basic_name)?
+        let kernal = load_if_exists(res.kernal_name)?
+        let chargen = load_if_exists(res.chargen_name)?
+        let m = Machine.new(model_for(res.video_standard), basic, kernal, chargen, res.sid_model != 0)
+        m.joy_active_port = Resources.joy_active_port(res)
+        m.keyset_enabled = res.keyset_enable
+        m.warp = res.warp_mode
         if tape_path != "" {
             Machine.attach_tape(mut m, load_if_exists(tape_path)?)
         }
-        let need_drive = drive_path != ""
-            || autostart_path.ends_with(".d64") || autostart_path.ends_with(".D64")
-            || is_zip_name(autostart_path) || is_zip_name(autoload_path) || is_zip_name(drive_path)
-        if need_drive {
-            let drom = load_if_exists("res/rom/dos1541.bin")?
-            if drom.len() < 16384 {
-                drom = load_if_exists("../original/data/DRIVES/dos1541-325302-01+901229-05.bin")?
-            }
-            if drom.len() >= 16384 {
-                Machine.enable_drive1541(mut m, drom)
-            }
-        }
         if drive_path != "" {
-            let img = try { load_image(drive_path, false)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
-            Machine.attach_drive(mut m, img.data, img.name)
-            if img.flip_names.len() > 1 { Machine.set_fliplist(mut m, move img.flip_names, move img.flip_data) }
+            let _ = try { attach_media_file(mut m, drive_path, .DiskAttach, res.dos1541_name, res.cartridge_reset)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
         }
         if cart_path != "" {
-            let cimg = try { load_image(cart_path, true)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
-            let data = cimg.data
-            if data.len() > 0 {
-                if cart_reset { Machine.attach_crt(mut m, data)? }
-                else { Machine.attach_crt_no_reset(mut m, data)? }
-            }
+            let _ = try { attach_media_file(mut m, cart_path, .CartAttach, res.dos1541_name, res.cartridge_reset)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
         }
         if autostart_path != "" {
-            let img = try { load_image(autostart_path, false)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
-            let data = img.data
-            let iname = std.text.lower(img.name)
-            if img.flip_names.len() > 1 { Machine.set_fliplist(mut m, move img.flip_names, move img.flip_data) }
-            if data.len() > 0 {
-                if detect_kind(img.name) == .Crt {
-                    Machine.attach_crt(mut m, data)?
-                } else if iname.ends_with(".d64") {
-                    Machine.autostart_d64(mut m, data, img.name.clone())
-                } else if iname.ends_with(".t64") {
-                    Machine.autostart_t64(mut m, data)?
-                } else if iname.ends_with(".p00") {
-                    let prg = try { p00_payload(data)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 } }
-                    Machine.autostart(mut m, prg)?
-                } else {
-                    Machine.autostart(mut m, data)?
-                }
-            }
+            let _ = try { attach_media_file(mut m, autostart_path, .SmartAutostart, res.dos1541_name, res.cartridge_reset)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
         } else if autoload_path != "" {
-            let img = try { load_image(autoload_path, false)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
-            let data = img.data
-            let iname = std.text.lower(img.name)
-            if img.flip_names.len() > 1 { Machine.set_fliplist(mut m, move img.flip_names, move img.flip_data) }
-            if data.len() > 0 {
-                if iname.ends_with(".d64") { Machine.autostart_d64(mut m, data, img.name.clone()) }
-                else if iname.ends_with(".t64") { Machine.autostart_t64(mut m, data)? }
-                else if detect_kind(img.name) == .Crt { Machine.attach_crt(mut m, data)? }
-                else { Machine.load_prg(mut m, data)? }
-            }
+            let _ = try { attach_media_file(mut m, autoload_path, .SmartAttach, res.dos1541_name, res.cartridge_reset)? } catch { ZipError { message } => { std.sys.Stdio.eprintln(message); return 1 }, _ => ? }
         }
         if console {
             std.sys.Stdio.write_out("*** VICE Version 3.11 ***\n\nThis is the condensed log, for the full log use --verbose or --debug.\n\n")?
             if limit == 0 { limit = 19656 }
-            // Stream SID samples live: pw-cat reads raw PCM16 from a
-            // FIFO while the machine runs (Process.run has null stdin,
-            // so a pipe can't be fed from Blood; a FIFO can).
             let cmd: std.sys.Command = std.sys.command("/bin/sh")
             std.sys.arg(mut cmd, "-c")
             std.sys.arg(mut cmd, "rm -f sid.fifo; mkfifo sid.fifo; nohup pw-cat --rate 48000 --channels 1 --format s16 --raw -p sid.fifo >/dev/null 2>&1 &")
             let _ = std.sys.Process.run_status(cmd)?
-            // O_RDWR (doesn't block on a FIFO) + non-blocking, so a
-            // missing or stuck pw-cat can never freeze the console run.
-            // pw-cat reads this FIFO as raw s16le PCM, so write only raw
-            // samples here — a WAV header would be played as audio.
             let fifo = std.sys.Fs.open("sid.fifo", std.sys.OpenHow.ReadWrite)?
             defer std.sys.close_quiet(move fifo)
             try { std.sys.Net.set_nonblocking(fifo, true)? } catch { std.sys.IoError { .. } => () }
@@ -544,7 +522,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             }
             0
         } else {
-            gui_main(move m)?
+            gui_main(move m, res, config_path)?
         }
     }
     }

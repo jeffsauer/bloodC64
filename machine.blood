@@ -70,6 +70,9 @@ pub struct Machine {
     pub d64_ready_row: u64
     pub d64_load_cycle: u64
     pub cart: Cart
+    pub paused: bool = false
+    pub step_frames: u64 = 0
+    pub keyset_enabled: bool = true
 }
 
 pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>, move chargen: Vec<u8>, sid_8580: bool) -> Machine {
@@ -935,6 +938,11 @@ pub fn Machine.rebuild_keys(mut m: Machine) {
 
 // Keypad joystick drives the active port; the other port is idle.
 pub fn Machine.apply_joy_keys(mut m: Machine) {
+    if !m.keyset_enabled {
+        m.joy1 = 0x1f
+        m.joy_port1 = 0x1f
+        return
+    }
     let lines = (m.joy_keys ^ 0x1f) & 0x1f
     if m.joy_active_port == 1 {
         m.joy_port1 = lines
@@ -961,4 +969,101 @@ pub fn Machine.release_all_keys(mut m: Machine) {
     m.joy_keys = 0
     Machine.set_restore(mut m, false)
     Machine.apply_joy_keys(mut m)
+}
+
+// Soft CPU reset (VICE MACHINE_RESET_MODE_RESET_CPU): resets CPU, VIC, SID,
+// CIAs, cartridge, and 1541 without wiping 64K RAM.
+pub fn Machine.reset_soft(mut m: Machine) {
+    m.irq_line = false
+    m.nmi_line = false
+    m.nmi_pending = false
+    Machine.release_all_keys(mut m)
+    m.tape_pos = 0
+    m.tape_state = .Stopped
+    m.sid_samples.clear()
+    Cia.reset(mut m.cia1)
+    Cia.reset(mut m.cia2)
+    let power_freq: u64 = match m.model.standard {
+        .Pal => 50
+        .PalN => 50
+        .Ntsc => 60
+        .NtscOld => 60
+    }
+    Cia.set_timing(mut m.cia1, m.model.cpu_freq, power_freq)
+    Cia.set_timing(mut m.cia2, m.model.cpu_freq, power_freq)
+    Sid.reset(mut m.sid)
+    Vic.reset(mut m.vic)
+    m.ram[1] = 0x37
+    Cart.reset(mut m.cart)
+    let cpu = m.cpu
+    Cpu.reset(mut cpu, mut m)
+    m.cpu = cpu
+    Drive1541.reset(mut m.drive1541, m.cycles)
+    if m.drive1541.enabled {
+        Drive1541.iec_from_cia2(mut m.drive1541, m.cia2)
+    }
+}
+
+// Power cycle (VICE MACHINE_RESET_MODE_POWER_CYCLE): clears RAM and resets all chips.
+pub fn Machine.power_cycle(mut m: Machine) {
+    Machine.reset(mut m)
+}
+
+// Reset drive #8 CPU and VIAs without resetting the C64.
+pub fn Machine.reset_drive8(mut m: Machine) {
+    Drive1541.reset(mut m.drive1541, m.cycles)
+    if m.drive1541.enabled {
+        Drive1541.iec_from_cia2(mut m.drive1541, m.cia2)
+    }
+}
+
+// Detach the current disk image from drive #8.
+pub fn Machine.detach_drive(mut m: Machine) {
+    m.drive.clear()
+    m.drive_name = ""
+    m.drive1541.disk = GcrDisk.empty()
+    m.drive1541.head_pos = 0
+    m.drive1541.rot_accum = 0
+    m.drive1541.sync_found = false
+}
+
+// Add the currently attached drive #8 image to the fliplist (if non-empty and not already listed).
+pub fn Machine.fliplist_add_current(mut m: Machine) -> bool {
+    if m.drive.len() == 0 || m.drive_name.len() == 0 { return false }
+    for existing in m.flip_names {
+        if existing == m.drive_name { return false }
+    }
+    m.flip_names.push(m.drive_name.clone())
+    m.flip_data.push(m.drive.clone())
+    m.flip_index = m.flip_names.len() - 1
+    true
+}
+
+// Remove the current entry from the unit #8 fliplist.
+pub fn Machine.fliplist_remove_current(mut m: Machine) -> bool {
+    let n = m.flip_names.len()
+    if n == 0 { return false }
+    let idx = if m.flip_index < n { m.flip_index } else { n - 1 }
+    let new_names = Vec.new<str>()
+    let new_data = Vec.new<Vec<u8>>()
+    for i in 0..n {
+        if i != idx {
+            new_names.push(m.flip_names[i].clone())
+            new_data.push(m.flip_data[i].clone())
+        }
+    }
+    m.flip_names = new_names
+    m.flip_data = new_data
+    if m.flip_names.len() == 0 {
+        m.flip_index = 0
+    } else if m.flip_index >= m.flip_names.len() {
+        m.flip_index = m.flip_names.len() - 1
+    }
+    true
+}
+
+pub fn Machine.fliplist_clear(mut m: Machine) {
+    m.flip_names.clear()
+    m.flip_data.clear()
+    m.flip_index = 0
 }
