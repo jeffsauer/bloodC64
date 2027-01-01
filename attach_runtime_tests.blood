@@ -1,0 +1,87 @@
+namespace bloodC64
+
+priv fn boot_frames(mut m: Machine, frames: u64) fails { std.NotFound, std.Malformed } {
+    for _ in 0..frames { Machine.run_frame(mut m)? }
+}
+
+priv fn screen_has(mut m: Machine, needle: str) -> bool {
+    screen_text(mut m).contains(needle)
+}
+
+priv fn fresh_machine() -> Machine needs { std.sys.Fs } fails { std.sys.IoError } {
+    let basic = std.sys.Fs.read("res/rom/basic.bin")?
+    let kernal = std.sys.Fs.read("res/rom/kernal.bin")?
+    let chargen = std.sys.Fs.read("res/rom/chargen.bin")?
+    let m = Machine.new(model_for(.Pal), basic, kernal, chargen, true)
+    enable_drive8_at_power_on(mut m, "res/rom/dos1541.bin")?
+    m
+}
+
+test "drive 8 is enabled at power-on like VICE true drive emulation" {
+    provide { std.sys.Host } {
+        let m = fresh_machine()?
+        assert m.drive1541.enabled
+        boot_frames(mut m, 200)?
+        // With the drive on the bus the KERNAL leaves ATN released (CIA2 PA $57/$97).
+        assert (m.cia2.port_a & 0x08) == 0
+    }
+}
+
+test "runtime smart autostart of DOH zip loads and runs" {
+    provide { std.sys.Host } {
+        let m = fresh_machine()?
+        boot_frames(mut m, 200)?
+        let msg = attach_media_file(mut m, "/home/jsauer/Data/Development/Blood/C64Games/Arkanoid-Revenge-of-DOH_C64_EN.zip", .SmartAutostart, "res/rom/dos1541.bin", true)?
+        assert msg.starts_with("Autostarted disk #8")
+        assert m.cycles == 0
+        boot_frames(mut m, 1500)?
+        assert screen_has(mut m, "LOADING")
+    }
+}
+
+test "runtime smart autostart of TETRIS1.D64 and Lemmings zip" {
+    provide { std.sys.Host } {
+        let m = fresh_machine()?
+        boot_frames(mut m, 200)?
+        let _ = attach_media_file(mut m, "/home/jsauer/Data/Development/Blood/C64Games/TETRIS1.D64", .SmartAutostart, "res/rom/dos1541.bin", true)?
+        boot_frames(mut m, 1500)?
+        assert screen_has(mut m, "LOADING")
+        // Second image while the first is attached: power cycle and load it.
+        let _ = attach_media_file(mut m, "/home/jsauer/Data/Development/Blood/C64Games/Lemmings_C64_EN.zip", .SmartAutostart, "res/rom/dos1541.bin", true)?
+        assert m.cycles == 0
+        assert m.drive_name.contains("EMMING") || m.drive_name.contains("emming")
+        boot_frames(mut m, 1500)?
+        std.sys.Stdio.eprintln(screen_text(mut m))
+    }
+}
+
+test "runtime smart autostart of ARKANOI1.T64 and tetris.prg" {
+    provide { std.sys.Host } {
+        let m = fresh_machine()?
+        boot_frames(mut m, 200)?
+        let _ = attach_media_file(mut m, "/home/jsauer/Data/Development/Blood/C64Games/ARKANOI1.T64", .SmartAutostart, "res/rom/dos1541.bin", true)?
+        assert m.cycles == 0
+        boot_frames(mut m, 400)?
+        assert screen_has(mut m, "RUN")
+        let _ = attach_media_file(mut m, "/home/jsauer/Data/Development/Blood/C64Games/tetris.prg", .SmartAutostart, "res/rom/dos1541.bin", true)?
+        assert m.cycles == 0
+        boot_frames(mut m, 400)?
+        assert screen_has(mut m, "RUN")
+        assert !screen_has(mut m, "ARKANOI")
+    }
+}
+
+test "attach disk without autostart then typed LOAD works" {
+    provide { std.sys.Host } {
+        let m = fresh_machine()?
+        boot_frames(mut m, 200)?
+        let msg = attach_media_file(mut m, "/home/jsauer/Data/Development/Blood/C64Games/TETRIS1.D64", .DiskAttach, "res/rom/dos1541.bin", true)?
+        assert msg.starts_with("Attached disk #8")
+        assert m.cycles > 0
+        boot_frames(mut m, 50)?
+        Machine.queue_text(mut m, "LOAD\"*\",8,1\r")
+        m.queue_delay = m.cycles + 1000
+        boot_frames(mut m, 900)?
+        assert screen_has(mut m, "LOADING")
+    }
+}

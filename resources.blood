@@ -264,6 +264,27 @@ pub enum AttachMode {
     CartAttach
 }
 
+// Load the 1541 DOS ROM (DosName1541, falling back to the VICE tree).
+pub fn load_dos1541_rom(dos1541_path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let drom = if std.sys.Fs.exists(dos1541_path)? { std.sys.Fs.read(dos1541_path)? } else { Vec.new<u8>() }
+    if drom.len() < 16384 && std.sys.Fs.exists("../original/data/DRIVES/dos1541-325302-01+901229-05.bin")? {
+        drom = std.sys.Fs.read("../original/data/DRIVES/dos1541-325302-01+901229-05.bin")?
+    }
+    drom
+}
+
+// VICE enables true drive emulation for drive 8 by default, so the 1541 is
+// on the IEC bus from power-on even with no disk inserted. Without it the
+// KERNAL's serial bus init leaves CIA2 PA at $3F (ATN, CLK and DATA all
+// pulled low); a drive enabled later never sees an ATN transition and
+// LOAD hangs at "SEARCHING FOR *".
+pub fn enable_drive8_at_power_on(mut m: Machine, dos1541_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let drom = load_dos1541_rom(dos1541_path)?
+    if drom.len() >= 16384 {
+        Machine.enable_drive1541(mut m, drom)
+    }
+}
+
 // Shared runtime/startup media attach helper (used by both CLI and GUI).
 pub fn attach_media_file(mut m: Machine, path: str, mode: AttachMode, dos1541_path: str, cart_reset: bool) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ZipError, std.Malformed } {
     let is_cart = mode is .CartAttach
@@ -275,10 +296,7 @@ pub fn attach_media_file(mut m: Machine, path: str, mode: AttachMode, dos1541_pa
     let iname = std.text.lower(img.name)
     let needs_drive = mode is .DiskAttach || iname.ends_with(".d64")
     if needs_drive && !m.drive1541.enabled {
-        let drom = if std.sys.Fs.exists(dos1541_path)? { std.sys.Fs.read(dos1541_path)? } else { Vec.new<u8>() }
-        if drom.len() < 16384 && std.sys.Fs.exists("../original/data/DRIVES/dos1541-325302-01+901229-05.bin")? {
-            drom = std.sys.Fs.read("../original/data/DRIVES/dos1541-325302-01+901229-05.bin")?
-        }
+        let drom = load_dos1541_rom(dos1541_path)?
         if drom.len() >= 16384 {
             Machine.enable_drive1541(mut m, drom)
         }
@@ -316,6 +334,14 @@ pub fn attach_media_file(mut m: Machine, path: str, mode: AttachMode, dos1541_pa
             }
         }
         .SmartAutostart => {
+            // VICE autostart.c reboot_for_autostart: a runtime autostart
+            // power-cycles the machine, then waits for READY before typing
+            // LOAD/RUN. At startup the machine is already freshly powered.
+            if m.cycles > 0 && detect_kind(img.name) != .Crt {
+                Machine.power_cycle(mut m)
+                m.pending_prg.clear()
+                m.d64_autostart_stage = 0
+            }
             if detect_kind(img.name) == .Crt {
                 if cart_reset { Machine.attach_crt(mut m, data)? } else { Machine.attach_crt_no_reset(mut m, data)? }
                 "Autostarted cartridge: ${img.name}"
