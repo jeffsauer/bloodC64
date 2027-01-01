@@ -1,5 +1,40 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-01: file chooser, test suite green with no flags)
+
+`blood check` ok, **147/147 tests**, full suite green with no special
+flags (~57 s wall). Pushed as `a767243`, `14d1690`, `943878f`, `934031c`,
+`2496a27`. GUI phases 3-4 from the section below are done.
+
+- **File chooser** (`a767243`, `14d1690`, `934031c`): Blood-native
+  in-window chooser — directory listing, filters, D64/PRG image previews,
+  ROM lookup; keyboard focus for the path/filename fields, typeahead,
+  Enter applies the typed path. Wired into the attach and settings
+  dialogs (in-window, VICE-style).
+- **Startup** (`943878f`): ROMs are located next to the executable
+  (the old cwd-relative lookup broke when starting elsewhere); stale
+  audio FIFOs from killed runs are removed at startup.
+- **Test timeouts** (`2496a27`): `opcode_timing` built a fresh `Machine`
+  per opcode — 256 x ~271 ms, dominated by the reSIDfp FMC calibration
+  tables in `Sid.new` — ~70 s, over the 30 s default. It now builds one
+  machine and per opcode restores the post-reset CPU (`init_cpu`), then
+  injects bytes into RAM: same timing semantics, ~2 s. Restoring the
+  full CPU (not `Machine.reset`) matters because `Cpu.reset` leaves
+  N/V/Z/C dirty and the 8 branch opcodes time differently on dirty flags.
+- The five real-game boot tests take 19-55 s under full-suite parallel
+  load and hit or hover over the 30 s case timeout (DOH flipped
+  pass/fail between runs), so they get `@timeout(ms: 120000)`: DOH zip,
+  TETRIS1+Lemmings, ARKANOI1+tetris.prg, typed LOAD, zip autostart
+  integration. Pure-logic tests keep the 30 s default.
+- Measured (temporary benchmarks, deleted): `Cpu.step` ~80 ns (~25 M
+  cyc/s, ~25x real C64); `Machine.new` ~271 ms of which `Sid.new`
+  ~249 ms (FMC calibration, millions of `OpAmp.solve` calls); SINC
+  resampler ~2.3 ms. The timeouts were a test-budget problem, not an
+  emulator-speed deficit.
+- Open: cache/share the FMC calibration tables (constants per chip
+  model, not per instance) so `Sid.new` drops to sub-millisecond — also
+  removes a ~250 ms hitch on every GUI attach/reset/power-cycle.
+
 ## Current status (2027-01-01: VICE-style GUI, phases 0-2)
 
 `blood check` ok, **143/143 tests**. Pushed as `602fb47`, `2a1e720`,
