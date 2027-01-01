@@ -445,6 +445,8 @@ pub struct FileChooser {
     pub typeahead: str = ""
     pub last_click: i64 = -1
     pub last_click_ns: u64 = 0
+    pub pv_last_click: i64 = -1
+    pub pv_last_click_ns: u64 = 0
     pub path_focused: bool = false
     pub save_focused: bool = false
 }
@@ -458,12 +460,14 @@ pub fn FileChooser.refresh(mut c: FileChooser) needs { std.sys.Fs } {
     c.path_text = c.dir.clone()
     c.preview = Preview { lines: Vec.new(), names: Vec.new(), kind: "" }
     c.psel = -1
+    c.pv_last_click = -1
     c.error = ""
     FileChooser.preview_selected(mut c)
 }
 
 pub fn FileChooser.preview_selected(mut c: FileChooser) needs { std.sys.Fs } {
     c.psel = -1
+    c.pv_last_click = -1
     if c.sel < 0 || c.sel.to_u64() >= c.items.len() {
         c.preview = Preview { lines: Vec.new(), names: Vec.new(), kind: "" }
         return
@@ -585,6 +589,22 @@ pub fn FileChooser.apply_path(mut c: FileChooser) -> str needs { std.sys.Fs, std
     }
     c.error = "No such file: ${abs}"
     ""
+}
+
+// Resolve the path a chooser submit acts on: the selected file, else a typed
+// path, else (save dialogs) the filename field joined onto the current dir.
+pub fn fc_submit_path(mut c: FileChooser) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = FileChooser.selected_file(c)
+    if path.len() == 0 && c.path_text != c.dir {
+        path = FileChooser.apply_path(mut c)
+    }
+    if c.purpose is .SaveSettings {
+        let nm = std.text.trim(c.save_name)
+        if nm.len() > 0 {
+            path = if nm.starts_with("/") { nm.clone() } else { fc_join(c.dir, nm) }
+        }
+    }
+    path
 }
 
 pub fn fc_find_games_dir(exe_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {

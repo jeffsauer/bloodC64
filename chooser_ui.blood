@@ -143,6 +143,8 @@ pub fn gui_draw_chooser(c: GuiChrome, mut v: ui.View<GuiMsg>) {
                     let hid = if fc.show_hidden { "[x] Show hidden files" } else { "[ ] Show hidden files" }
                     v.button_styled("fc_hidden", hid, btn_st, .ChooserHiddenToggle)
                     if fc.purpose is .Smart || fc.purpose is .Disk8 {
+                        // VICE 3.11 has this checkbox; greyed until image write-back
+                        // exists, so there is nothing to gate yet.
                         v.button_styled("fc_ro", "[ ] Attach read-only", btn_off, .ChooserNoop)
                     }
                 }

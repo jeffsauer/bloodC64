@@ -1,5 +1,40 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-01: file dialogs verified in the omabox GUI, 149/149)
+
+`blood check` ok, **149/149 tests**, full suite green with no special
+flags. All five chooser dialogs verified end-to-end in the omabox box
+`bloodC64` (1:1 window shots, pixel-localized clicks):
+
+- **Smart attach** (Alt+A): breadcrumbs, Places, path field + Go, file
+  list, T64 preview, zip preview with nested contents, filters. Enter on
+  a zip attached and autostarted (Arkanoid crack intro played).
+- **Disk8** (Alt+8): the "Disk images" filter narrows to D64s; the D64
+  directory preview (programs, BLOCKS FREE) is correct.
+- **Cart** (Alt+C): renders with its CRT/Raw/All filters.
+- **Save settings to...**: Home navigation, filename-field typing, Save
+  wrote a real `[C64SC]` resource file into the box home with the status-
+  bar notice; **Load settings from...** round-tripped it back
+  ("Loaded settings from ...").
+- **Double-click on a preview entry** now attaches the image with the
+  clicked program preloaded: double-clicking the ARKANOI1_T64 preview
+  loaded and autostarted the game (crack intro raster bars, then the
+  Arkanoid title). Single click still only selects (`psel`).
+
+Code changes this round:
+
+- `fc_submit_path` in `filechooser.blood`: submit-path resolution
+  (selected file, else typed path, else save-name joined onto the dir)
+  moved out of `gui.blood` so it is testable headless; two new tests
+  cover `apply_path` (dir -> go, file -> select, missing -> error) and
+  the save-name resolution / preview-reset behavior.
+- `FileChooser.pv_last_click` / `pv_last_click_ns` plus the double-click
+  branch in `.ChooserPreviewClick` (same 500 ms rule as the file list);
+  reset on refresh and preview changes.
+- "[ ] Attach read-only" stays greyed (`.ChooserNoop`): VICE 3.11 has the
+  checkbox, but bloodC64 never writes back to images yet, so there is
+  nothing to gate; comment added at the widget.
+
 ## Current status (2027-01-01: file chooser, test suite green with no flags)
 
 `blood check` ok, **147/147 tests**, full suite green with no special

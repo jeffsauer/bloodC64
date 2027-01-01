@@ -80,6 +80,47 @@ test "chooser: navigation, type-ahead and keyboard selection" {
     }
 }
 
+test "chooser: apply_path navigates directories and selects files" {
+    provide { std.sys.Host } {
+        let d = "/tmp/opencode/fc_list"
+        if !fc_is_dir(d) { return }
+        let c = FileChooser.open(.Smart, d, "", "")
+        c.path_text = "${d}/zeta"
+        assert FileChooser.apply_path(mut c) == ""
+        assert c.dir == "${d}/zeta"
+        c.path_text = "${d}/b.d64"
+        assert FileChooser.apply_path(mut c) == "${d}/b.d64"
+        assert c.dir == d
+        assert c.items[c.sel.to_u64()].name == "b.d64"
+        c.path_text = "${d}/nope.d64"
+        assert FileChooser.apply_path(mut c) == ""
+        assert c.error.starts_with("No such file")
+    }
+}
+
+test "chooser: submit path resolution for save dialogs" {
+    provide { std.sys.Host } {
+        let d = "/tmp/opencode/fc_list"
+        if !fc_is_dir(d) { return }
+        let c = FileChooser.open(.SaveSettings, d, "", "")
+        assert c.save_name == "vicerc"
+        assert fc_submit_path(mut c) == "${d}/vicerc"
+        let c2 = FileChooser.open(.Smart, d, "", "")
+        c2.path_text = "${d}/b.d64"
+        assert fc_submit_path(mut c2) == "${d}/b.d64"
+        let c3 = FileChooser.open(.SaveSettings, d, "", "")
+        c3.save_name = "   "
+        assert fc_submit_path(mut c3) == ""
+        c.save_name = "/abs/rc"
+        assert fc_submit_path(mut c) == "/abs/rc"
+        // preview double-click state resets when the selection moves
+        let c4 = FileChooser.open(.Smart, d, "", "")
+        c4.pv_last_click = 5
+        FileChooser.move_sel(mut c4, 1)
+        assert c4.pv_last_click == -1
+    }
+}
+
 test "rom lookup finds res/rom next to the executable" {
     provide { std.sys.Host } {
         let exe = fc_exe_dir()

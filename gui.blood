@@ -685,7 +685,19 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
             chooser_handled = true
         }
         .ChooserPreviewClick { entry } => {
-            if s.chrome.dialog is .Chooser { s.chrome.chooser.psel = entry }
+            if s.chrome.dialog is .Chooser {
+                // Same double-click rule as the file list: second click within
+                // 500 ms attaches the file with the clicked program preloaded.
+                let dbl = s.chrome.chooser.pv_last_click == entry && now_ns - s.chrome.chooser.pv_last_click_ns < 500000000
+                s.chrome.chooser.psel = entry
+                s.chrome.chooser.pv_last_click = entry
+                s.chrome.chooser.pv_last_click_ns = now_ns
+                if dbl {
+                    s.chrome.chooser.pv_last_click = -1
+                    let auto = s.chrome.chooser.purpose is .Smart
+                    ui.Cmds.send(mut cmds, .ChooserSubmit { autostart: auto })
+                }
+            }
             chooser_handled = true
         }
         .ChooserUp => {
@@ -786,16 +798,8 @@ priv fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) ->
         .ChooserNoop => { chooser_handled = true }
         .ChooserSubmit { autostart } => {
             if s.chrome.dialog is .Chooser {
-                let fc = s.chrome.chooser.clone()
-                let purpose = fc.purpose
-                let path = FileChooser.selected_file(fc)
-                if path.len() == 0 && fc.path_text != fc.dir {
-                    path = FileChooser.apply_path(mut s.chrome.chooser)
-                }
-                if purpose is .SaveSettings {
-                    let nm = std.text.trim(fc.save_name)
-                    if nm.len() > 0 { path = if nm.starts_with("/") { nm.clone() } else { fc_join(fc.dir, nm) } }
-                }
+                let purpose = s.chrome.chooser.purpose
+                let path = fc_submit_path(mut s.chrome.chooser)
                 if path.len() == 0 {
                     s.chrome.chooser.error = "No file selected"
                 } else {
