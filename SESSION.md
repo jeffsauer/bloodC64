@@ -1,5 +1,27 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2026-12-31, night: zip autostart, fliplist)
+
+`blood check` ok, **121/121 tests** (replay hashes unchanged). Pushed as
+`220e983`.
+
+- **Zip** (`zip.blood`): Blood-native reader, EOCD search (with comment),
+  central directory, local headers, stored + deflate, CRC-32, data
+  descriptor; clean errors for encryption, other methods, ZIP64.
+  Hand-written RFC 1951 inflate (stored, fixed, dynamic). In memory, no
+  temp files.
+- `-autostart`, `-autoload`, `-8`, `-cartcrt` accept `.zip`: first
+  `.d64/.t64/.prg/.crt/.p00` in central directory order (case-insensitive,
+  docs skipped); prints `zip: <path>: using '<name>'`.
+- **Fliplist**: several `.d64` in a zip, sorted by name; Alt+N next,
+  Shift+Alt+N previous (VICE keys); prints the attached disk.
+- Tests: `zip_tests.blood` + `testdata/zip/` (10 tests).
+- Checked in omabox: Arkanoid (T64 zip) and Tetris (D64 zip) reach titles;
+  Arkanoid DOH zip verified only to the crack intro.
+- Known issue: Lemmings goes black after the trainer prompts, also from
+  the plain `LEMMING0.D64` (x64sc reaches the menu from disk 0), so it is
+  an emulation bug, not zip. Next to investigate.
+
 ## Current status (2026-12-31, night: CIA ICR read fix, Arkanoid)
 
 `blood check` ok, **111/111 tests** (replay hashes unchanged). Pushed as
