@@ -246,6 +246,43 @@ test "c128: unit color RAM window" {
     }
 }
 
+// C64-mode entry/exit (VICE mmu_switch_to_c64mode -> mem_update_config):
+// mmu[5] bit 6 latches C64 mode (CPU RAM bank fixed at entry), $D5 turns
+// into open bus in C64 mode, and a soft reset returns to C128 mode.
+test "c128: unit C64 mode entry" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // C128-mode defaults: pport all inputs, pull-ups high — the
+        // DIN/ASCII chargen select (bit 2) reads up, so the chargen
+        // window is fully open.
+        assert !m.c64_mode
+        assert m.chargen_ptr == 0x1000
+        assert m.chargen_mask == 0xffff && m.chargen_value == 0xffff
+        // MCR bit 6 set -> C64 mode.
+        Machine.write(mut m, 0xd505, 0x40)
+        assert m.c64_mode
+        assert m.c64_mode_bank == 0 // mmu[0] = 0 at entry
+        assert m.chargen_ptr == 0
+        assert m.chargen_mask == 0x7000 && m.chargen_value == 0x1000
+        assert m.color_cpu_off == 0 && m.color_vic_off == 0
+        // $D5 is open bus in C64 mode: writes ignored, reads phi1.
+        Machine.write(mut m, 0xd505, 0x00)
+        assert m.mmu[5].to_u64() == 0x40
+        assert m.c64_mode
+        assert Machine.read(mut m, 0xd505) == m.vic.last_bus
+        // RAM still visible across the C64 map.
+        Machine.write(mut m, 0x4000, 0x77)
+        assert Machine.read(mut m, 0x4000) == 0x77
+        // Soft reset re-runs the MMU/PLA reset -> back to C128 mode.
+        Machine.reset_soft(mut m)
+        assert !m.c64_mode
+        assert m.chargen_ptr == 0x1000
+        assert m.chargen_mask == 0xffff // pport pulled up again
+        std.sys.Stdio.eprintln("unit c64mode ok")
+        assert true
+    }
+}
+
 // VDC stub (VICE vdc-mem.c): status byte, register pointer, reg-31 data
 // read/write with pointer increment, reg-30 fill/copy (vdc_perform_fillcopy).
 test "c128: unit VDC stub" {

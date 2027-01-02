@@ -1,8 +1,8 @@
 # bloodC64 — Session notes (2026-12-31)
 
-## Current status (2027-01-02: C128 phase 1 — MMU/memory map, boots to 80-col BASIC, 191/191)
+## Current status (2027-01-02: C128 phase 1 — MMU/memory map, boots to 80-col BASIC, 192/192)
 
-`blood check` ok, **191/191 tests** green. C128 emulation phase 1: the
+`blood check` ok, **192/192 tests** green. C128 emulation phase 1: the
 same binary now also emulates a C128, selected at startup.
 
 - **Machine selection**: `Machine` key in the `[C64SC]` config file
@@ -42,11 +42,13 @@ same binary now also emulates a C128, selected at startup.
   read high. Required for the C128 KERNAL's CIA2-PRA wait loop at
   $E3AE and matches the open-collector IEC lines on the C64; the 8
   replay baselines were re-recorded (identical across two runs).
-- **Tests**: `c128_tests.blood` grows 11 → 17 — unit tests for bank +
+- **Tests**: `c128_tests.blood` grows 11 → 18 — unit tests for bank +
   ROM banking, the $D5xx window + $FF00-$FF04 quirks, pport, the
-  color-RAM window and the VDC stub, plus a P1 boot smoke (cold start
-  to the $C25E editor wait, stable idle, final MMU file, KERNAL/BASIC
-  vectors, banner placement). Suite 191/191.
+  color-RAM window, the VDC stub, C64-mode entry/exit (MCR bit 6
+  latches, $D5 open bus in C64 mode, soft reset returns to C128 mode)
+  and a P1 boot smoke (cold start to the $C25E editor wait, stable
+  idle, final MMU file, KERNAL/BASIC vectors, banner placement).
+  Suite 192/192.
 - **GUI verified in the omabox box `bloodC64`**: `-machine c128` opens
   the window and runs at 50.1 fps / 100% cpu with the VIC-II rendering
   main RAM (green border + grey display — the banner lives in VDC RAM
