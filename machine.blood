@@ -92,9 +92,10 @@ pub struct Machine {
     pub pport_cap_fall: i32 = 0        // capacitor discharging (1 = timer running)
     pub c128_basic_rom: Vec<u8> = Vec.new()  // 36K: lo BASIC + hi BASIC + editor ($4000-$CFFF)
     pub c128_kernal_rom: Vec<u8> = Vec.new() // 8K: C128 KERNAL ($E000-$FFFF)
-    pub vdc: Vec<u8> = Vec.new()       // 16K stub behind $D600/$D601 (no rendering yet)
-    pub vdc_regs: Vec<u8> = Vec.new()  // 38 VDC registers (stub: no rendering side effects)
+    pub vdc: Vec<u8> = Vec.new()       // 16K VDC RAM behind $D600/$D601
+    pub vdc_regs: Vec<u8> = Vec.new()  // 38 VDC registers (side effects in c128_vdc_store)
     pub vdc_update_reg: i32 = 0        // VDC register pointer ($D600 writes, masked 0x3f)
+    pub vdc_r: Vdc = Vdc.new(model_for(.Pal)) // VDC renderer state + framebuffer (C128 only)
     pub vic_ram_base: i32 = 0          // vic bank base from $D506 bit 6 (C64-mode CPU bank)
     pub vic_vbank: i32 = 0             // VIC-II bank (C64 mode: bits 0-1 of $D506; C128 mode: bit 6)
     pub shared_size: i32 = 1024        // shared RAM size from $D506 bits 0-1
@@ -197,6 +198,8 @@ pub fn Machine.reset(mut m: Machine) {
 pub fn Machine.new_c128(move model: Model, move basic64: Vec<u8>, move kernal64: Vec<u8>, move chargen: Vec<u8>, move basiclo: Vec<u8>, move basichi: Vec<u8>, move c128_kernal_image: Vec<u8>, sid_8580: bool) -> Machine {
     let m = Machine.new(move model, basic64, kernal64, chargen, sid_8580)
     m.is_c128 = true
+    // Renderer state matches the machine's video standard (canvas height).
+    m.vdc_r = Vdc.new(m.model)
     m.ram128 = Vec.filled<u8>(131072, 0)
     m.color128 = Vec.filled<u8>(2048, 0x0e)
     m.mmu = Vec.filled<i32>(12, 0)
@@ -219,20 +222,8 @@ pub fn Machine.c128_reset_state(mut m: Machine) {
     for i in 0..131072 { m.ram128[i] = 0 }
     for i in 0..2048 { m.color128[i] = 0x0e }
     // VDC power-up (VICE vdc_powerup): RAM alternating 0xff/0x00, registers
-    // re-defaulted (vdc_reset). The P1 stub has no renderer; reads and writes
-    // stay self-consistent.
-    for i in 0..16384 {
-        let power_pattern: u8 = if i % 2 == 0 { 0xff } else { 0x00 }
-        m.vdc[i] = power_pattern
-    }
-    m.vdc_update_reg = 0
-    m.vdc_regs = Vec.filled<u8>(38, 0)
-    m.vdc_regs[0] = 126
-    m.vdc_regs[1] = 102
-    m.vdc_regs[4] = 39
-    m.vdc_regs[6] = 25
-    m.vdc_regs[9] = 7
-    m.vdc_regs[22] = 0x78
+    // re-defaulted (vdc_reset). P2: the renderer lives in vdc_r now.
+    Vdc.powerup(mut m)
     Machine.c128_reset_hardware(mut m)
 }
 
@@ -257,6 +248,9 @@ pub fn Machine.c128_reset_hardware(mut m: Machine) {
     Machine.c128_update_page01(mut m)
     Machine.c128_update_shared(mut m, 0)
     Machine.c128_pla_config_changed(mut m)
+    // VICE machine_specific_reset: vdc_reset() on every reset mode (the RAM
+    // power-up pattern lives in c128_reset_state, the power-cycle path).
+    Vdc.reset(mut m)
 }
 
 // Shared RAM limits + VIC RAM base (VICE mem_set_ram_config, called from the
@@ -955,12 +949,10 @@ priv fn c128_cia2_write(mut m: Machine, addr: u16, v: u8) {
     }
 }
 
-// VDC stub (P1: no renderer). Even read = revision 1 | ready | in-border
-// (display stays disabled, status always ready, lightpen idle). Odd read =
-// register value with read-only mask; pointer 31 reads VDC RAM and increments
-// the 16-bit pointer. Even write sets the register pointer (mask 0x3f); odd
-// write stores the register (16/17 are read-only, 31 writes VDC RAM at the
-// pointer). Rendering side effects are skipped.
+// VDC register access ($D600/$D601): even read = status byte, odd read =
+// register value with read-only mask; even write sets the register pointer
+// (mask 0x3f), odd write stores the register and applies VICE's per-register
+// side effects (vdc_store switch). The renderer itself lives in vdc.blood.
 priv fn c128_vdc_regmask(ptr: i32) -> u8 {
     if ptr == 5 { 0xe0 }
     else if ptr == 8 { 0xfc }
@@ -975,6 +967,10 @@ priv fn c128_vdc_regmask(ptr: i32) -> u8 {
     else { 0 }
 }
 
+// VICE vdc_read: $D601 odd-address reads (register pointer select) and
+// $D600 even-address status reads. Register 31 reads VDC RAM and bumps the
+// 16-bit pointer; regs 16/17 reads clear the light-pen flag; the status byte
+// carries revision | ready | light-pen | display-off.
 pub fn Machine.c128_vdc_read(mut m: Machine, addr: u16) -> u8 {
     if (addr & 1) != 0 {
         if m.vdc_update_reg == 31 {
@@ -983,23 +979,120 @@ pub fn Machine.c128_vdc_read(mut m: Machine, addr: u16) -> u8 {
             let nptr = (ptr + 1) & 0xffff
             m.vdc_regs[18] = ((nptr >> 8) & 0xff).to_u8()
             m.vdc_regs[19] = (nptr & 0xff).to_u8()
+            // Reading the data register forces a VDC memory access.
+            c128_vdc_status_busy(mut m)
             v
-        } else if m.vdc_update_reg < 38 {
-            m.vdc_regs[m.vdc_update_reg.to_u64()] | c128_vdc_regmask(m.vdc_update_reg)
         } else {
-            0xff
+            if m.vdc_update_reg == 16 || m.vdc_update_reg == 17 {
+                m.vdc_r.lightpen_triggered = false
+            }
+            if m.vdc_update_reg < 38 {
+                m.vdc_regs[m.vdc_update_reg.to_u64()] | c128_vdc_regmask(m.vdc_update_reg)
+            } else {
+                0xff
+            }
         }
     } else {
-        0xa1
+        let v: u64 = m.vdc_r.revision
+        if m.cycles > m.vdc_r.status_clear_clock {
+            v = v | 0x80
+        }
+        if m.vdc_r.lightpen_triggered {
+            v = v | 0x40
+        }
+        if !m.vdc_r.display_enable {
+            v = v | 0x20
+        }
+        v.to_u8()
     }
 }
 
+// VICE: a register access that makes the VDC read its RAM takes longer while
+// the display is enabled (vdc_status_clear_clock, +43/+4 cycles).
+priv fn c128_vdc_status_busy(mut m: Machine) {
+    if m.vdc_r.display_enable {
+        m.vdc_r.status_clear_clock = m.cycles + 43
+    } else {
+        m.vdc_r.status_clear_clock = m.cycles + 4
+    }
+}
+
+// VICE vdc_store: $D601 writes go through the big per-register side-effect
+// switch below; $D600 writes set the register pointer (masked 0x3f).
 pub fn Machine.c128_vdc_store(mut m: Machine, addr: u16, value: u8) {
     if (addr & 1) != 0 {
         let ptr = m.vdc_update_reg
         if ptr < 38 {
+            let old = m.vdc_regs[ptr.to_u64()].to_u64()
+            let v = value.to_u64()
             m.vdc_regs[ptr.to_u64()] = value
-            if ptr == 30 {
+            if ptr == 0 {
+                // Horizontal total: xchars_total only for 120..127, but any
+                // change defers a geometry update.
+                if old != v {
+                    if v >= 120 && v <= 127 {
+                        m.vdc_r.xchars_total = v + 1
+                        Vdc.calculate_xsync(mut m)
+                    }
+                    m.vdc_r.update_geometry = true
+                }
+            } else if ptr == 1 {
+                if old != v && v >= 8 && v <= 100 && m.vdc_r.screen_text_cols != v {
+                    m.vdc_r.update_geometry = true
+                }
+            } else if ptr == 2 {
+                if old != v { m.vdc_r.update_geometry = true }
+            } else if ptr == 3 {
+                if (old & 0xf0) != (v & 0xf0) { m.vdc_r.update_geometry = true }
+            } else if ptr == 6 {
+                if old != v { m.vdc_r.update_geometry = true }
+            } else if ptr == 8 {
+                // Interlace: only 0b11 interlaces the VDC itself (0b01 is
+                // sync-only interlace — identical fields, renderer-only).
+                m.vdc_r.interlaced = if (v & 3) == 3 { 1 } else { 0 }
+            } else if ptr == 9 {
+                if (v & 0x1f) != (old & 0x1f) {
+                    m.vdc_r.bytes_per_char = if (v & 0x1f) < 16 { 16 } else { 32 }
+                }
+                // FLI quirk (RFO VDC picture): reg 9 leaving 0 on the last
+                // displayed row shifts the attribute base by 3.
+                if (old & 0x1f) == 0 && m.vdc_r.row_counter == (Vdc.reg(m, 6) - 1) {
+                    m.vdc_r.attribute_offset = 3
+                }
+            } else if ptr == 14 || ptr == 15 {
+                m.vdc_r.crsrpos = (Vdc.reg(m, 14) << 8) | Vdc.reg(m, 15)
+            } else if ptr == 16 || ptr == 17 {
+                // Light-pen registers are read-only: restore the old value.
+                m.vdc_regs[ptr.to_u64()] = old.to_u8()
+            } else if ptr == 18 || ptr == 19 {
+                m.vdc_r.update_adr = (Vdc.reg(m, 18) << 8) | Vdc.reg(m, 19)
+                c128_vdc_status_busy(mut m)
+            } else if ptr == 22 {
+                Vdc.calculate_charwidth(mut m)
+            } else if ptr == 24 {
+                if (v & 0x20) != 0 {
+                    m.vdc_r.attribute_blink = m.vdc_r.frame_counter & 16
+                } else {
+                    m.vdc_r.attribute_blink = m.vdc_r.frame_counter & 8
+                }
+            } else if ptr == 25 {
+                if (v & 0x0f) != (old & 0x0f) {
+                    // Horizontal smooth scroll. Rev-1 VDC: the border stays
+                    // put, only the screen shifts (v0xscroll stays 0).
+                    m.vdc_r.v0xscroll = 0
+                    m.vdc_r.xsmooth = v & 0x0f
+                    m.vdc_r.border_width = m.vdc_r.iborder_width + m.vdc_r.v0xscroll
+                }
+                if (v & 0x10) != (old & 0x10) {
+                    m.vdc_r.update_geometry = true
+                }
+                Vdc.calculate_charwidth(mut m)
+            } else if ptr == 27 {
+                m.vdc_r.skip_after_line = v
+                // (rev-0 quirk: nonzero values mean one more; rev 1 has none.)
+            } else if ptr == 28 {
+                m.vdc_r.chargen_adr = (v << 8) & 0xe000
+            } else if ptr == 30 {
                 // Word Count + initiate fill or copy (VICE vdc_perform_fillcopy).
                 // Advances the update-address pointer (regs 18/19) by blklen.
                 let blklen = if m.vdc_regs[30] != 0 { m.vdc_regs[30].to_i32() } else { 256 }
@@ -1014,11 +1107,14 @@ pub fn Machine.c128_vdc_store(mut m: Machine, addr: u16, value: u8) {
                     m.vdc_regs[31] = m.vdc[(((adr2 - 1) & 0x3fff)).to_u64()]
                     m.vdc_regs[32] = ((adr2 >> 8) & 0xff).to_u8()
                     m.vdc_regs[33] = (adr2 & 0xff).to_u8()
+                    // Copies take longer than fills.
+                    m.vdc_r.status_clear_clock = m.cycles + (blklen.to_u64() * 120 / 100)
                 } else {
                     // FILL: write reg 31 to blklen bytes at the update address.
                     for i in 0..blklen {
                         m.vdc[(((adr + i) & 0x3fff)).to_u64()] = m.vdc_regs[31]
                     }
+                    m.vdc_r.status_clear_clock = m.cycles + (blklen.to_u64() * 66 / 100)
                 }
                 adr = (adr + blklen) & 0xffff
                 m.vdc_regs[18] = ((adr >> 8) & 0xff).to_u8()
@@ -1031,6 +1127,7 @@ pub fn Machine.c128_vdc_store(mut m: Machine, addr: u16, value: u8) {
                 let nptr = (adr + 1) & 0xffff
                 m.vdc_regs[18] = ((nptr >> 8) & 0xff).to_u8()
                 m.vdc_regs[19] = (nptr & 0xff).to_u8()
+                c128_vdc_status_busy(mut m)
             }
         }
     } else {
@@ -1540,6 +1637,11 @@ pub fn Machine.tick_one_cycle(mut m: Machine) {
     Cia.clock(mut m.cia2)
     Sid.clock(mut m.sid)
     Vic.tick(mut m, 1)
+    if m.is_c128 {
+        // VDC line alarm accumulator (VICE vdc_set_next_alarm): one draw
+        // line per xsync_increment dot-clock cycles.
+        Vdc.tick(mut m)
+    }
     m.cycles = m.cycles + 1
     let samples = Sid.take_samples(mut m.sid)
     for s in samples { m.sid_samples.push(s) }

@@ -283,12 +283,16 @@ test "c128: unit C64 mode entry" {
     }
 }
 
-// VDC stub (VICE vdc-mem.c): status byte, register pointer, reg-31 data
-// read/write with pointer increment, reg-30 fill/copy (vdc_perform_fillcopy).
+// VDC register access (VICE vdc-mem.c): status byte, register pointer, reg-31
+// data read/write with pointer increment, reg-30 fill/copy
+// (vdc_perform_fillcopy). Status reads only report "ready" once the CPU
+// cycles have passed the access clock, so the test bumps m.cycles like a
+// running machine would.
 test "c128: unit VDC stub" {
     provide { std.sys.Host } {
         let m = c128_fresh()?
         // Even read = status: rev 1 | ready | in border (display off).
+        m.cycles = 100
         assert Machine.read(mut m, 0xd600) == 0xa1
         // Register pointer writes mask to 0x3f.
         Machine.write(mut m, 0xd600, 0x5f)
@@ -302,6 +306,9 @@ test "c128: unit VDC stub" {
         Machine.write(mut m, 0xd601, 0x41) // 'A' at $0400
         assert m.vdc[0x400] == 0x41
         assert (m.vdc_regs[18].to_u64() << 8) | m.vdc_regs[19].to_u64() == 0x401
+        // The reg-31 write pushed the status clock ahead of the CPU cycles:
+        // the ready bit stays off until more cycles pass (VICE's timing hack).
+        assert Machine.read(mut m, 0xd600) == 0x21
         // Reg-31 read returns the byte at the pointer and increments it.
         Machine.write(mut m, 0xd600, 31)
         assert Machine.read(mut m, 0xd601) == 0x00 // $0401: power-up odd = 0
@@ -331,6 +338,220 @@ test "c128: unit VDC stub" {
         assert (m.vdc_regs[18].to_u64() << 8) | m.vdc_regs[19].to_u64() == 0x409
         assert m.vdc_regs[32].to_u64() == 0x04 && m.vdc_regs[33].to_u64() == 0x02
         std.sys.Stdio.eprintln("unit vdc ok")
+        assert true
+    }
+}
+
+// VDC register side effects (VICE vdc_store switch): geometry deferral,
+// charwidth, cursor position, interlace, read-only light-pen regs, chargen
+// address and skip_after_line.
+test "c128: unit VDC register side effects" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // Reset defaults: 80-col-ish geometry, charwidth 8, no interlace.
+        assert m.vdc_r.charwidth == 8
+        assert m.vdc_r.bytes_per_char == 16
+        assert m.vdc_r.interlaced == 0
+        // Reg 0 change defers a geometry update; xchars_total only tracks
+        // 120..127.
+        Machine.write(mut m, 0xd600, 0)
+        Machine.write(mut m, 0xd601, 127)
+        assert m.vdc_r.update_geometry == true
+        assert m.vdc_r.xchars_total == 128
+        // xsync_increment = xchars_total * 8 * cpu_freq / 16MHz * 65536
+        // (truncated; PAL: 128 * 8 * 985248 * 65536 / 16000000 = 4132429).
+        assert m.vdc_r.xsync_increment == 4132429
+        // Reg 22 drives charwidth immediately (rev 1: 1 + high nibble).
+        Machine.write(mut m, 0xd600, 22)
+        Machine.write(mut m, 0xd601, 0x78)
+        assert m.vdc_r.charwidth == 8
+        Machine.write(mut m, 0xd601, 0xf8)
+        assert m.vdc_r.charwidth == 16
+        // Double-pixel mode (reg 25 bit 4): charwidth = 2 * high nibble.
+        Machine.write(mut m, 0xd600, 25)
+        Machine.write(mut m, 0xd601, 0x10)
+        assert m.vdc_r.charwidth == 30
+        assert m.vdc_r.update_geometry == true
+        Machine.write(mut m, 0xd601, 0x00)
+        assert m.vdc_r.charwidth == 16
+        // Reg 25 low nibble = horizontal smooth scroll: border stays put.
+        Machine.write(mut m, 0xd601, 0x03)
+        assert m.vdc_r.xsmooth == 3
+        assert m.vdc_r.v0xscroll == 0
+        // Reg 8: interlace only for 0b11.
+        Machine.write(mut m, 0xd600, 8)
+        Machine.write(mut m, 0xd601, 0x01)
+        assert m.vdc_r.interlaced == 0
+        Machine.write(mut m, 0xd601, 0x03)
+        assert m.vdc_r.interlaced == 1
+        Machine.write(mut m, 0xd601, 0x00)
+        assert m.vdc_r.interlaced == 0
+        // Reg 9 low bits: bytes_per_char 16 below 16, 32 at/above.
+        Machine.write(mut m, 0xd600, 9)
+        Machine.write(mut m, 0xd601, 0x0f)
+        assert m.vdc_r.bytes_per_char == 16
+        Machine.write(mut m, 0xd601, 0x1f)
+        assert m.vdc_r.bytes_per_char == 32
+        // Regs 14/15: cursor position.
+        Machine.write(mut m, 0xd600, 14)
+        Machine.write(mut m, 0xd601, 0x12)
+        Machine.write(mut m, 0xd600, 15)
+        Machine.write(mut m, 0xd601, 0x34)
+        assert m.vdc_r.crsrpos == 0x1234
+        // Regs 16/17 are read-only: writes restore the old value.
+        Machine.write(mut m, 0xd600, 16)
+        Machine.write(mut m, 0xd601, 0xaa)
+        assert m.vdc_regs[16] == 0
+        // Reg 27: row/address increment (rev 1: no +1 quirk).
+        Machine.write(mut m, 0xd600, 27)
+        Machine.write(mut m, 0xd601, 0x55)
+        assert m.vdc_r.skip_after_line == 0x55
+        // Reg 28: chargen base address (14-bit, masked).
+        Machine.write(mut m, 0xd600, 28)
+        Machine.write(mut m, 0xd601, 0x20)
+        assert m.vdc_r.chargen_adr == 0x2000
+        std.sys.Stdio.eprintln("unit vdc sidefx ok")
+        assert true
+    }
+}
+
+// VDC geometry (VICE vdc_set_geometry): after reset the display is 100
+// columns wide (reg 1 = 102 > 100 -> fallback), sync at 928 - reg2*charwidth,
+// clamped so the display fits in the 856px canvas.
+test "c128: unit VDC geometry" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // Reset defaults: r0=126, r1=102, r2=0, r25=0 -> 100 cols, charwidth 8.
+        assert m.vdc_r.screen_text_cols == 100
+        assert m.vdc_r.charwidth == 8
+        assert m.vdc_r.iborder_width == 56 // 856 - 100*8, clamped (928 > 856)
+        assert m.vdc_r.border_width == 56
+        // KERNAL's 80-column geometry: reg 1 = 80, reg 2 = $66.
+        m.vdc_regs[1] = 80
+        m.vdc_regs[2] = 0x66
+        Vdc.update_geometry(mut m)
+        assert m.vdc_r.screen_text_cols == 80
+        // hsync = 928 - 0x66*8 = 112; 112 + 80*8 = 752 <= 856, no clamp.
+        assert m.vdc_r.iborder_width == 112
+        assert m.vdc_r.border_width == 112
+        // Double-pixel mode changes charwidth and defers geometry.
+        m.vdc_regs[25] = 0x10
+        Vdc.calculate_charwidth(mut m)
+        assert m.vdc_r.charwidth == 14 // 2 * (0x78 >> 4)
+        std.sys.Stdio.eprintln("unit vdc geometry ok")
+        assert true
+    }
+}
+
+// VDC text rendering (VICE draw_std_text): a known screen/attribute/font
+// pattern renders into the framebuffer at the expected pixel positions, with
+// the chip's own borders overwriting the line edges.
+test "c128: unit VDC text line render" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // Clear the power-up RAM pattern so untouched char-gen cells read 0.
+        for i in 0..16384 { m.vdc[i] = 0 }
+        // KERNAL-like 80-column config (values dumped from a real boot).
+        m.vdc_regs[0] = 127
+        m.vdc_regs[1] = 80
+        m.vdc_regs[2] = 0x66
+        m.vdc_regs[4] = 0x26
+        m.vdc_regs[6] = 25
+        m.vdc_regs[7] = 32
+        m.vdc_regs[9] = 7
+        m.vdc_regs[10] = 0x60
+        m.vdc_regs[11] = 0x07
+        m.vdc_regs[22] = 0x78
+        m.vdc_regs[23] = 8
+        m.vdc_regs[24] = 0x20
+        m.vdc_regs[25] = 0x47 // attribute mode + semigfx off + xsmooth 7
+        m.vdc_regs[26] = 0xf0
+        m.vdc_regs[28] = 0x20
+        m.vdc_regs[29] = 7
+        m.vdc_regs[34] = 0x7d
+        m.vdc_regs[35] = 0x64
+        Vdc.calculate_charwidth(mut m)
+        Vdc.update_geometry(mut m)
+        // Reg 28 was written directly (bypassing the store side effect), so
+        // sync the derived field the renderer reads.
+        m.vdc_r.chargen_adr = 0x2000
+        assert m.vdc_r.border_width == 112
+        // Screen row 0: 'A' (C128 screen code $01) in column 0, spaces after.
+        // Attributes: fg = 15 (white) via attribute mode; bg = reg 26 & 0x0f = 0.
+        m.vdc[0] = 0x01
+        m.vdc[0x800] = 0x0f
+        // Character generator at $2000 ('A' = code 1 * 16 bytes): raster
+        // line 0 solid, line 1 = 0x0f, the rest blank.
+        m.vdc[0x2000 + 0x10] = 0xff
+        m.vdc[0x2000 + 0x11] = 0x0f
+        // Cursor off-screen (the reset crsrpos 0 would sit on char 0).
+        m.vdc_r.crsrpos = 0x3fff
+        // Force a mid-screen text line: row 0, first raster line.
+        m.vdc_r.display_enable = true
+        m.vdc_r.draw_active = true
+        m.vdc_r.prime_draw = false
+        m.vdc_r.screen_adr = 0
+        m.vdc_r.attribute_adr = 0x800
+        m.vdc_r.mem_counter = 0
+        m.vdc_r.mem_counter_inc = 80
+        m.vdc_r.bufdraw = 0
+        m.vdc_r.draw_counter_y = 0
+        m.vdc_r.ycounter = 0
+        m.vdc_r.video_mode = VDC_MODE_TEXT
+        for i in 0..81 {
+            m.vdc_r.scrnbuf[i] = 0x20
+            m.vdc_r.attrbuf[i] = 0x0f
+        }
+        m.vdc_r.scrnbuf[0] = 0x01
+        // Line 0: 'A' top raster at p = border(112) + xsmooth(7) - 7 = 112.
+        Vdc.render_line(mut m)
+        let base: u64 = 0
+        let fg0: u64 = 0
+        let bg0: u64 = 0
+        for x in 112..120 {
+            if m.vdc_r.frame[base + x] == 15 { fg0 = fg0 + 1 }
+        }
+        assert fg0 == 8
+        // Left border + spaces + right border: all background (0).
+        let bad: u64 = 0
+        for x in 0..856 {
+            if x >= 112 && x < 120 { continue }
+            if m.vdc_r.frame[base + x] != 0 { bad = bad + 1 }
+        }
+        assert bad == 0
+        // Line 1 (ycounter 1): char byte 0x0f -> pixels 116..119.
+        m.vdc_r.ycounter = 1
+        Vdc.render_line(mut m)
+        let base1: u64 = 856
+        assert m.vdc_r.frame[base1 + 115] == 0
+        assert m.vdc_r.frame[base1 + 116] == 15
+        assert m.vdc_r.frame[base1 + 119] == 15
+        assert m.vdc_r.frame[base1 + 120] == 0
+        std.sys.Stdio.eprintln("unit vdc text render ok")
+        assert true
+    }
+}
+
+// VDC idle mode (VICE draw_idle): the display area fills with the background
+// colour in whole character cells; the chip borders use the same colour
+// (reg 26 low nibble), so a correctly framed idle line is uniform.
+test "c128: unit VDC idle line render" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        m.vdc_regs[1] = 80
+        m.vdc_regs[2] = 0x66
+        m.vdc_regs[26] = 0xf6 // border/idle colour = 6 (cyan)
+        Vdc.update_geometry(mut m)
+        m.vdc_r.video_mode = VDC_MODE_IDLE
+        m.vdc_r.mem_counter_inc = 80
+        m.vdc_r.current_line = 0
+        Vdc.render_line(mut m)
+        let bad: u64 = 0
+        for x in 0..856 {
+            if m.vdc_r.frame[x] != 6 { bad = bad + 1 }
+        }
+        assert bad == 0
+        std.sys.Stdio.eprintln("unit vdc idle render ok")
         assert true
     }
 }
@@ -413,6 +634,18 @@ test "c128: P1 boot smoke" {
             rbase = rbase + 1
         }
         assert rfound == 0
+        // P2: the VDC renderer produced a visible display. PAL canvas is
+        // 856x288; frames advanced; font pixels are on screen (the KERNAL's
+        // reg 26 = $F0 makes background and borders 0).
+        assert m.vdc_r.canvas_height == 288
+        assert m.vdc_r.frame_counter > 10
+        let nonzero: u64 = 0
+        let p0: u64 = 0
+        while p0 < 856 * 288 {
+            if m.vdc_r.frame[p0] != 0 { nonzero = nonzero + 1 }
+            p0 = p0 + 1
+        }
+        assert nonzero > 100
         std.sys.Stdio.eprintln("P1 boot smoke ok: ${i} instrs to idle")
         assert true
     }

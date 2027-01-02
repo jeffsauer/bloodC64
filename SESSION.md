@@ -1,5 +1,52 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-02: C128 phase 2 — VDC 80-col renderer on screen, 197/197)
+
+`blood check` ok, **197/197 tests** green. The C128 now renders its VDC
+screen: the GUI shows the 80-column BASIC boot banner with the blinking
+cursor, ported from VICE `src/vdc/` (vdc.c, vdc-draw.c, vdc-mem.c).
+
+- **Renderer** (new `vdc.blood`): the full VDC video engine as
+  `Machine.vdc_r` — tables (CRSRBLINK, DISPLAYEDWIDTH, semigfx masks),
+  `Vdc.new/reset/powerup` (power-up RAM pattern + reg defaults),
+  `calculate_xsync`/`calculate_charwidth` (immediate, r22/r25) and
+  `update_geometry` (deferred to vsync end, per VICE), the per-line alarm
+  handler `tick`/`draw_line` (row latch + vert_fine_adj, interlace,
+  vsync 25/21 lines, frame counter, lightpen/attribute blink), and
+  `render_line` for text / bitmap / idle incl. the chip's own borders
+  (left/right border columns from reg 26 low nibble). Pixel expansion is
+  direct instead of VICE's hr/pdl/pdh lookup tables: an 80-col text byte
+  becomes 4 pixels `(n&8?fg:bg, n&4?fg:bg, n&2?fg:bg, n&1?fg:bg)`,
+  double-pixel mode doubles each bit (verified against `init_drawing_tables`).
+  Cursor inversion uses the exact wrapped-address arithmetic; the j==82→41
+  fill quirk and the reg-9 FLI `attribute_offset` case are ported literally.
+- **Wiring** (`machine.blood`): power-cycle → `Vdc.powerup` (clears VDC
+  RAM), soft reset → `Vdc.reset` (keeps RAM, like VICE's `vdc_reset` on
+  every reset); per-cycle `Vdc.tick` when `is_c128`; `c128_vdc_read`
+  status byte (busy clock = cycles + 43/4, + blklen·66/100 fill, +
+  blklen·120/100 copy; reg 31 data; reg 16/17 reads clear lightpen) and
+  `c128_vdc_store`'s full VICE side-effect switch (regs 0,1,2,3,6,8,9,
+  14,15,16/17,18/19,22,24,25,27,28,30,31).
+- **GUI** (`gui.blood`, `crt.blood`): `gui_paint_locked` shows the VDC
+  framebuffer when `is_c128 && !c64_mode` — 856 x canvas_height (PAL 288),
+  full-frame crop (the VDC draws its own borders), VDC 16-color palette
+  (`vdc_rgb`, from `vdc-color.c`) and VDC pixel aspect 0.921875 PAL /
+  0.76704375 NTSC (`vdc_get_pixel_aspect`); the CRT palette pipeline is
+  refactored (`crt_adjusted_palette_vdc`) so blur/CRT adjustments apply to
+  the VDC palette too. C64 mode and C64 machines keep the VIC-II path.
+- **Tests** (`c128_tests.blood`): unit tests for VDC geometry (100-col
+  reset fallback, 80-col + hsync 112 clamp, double-pixel charwidth), a
+  text-line render (known screen/attr/font pattern at the expected pixels
+  + borders), idle render, plus register side effects; the boot smoke now
+  asserts framebuffer content (288-row canvas, frames advanced, font
+  pixels on screen). Suite 197/197.
+- **GUI verified in the omabox box `bloodC64`**: `-machine c128` shows the
+  cyan-on-black 80-column banner ("COMMODORE BASIC V7.0 122365 BYTES
+  FREE" … "READY.") with the blinking block cursor at 50.1 fps; the
+  default C64 path is unchanged (40-col banner with borders).
+
+Phase 3 (1571/1581 + D71/D81) is next; then Z80/CP/M and settings/UI parity.
+
 ## Current status (2027-01-02: C128 phase 1 — MMU/memory map, boots to 80-col BASIC, 192/192)
 
 `blood check` ok, **192/192 tests** green. C128 emulation phase 1: the

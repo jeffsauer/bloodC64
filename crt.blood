@@ -129,6 +129,15 @@ pub fn crt_luma_to_u8(y: f64) -> u8 {
 // Adjusted 16-color palette: base vic_rgb -> YCbCr -> tint/saturation ->
 // RGB -> brightness/contrast/gamma. Identical to vic_rgb when neutral.
 pub fn crt_adjusted_palette(p: CrtParams) -> Vec<(u8, u8, u8)> {
+    crt_adjusted_palette_src(p, false)
+}
+
+// Same pipeline for the VDC's 16-color palette (src/vdc/vdc-color.c).
+pub fn crt_adjusted_palette_vdc(p: CrtParams) -> Vec<(u8, u8, u8)> {
+    crt_adjusted_palette_src(p, true)
+}
+
+priv fn crt_adjusted_palette_src(p: CrtParams, vdc: bool) -> Vec<(u8, u8, u8)> {
     let sat = p.saturation.to_f64() / 1000.0
     let bri = (p.brightness.to_i64() - 1000).to_f64() * (128.0 / 1000.0)
     let con = p.contrast.to_f64() / 1000.0
@@ -137,7 +146,7 @@ pub fn crt_adjusted_palette(p: CrtParams) -> Vec<(u8, u8, u8)> {
     let factor = crt_pow(255.0, 1.0 - gam)
     let out = Vec.with_capacity<(u8, u8, u8)>(16)
     for i in 0..16 {
-        let (r, g, b) = vic_rgb(i.to_u8())
+        let (r, g, b) = if vdc { vdc_rgb(i.to_u8()) } else { vic_rgb(i.to_u8()) }
         let (y, cb, cr) = crt_rgb_to_ycbcr(r.to_f64(), g.to_f64(), b.to_f64())
         // PAL path: tint is added to cr, then saturation scales both.
         let (r2, g2, b2) = crt_ycbcr_to_rgb(y, cb * sat, (cr + tin) * sat)

@@ -199,6 +199,28 @@ pub fn vic_rgb(index: u8) -> (u8, u8, u8) {
     }
 }
 
+// VDC 16-color palette (VICE src/vdc/vdc-color.c vdc_palette_colors).
+pub fn vdc_rgb(index: u8) -> (u8, u8, u8) {
+    match index {
+        0 => (0u8, 0u8, 0u8)           // black
+        1 => (0x55u8, 0x55u8, 0x55u8)  // medium gray
+        2 => (0u8, 0u8, 0xaau8)        // blue
+        3 => (0x55u8, 0x55u8, 0xffu8)  // light blue
+        4 => (0u8, 0xaau8, 0u8)        // green
+        5 => (0x55u8, 0xffu8, 0x55u8)  // light green
+        6 => (0u8, 0xaau8, 0xaau8)     // cyan
+        7 => (0x55u8, 0xffu8, 0xffu8)  // light cyan
+        8 => (0xaau8, 0u8, 0u8)        // red
+        9 => (0xffu8, 0x55u8, 0x55u8)  // light red
+        10 => (0xaau8, 0u8, 0xaau8)    // purple
+        11 => (0xffu8, 0x55u8, 0xffu8) // light purple
+        12 => (0xaau8, 0x55u8, 0u8)    // brown ("dark yellow" fix)
+        13 => (0xffu8, 0xffu8, 0x55u8) // yellow
+        14 => (0xaau8, 0xaau8, 0xaau8) // light gray
+        _ => (0xffu8, 0xffu8, 0xffu8)  // white
+    }
+}
+
 priv fn gui_texture_scale(box: f32, native: u64) -> u64 {
     let k: u64 = 1
     while k < 4 && (native * k).to_f32() < box { k = k + 1 }
@@ -263,6 +285,17 @@ pub fn gui_pixel_aspect(model: Model) -> f32 {
     }
 }
 
+// VDC pixel aspect (src/vdc/vdc.c vdc_get_pixel_aspect): the VDC's 16 MHz
+// pixel clock against the square-pixel clocks of the two broadcast standards.
+pub fn gui_vdc_pixel_aspect(model: Model) -> f32 {
+    match model.standard {
+        .Pal => 0.921875
+        .PalN => 0.921875
+        .Ntsc => 0.76704375
+        .NtscOld => 0.76704375
+    }
+}
+
 // Expand a cropped region of the VIC framebuffer to RGBA. `crop` selects the
 // border-mode window (VICE vicii-timing geometry); display lines past the
 // raster end wrap (NTSC). `p` carries the VICE CRT settings: brightness/
@@ -270,8 +303,8 @@ pub fn gui_pixel_aspect(model: Model) -> f32 {
 // luma across horizontal neighbours (across the full raster, so the crop
 // edges blend correctly), and scanline shade dims odd VIC rows. Neutral
 // parameters reproduce the plain vic_rgb expansion.
-priv fn gui_rgba(frame: [u8], fw: u64, fh: u64, crop: GuiCrop, kx: u64, ky: u64, p: CrtParams, mut out: Vec<u8>) {
-    let adj = crt_adjusted_palette(p)
+priv fn gui_rgba(frame: [u8], fw: u64, fh: u64, crop: GuiCrop, kx: u64, ky: u64, p: CrtParams, vdc: bool, mut out: Vec<u8>) {
+    let adj = if vdc { crt_adjusted_palette_vdc(p) } else { crt_adjusted_palette(p) }
     let shade = p.scanline_shade < 1000
     let shade_f = p.scanline_shade.to_f64() / 1000.0
     // Palette LUTs: 16 colors * kx * RGBA, plain and scanline-shaded.
@@ -382,11 +415,20 @@ priv fn gui_rgba(frame: [u8], fw: u64, fh: u64, crop: GuiCrop, kx: u64, ky: u64,
 }
 
 priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>, chrome_h: f32) needs { ui.WindowHost } {
-    let frame = m.vic.frame
-    let fw = m.model.frame_width
-    let fh = m.model.screen_lines
+    // C128 in C128 mode shows the VDC framebuffer (the video multiplexer
+    // feeds the monitor from the VDC); C64 mode and C64 machines use the
+    // VIC-II raster. The VDC canvas is 856 x canvas_height with the chip's
+    // own borders drawn in, so there is no border-mode crop.
+    let use_vdc: bool = m.is_c128 && !m.c64_mode
+    let frame = if use_vdc { m.vdc_r.frame } else { m.vic.frame }
+    let fw: u64 = if use_vdc { 856 } else { m.model.frame_width }
+    let fh: u64 = if use_vdc { m.vdc_r.canvas_height } else { m.model.screen_lines }
     let mode = s.chrome.res.vicii_border_mode
-    let crop = gui_border_crop(m.model, mode)
+    let crop = if use_vdc {
+        GuiCrop { x: 0, first: 0, last: fh - 1, w: 856, h: fh }
+    } else {
+        gui_border_crop(m.model, mode)
+    }
     let params = CrtParams.from_resources(s.chrome.res)
     let sig = crt_signature(params)
     let vw = v.width()
@@ -395,7 +437,7 @@ priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>, ch
     // Fit the cropped border-mode window into the view. VICE scales the
     // display width by the pixel aspect ratio, so the physical box is
     // crop.w * aspect x crop.h (PAL normal: 384x272 -> ~1.32, i.e. 4:3-ish).
-    let aspect = gui_pixel_aspect(m.model)
+    let aspect = if use_vdc { gui_vdc_pixel_aspect(m.model) } else { gui_pixel_aspect(m.model) }
     let phys_w = crop.w.to_f32() * aspect
     let phys_h = crop.h.to_f32()
     let scale = if vw * phys_h < vh * phys_w { vw / phys_w } else { vh / phys_h }
@@ -407,7 +449,7 @@ priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>, ch
         let cycles = m.cycles
         let id = std.sync.Shared.with_mutex<GuiScreen, u64>(s.screen_image) { mut screen =>
             if screen.id == 0 || screen.cycles != cycles || screen.kx != kx || screen.ky != ky || screen.sig != sig || screen.crop_mode != mode {
-                gui_rgba(frame.view_of(), fw, fh, crop, kx, ky, params, mut screen.rgba)
+                gui_rgba(frame.view_of(), fw, fh, crop, kx, ky, params, use_vdc, mut screen.rgba)
                 screen.id = ui.WindowHost.image(s.host_handle, screen.id, screen.rgba.view_of(), crop.w * kx, crop.h * ky)
                 screen.cycles = cycles
                 screen.kx = kx
@@ -431,7 +473,7 @@ priv fn gui_paint_locked(s: GuiState, mut m: Machine, mut v: ui.View<GuiMsg>, ch
     let scale_y = draw_h / crop.h.to_f32()
     let ox = (vw - draw_w) / 2.0
     let oy = (vh - draw_h) / 2.0
-    let adj = crt_adjusted_palette(params)
+    let adj = if use_vdc { crt_adjusted_palette_vdc(params) } else { crt_adjusted_palette(params) }
     let tris = Vec.new<ui.engine.TriInst>()
     for dy in 0..crop.h {
         let y = (crop.first + dy) % fh

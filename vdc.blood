@@ -1,0 +1,1091 @@
+namespace bloodC64
+
+// VDC 8563 video renderer — port of VICE src/vdc/ (vdc.c, vdc-draw.c,
+// vdc-mem.c). The VDC registers and the 16K video RAM live on the Machine
+// (`vdc_regs`, `vdc_update_reg`, `vdc`); this struct holds the alarm-driven
+// line state machine and the palette-index framebuffer (856 x canvas_height,
+// one byte per pixel, like Vic.frame).
+//
+// Timing: VICE arms an alarm every VDC dot-clock line. Here the same thing
+// happens per CPU cycle with a fixed-point accumulator: `line_accu` gains
+// 65536 per cycle and a whole "alarm handler" run (plus one rendered line)
+// happens whenever it crosses `xsync_increment` (= xchars_total * 8 *
+// cpu_freq / 16MHz * 65536, truncated — VICE vdc_calculate_xsync).
+//
+// Registers/geometry side effects of $D601 writes live in machine.blood
+// (Machine.c128_vdc_store); this file is the chip's display engine.
+
+// --- draw tables (VICE vdc-draw.c) ------------------------------------------
+
+// Solid cursor (no blink), no cursor, 1/16 refresh blink, 1/32 refresh blink.
+pub const VDC_CRSRBLINK: [u64; 4] = [0x01, 0x00, 0x08, 0x10]
+
+// Bit mask used for register 22: pixels per char actually displayed.
+pub const VDC_MASK16: [u64; 16] = [
+    0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+]
+
+// Semigraphics: test bit per displayed width, and the mask that turns the
+// rest of the character on when the rightmost active bit is set.
+pub const VDC_SEMIGFXTEST16: [u64; 16] = [
+    0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+pub const VDC_SEMIGFXMASK16: [u64; 16] = [
+    0x7F, 0x3F, 0x1F, 0x0F, 0x07, 0x03, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+
+// Pixels-per-character bit masks (index = displayed width 0..16).
+pub const VDC_DISPLAYEDPIXMASK: [u64; 17] = [
+    0x00, 0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF,
+]
+
+// displayedwidth[256]: displayed pixels for a reg-22 value (VICE table; the
+// int8 table has no negative entries).
+pub const VDC_DISPLAYEDWIDTH: [u64; 256] = [
+    0, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 0, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2,
+    1, 2, 0, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    1, 2, 3, 0, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4,
+    1, 2, 3, 4, 0, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5,
+    1, 2, 3, 4, 5, 0, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6,
+    1, 2, 3, 4, 5, 6, 0, 7,
+    7, 7, 7, 7, 7, 7, 7, 7,
+    1, 2, 3, 4, 5, 6, 7, 0,
+    8, 8, 8, 8, 8, 8, 8, 8,
+    2, 3, 4, 5, 6, 7, 8, 0,
+    1, 8, 8, 8, 8, 8, 8, 8,
+    3, 4, 5, 6, 7, 8, 8, 0,
+    1, 2, 8, 8, 8, 8, 8, 8,
+    4, 5, 6, 7, 8, 8, 8, 0,
+    1, 2, 3, 8, 8, 8, 8, 8,
+    5, 6, 7, 8, 8, 8, 8, 0,
+    1, 2, 3, 4, 8, 8, 8, 8,
+    6, 7, 8, 8, 8, 8, 8, 0,
+    1, 2, 3, 4, 5, 8, 8, 8,
+    7, 8, 8, 8, 8, 8, 8, 0,
+    1, 2, 3, 4, 5, 6, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 0,
+    1, 2, 3, 4, 5, 6, 7, 8,
+    8, 8, 8, 8, 8, 8, 8, 0,
+    1, 2, 3, 4, 5, 6, 7, 8,
+]
+
+// semigfxtype[256]: 0 = semigfx does not extend through the inter-character
+// gap, 0xFF = it does (doubles as the gap pixel mask).
+pub const VDC_SEMIGFXTYPE: [u64; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 255, 255,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 255, 0,
+    255, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 0, 0,
+    255, 255, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 0, 0, 0,
+    255, 255, 255, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 0, 0, 0, 0,
+    255, 255, 255, 255, 0, 0, 0, 0,
+    255, 255, 255, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 0, 0, 0,
+    255, 255, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 0, 0,
+    255, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 255, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+// Video modes (vdctypes.h).
+pub const VDC_MODE_TEXT: u64 = 0
+pub const VDC_MODE_BITMAP: u64 = 1
+pub const VDC_MODE_IDLE: u64 = 2
+
+// --- state -------------------------------------------------------------------
+
+pub struct Vdc {
+    // Line timing (VICE vdc_set_next_alarm): threshold in 1/65536-cycle units
+    // and an accumulator advanced by 65536 per CPU cycle.
+    pub xsync_increment: u64
+    pub line_accu: u64
+    // Status timing ($D600 reads report "ready" only after this cycle count;
+    // VICE vdc_status_clear_clock).
+    pub status_clear_clock: u64
+    // Geometry (vdc_update_geometry / vdc_calculate_charwidth).
+    pub update_geometry: bool
+    pub charwidth: u64
+    pub bytes_per_char: u64
+    pub hsync_shift: u64
+    pub iborder_width: u64
+    pub border_width: u64
+    pub v0xscroll: u64
+    pub xsmooth: u64
+    pub screen_text_cols: u64
+    pub screen_textlines: u64
+    pub screen_ypix: u64
+    pub chargen_adr: u64
+    pub screen_adr: u64
+    pub attribute_adr: u64
+    pub attribute_offset: u64
+    pub update_adr: u64
+    pub crsrpos: u64
+    pub skip_after_line: u64
+    pub xchars_total: u64
+    pub revision: u64 // VDC_REVISION_1 for the default C128 (c128model.c)
+    // Canvas / framebuffer: 856 x canvas_height palette indices.
+    pub canvas_height: u64
+    pub vsync_height: u64
+    pub current_line: u64
+    pub frame: Vec<u8>
+    // Video signal counters (alarm handler).
+    pub frame_counter: u64
+    pub attribute_blink: u64
+    pub interlaced: u64
+    pub vert_fine_adj: bool
+    pub display_enable: bool
+    pub vsync: bool
+    pub vsync_counter: u64
+    pub row_counter: u64
+    pub row_counter_y: u64
+    pub row_counter_latch: bool
+    // Draw counters.
+    pub draw_counter: u64
+    pub draw_counter_y: u64
+    pub draw_counter_latch: bool
+    pub prime_draw: bool
+    pub draw_active: bool
+    pub draw_finished: bool
+    pub ycounter: u64 // = draw_counter_y (VICE raster.ycounter)
+    pub video_mode: u64
+    // Memory pointers and the double-buffered line buffers: two 256-byte
+    // halves each; bufdraw (0 or 0x100) selects the half being drawn from.
+    pub mem_counter: u64
+    pub mem_counter_inc: u64
+    pub bitmap_counter: u64
+    pub scrnbuf: [u8; 512]
+    pub attrbuf: [u8; 512]
+    pub bufdraw: u64
+    // Light pen: never triggered without light-pen support, but the status
+    // bit and the read-clear behaviour are emulated.
+    pub lightpen_triggered: bool
+}
+
+pub fn Vdc.new(model: Model) -> Vdc {
+    let is_ntsc: bool = match model.standard {
+        .Pal => false
+        .PalN => false
+        .Ntsc => true
+        .NtscOld => true
+    }
+    let canvas_height: u64 = if is_ntsc { 240 } else { 288 }
+    let vsync_height: u64 = if is_ntsc { 21 } else { 25 }
+    Vdc {
+        xsync_increment: 0,
+        line_accu: 0,
+        status_clear_clock: 0,
+        update_geometry: false,
+        charwidth: 8,
+        bytes_per_char: 16,
+        hsync_shift: 0,
+        iborder_width: 0,
+        border_width: 0,
+        v0xscroll: 0,
+        xsmooth: 7,
+        screen_text_cols: 100,
+        screen_textlines: 0,
+        screen_ypix: 0,
+        chargen_adr: 0,
+        screen_adr: 0,
+        attribute_adr: 0,
+        attribute_offset: 0,
+        update_adr: 0,
+        crsrpos: 0,
+        skip_after_line: 0,
+        xchars_total: 127,
+        revision: 1,
+        canvas_height,
+        vsync_height,
+        current_line: 0,
+        frame: Vec.filled<u8>(856 * canvas_height, 0),
+        frame_counter: 0,
+        attribute_blink: 0,
+        interlaced: 0,
+        vert_fine_adj: false,
+        display_enable: false,
+        vsync: false,
+        vsync_counter: 0,
+        row_counter: 0,
+        row_counter_y: 0,
+        row_counter_latch: false,
+        draw_counter: 0,
+        draw_counter_y: 0,
+        draw_counter_latch: false,
+        prime_draw: false,
+        draw_active: false,
+        draw_finished: false,
+        ycounter: 0,
+        video_mode: VDC_MODE_TEXT,
+        mem_counter: 0,
+        mem_counter_inc: 0,
+        bitmap_counter: 0,
+        scrnbuf: [0; 512],
+        attrbuf: [0; 512],
+        bufdraw: 0,
+        lightpen_triggered: false,
+    }
+}
+
+// --- chip reset (VICE vdc_reset / vdc_powerup) --------------------------------
+
+// vdc_reset: re-defaults the listed registers and all renderer state. VDC RAM
+// contents are NOT touched (a soft reset preserves them, like VICE —
+// machine_specific_reset calls vdc_reset on every reset mode).
+pub fn Vdc.reset(mut m: Machine) {
+    let is_ntsc: bool = match m.model.standard {
+        .Pal => false
+        .PalN => false
+        .Ntsc => true
+        .NtscOld => true
+    }
+    m.vdc_r.frame_counter = 0
+    m.vdc_r.screen_text_cols = 100
+    m.vdc_r.xsmooth = 7
+    m.vdc_regs[0] = 126
+    m.vdc_regs[1] = 102
+    m.vdc_r.xchars_total = 127
+    Vdc.calculate_xsync(mut m)
+    m.vdc_regs[4] = 39
+    m.vdc_regs[5] = 0
+    m.vdc_regs[6] = 25
+    m.vdc_regs[8] = 0
+    m.vdc_r.interlaced = 0
+    m.vdc_regs[9] = 7
+    m.vdc_regs[22] = 0x78
+    m.vdc_regs[27] = 0
+    m.vdc_r.skip_after_line = 0
+    m.vdc_r.v0xscroll = 0
+    m.vdc_r.charwidth = 8
+    m.vdc_r.attribute_offset = 0
+    // (vdc.border_height = 59 in VICE is vestigial — debug/monitor output only.)
+    m.vdc_r.bytes_per_char = 16
+    m.vdc_r.lightpen_triggered = false
+    // Canvas geometry per video standard.
+    if is_ntsc {
+        m.vdc_r.canvas_height = 240
+        m.vdc_r.vsync_height = 21
+    } else {
+        m.vdc_r.canvas_height = 288
+        m.vdc_r.vsync_height = 25
+    }
+    // Renderer state (VICE globals, zero-initialised; reset re-zeros them).
+    m.vdc_r.status_clear_clock = 0
+    m.vdc_r.vert_fine_adj = false
+    m.vdc_r.display_enable = false
+    m.vdc_r.vsync = false
+    m.vdc_r.vsync_counter = 0
+    m.vdc_r.row_counter = 0
+    m.vdc_r.row_counter_y = 0
+    m.vdc_r.row_counter_latch = false
+    m.vdc_r.draw_counter = 0
+    m.vdc_r.draw_counter_y = 0
+    m.vdc_r.draw_counter_latch = false
+    m.vdc_r.prime_draw = false
+    m.vdc_r.draw_active = false
+    m.vdc_r.draw_finished = false
+    m.vdc_r.ycounter = 0
+    m.vdc_r.video_mode = VDC_MODE_TEXT
+    m.vdc_r.mem_counter = 0
+    m.vdc_r.mem_counter_inc = 0
+    m.vdc_r.bitmap_counter = 0
+    m.vdc_r.scrnbuf = [0; 512]
+    m.vdc_r.attrbuf = [0; 512]
+    m.vdc_r.bufdraw = 0
+    m.vdc_r.current_line = 0
+    m.vdc_r.line_accu = 0
+    m.vdc_r.update_geometry = false
+    Vdc.update_geometry(mut m)
+}
+
+// vdc_powerup: RAM alternating 0xff/0x00, all registers cleared, then
+// vdc_reset. Called on the power-cycle reset path only.
+pub fn Vdc.powerup(mut m: Machine) {
+    let i: u64 = 0
+    let v: u8 = 0xff
+    while i < 16384 {
+        m.vdc[i] = v
+        v = v ^ 0xff
+        i = i + 1
+    }
+    m.vdc_regs = Vec.filled<u8>(38, 0)
+    m.vdc_update_reg = 0
+    m.vdc_r.mem_counter = 0
+    m.vdc_r.mem_counter_inc = 0
+    Vdc.reset(mut m)
+}
+
+// --- geometry helpers ---------------------------------------------------------
+
+// vdc_calculate_xsync: xsync_increment = xchars_total * 8 * cpu_freq /
+// 16MHz * 65536, truncated. Integer arithmetic gives the same truncation
+// deterministically (all factors fit u64).
+pub fn Vdc.calculate_xsync(mut m: Machine) {
+    let num = m.vdc_r.xchars_total * 8 * m.model.cpu_freq * 65536
+    m.vdc_r.xsync_increment = num / 16000000
+}
+
+// vdc_calculate_charwidth (immediate, on reg 22/25 writes).
+pub fn Vdc.calculate_charwidth(mut m: Machine) {
+    if (m.vdc_regs[25].to_u64() & 0x10) != 0 {
+        // double pixel / 40-column mode
+        m.vdc_r.charwidth = 2 * (m.vdc_regs[22].to_u64() >> 4)
+    } else {
+        m.vdc_r.charwidth = 1 + (m.vdc_regs[22].to_u64() >> 4)
+    }
+}
+
+// vdc_update_geometry: deferred until vsync end in VICE (the flag is set by
+// reg writes). Border width, text column count and sync position.
+pub fn Vdc.update_geometry(mut m: Machine) {
+    // (screen_height stays fixed at the canvas; last_displayed_line is not
+    // needed without the raster geometry machinery.)
+    m.vdc_r.screen_textlines = m.vdc_regs[6].to_u64()
+    m.vdc_r.screen_ypix = m.vdc_regs[6].to_u64() * ((m.vdc_regs[9].to_u64() & 0x1f) + 1)
+    let r0 = m.vdc_regs[0].to_u64()
+    let r1 = m.vdc_regs[1].to_u64()
+    if r1 >= 6 && r1 <= 100 && r1 < r0 {
+        m.vdc_r.screen_text_cols = r1
+    } else if r1 < 6 {
+        m.vdc_r.screen_text_cols = 6
+    } else if r1 >= r0 && r0 > 0 {
+        // Don't display more characters than are in the whole row.
+        let cols = r0 - 1
+        if cols > 100 {
+            m.vdc_r.screen_text_cols = 100
+        } else {
+            m.vdc_r.screen_text_cols = cols
+        }
+    } else {
+        m.vdc_r.screen_text_cols = 100
+    }
+    // Horizontal sync position (VICE uses semi-randomly selected constants).
+    let base: u64 = if (m.vdc_regs[25].to_u64() & 0x10) != 0 { 992 } else { 928 }
+    let prod = m.vdc_regs[2].to_u64() * m.vdc_r.charwidth
+    let hsync = if base > prod { base - prod } else { 0 }
+    // Clamp the display within the right edge of the screen.
+    let total = m.vdc_r.screen_text_cols * m.vdc_r.charwidth
+    let shifted: u64 = if total > 856 {
+        0
+    } else if hsync + total > 856 {
+        856 - total
+    } else {
+        hsync
+    }
+    m.vdc_r.hsync_shift = shifted
+    m.vdc_r.iborder_width = shifted
+    m.vdc_r.border_width = shifted + m.vdc_r.v0xscroll
+    m.vdc_r.update_geometry = false
+}
+
+// --- per-cycle tick -----------------------------------------------------------
+
+pub fn Vdc.tick(mut m: Machine) {
+    if m.vdc_r.xsync_increment == 0 {
+        return
+    }
+    m.vdc_r.line_accu = m.vdc_r.line_accu + 65536
+    while m.vdc_r.line_accu >= m.vdc_r.xsync_increment {
+        m.vdc_r.line_accu = m.vdc_r.line_accu - m.vdc_r.xsync_increment
+        Vdc.draw_line(mut m)
+    }
+}
+
+// --- the alarm handler (VICE vdc_raster_draw_alarm_handler) --------------------
+
+pub fn Vdc.draw_line(mut m: Machine) {
+    // Video signal handling section ------------------------------------------------
+    if m.vdc_r.row_counter_latch {
+        // Last raster line of the character row was just drawn: start a new
+        // row from the video signal side.
+        m.vdc_r.row_counter_latch = false
+        // XNOR with reg 9, then keep only the interlace bit — non-interlaced
+        // always yields 0. VICE: ~(a ^ regs[9]) &= interlaced.
+        m.vdc_r.row_counter_y = ((m.vdc_r.row_counter_y ^ Vdc.reg(m, 9)) ^ 1) & m.vdc_r.interlaced
+        m.vdc_r.row_counter = m.vdc_r.row_counter + 1
+        if m.vdc_r.row_counter == 1 {
+            // Anything visible starts on internal row 1.
+            m.vdc_r.display_enable = true
+        }
+        if m.vdc_r.row_counter > Vdc.reg(m, 6) {
+            m.vdc_r.display_enable = false
+        }
+        if m.vdc_r.row_counter > Vdc.reg(m, 4) {
+            if m.vdc_r.vert_fine_adj
+                || (Vdc.reg(m, 5) & 0x1f) == 0
+                || (Vdc.reg(m, 5) & 0x1f) == (Vdc.reg(m, 9) & 0x1f)
+            {
+                m.vdc_r.vert_fine_adj = false
+                m.vdc_r.row_counter = 0
+                m.vdc_r.row_counter_y = m.vdc_r.interlaced & m.vdc_r.frame_counter
+                m.vdc_r.prime_draw = true
+                if !m.vdc_r.draw_finished {
+                    // Reset address pointers (fall-through catch in case the
+                    // attribute pointers didn't latch).
+                    m.vdc_r.screen_adr = ((Vdc.reg(m, 12) << 8) | Vdc.reg(m, 13)) & 0x3fff
+                    m.vdc_r.attribute_adr = (((Vdc.reg(m, 20) << 8) | Vdc.reg(m, 21)) + m.vdc_r.attribute_offset) & 0x3fff
+                    m.vdc_r.attribute_offset = 0
+                    if Vdc.reg(m, 4) == 255 {
+                        // vdcmodemania fli fix.
+                        m.vdc_r.attribute_adr = (m.vdc_r.attribute_adr - Vdc.reg(m, 1)) & 0x3fff
+                    }
+                    if !((m.vdc_r.interlaced != 0) && (Vdc.reg(m, 25) & 0x80) != 0 && (m.vdc_r.frame_counter & 1) == 0) {
+                        m.vdc_r.mem_counter = 0
+                        m.vdc_r.bitmap_counter = 0
+                        m.vdc_r.draw_active = false
+                    }
+                    // Directly fill the active draw buffers for the first row
+                    // of the next screen (j == 82 -> 41 is a chip quirk).
+                    Vdc.fill_buf_half(mut m, m.vdc_r.bufdraw, m.vdc_r.mem_counter, false)
+                }
+                m.vdc_r.draw_finished = true
+            } else {
+                // Now in the vertical fine adjust area.
+                m.vdc_r.vert_fine_adj = true
+            }
+        }
+        if m.vdc_r.row_counter == Vdc.reg(m, 7) {
+            m.vdc_r.vsync = true
+            m.vdc_r.vsync_counter = 0
+            // (VICE's canvas-size stability tracking only matters when the
+            // video standard changes at runtime; the canvas height here is
+            // fixed by the machine model.)
+        }
+    } else {
+        m.vdc_r.row_counter_y = (m.vdc_r.row_counter_y + 1 + m.vdc_r.interlaced) & 0x1f
+    }
+
+    // Check if this is the last raster line of the current row, and latch.
+    if m.vdc_r.vert_fine_adj {
+        if m.vdc_r.row_counter_y == (Vdc.reg(m, 5) & 0x1f)
+            || (m.vdc_r.row_counter_y + m.vdc_r.interlaced) == (Vdc.reg(m, 5) & 0x1f)
+        {
+            m.vdc_r.row_counter_latch = true
+        }
+    } else {
+        if m.vdc_r.row_counter_y == (Vdc.reg(m, 9) & 0x1f)
+            || (m.vdc_r.row_counter_y + m.vdc_r.interlaced) == (Vdc.reg(m, 9) & 0x1f)
+        {
+            m.vdc_r.row_counter_latch = true
+        }
+    }
+
+    // Handle if we are in the vertical sync pulse.
+    if m.vdc_r.vsync {
+        m.vdc_r.vsync_counter = m.vdc_r.vsync_counter + 1
+        if m.vdc_r.vsync_counter > m.vdc_r.vsync_height {
+            m.vdc_r.vsync = false
+            // Reset the raster to the top of the screen.
+            m.vdc_r.current_line = 0
+            // (raster_canvas_handle_end_of_frame: the GUI reads the
+            // framebuffer directly, so there is nothing to refresh here.)
+            m.vdc_r.frame_counter = m.vdc_r.frame_counter + 1
+            if (Vdc.reg(m, 24) & 0x20) != 0 {
+                m.vdc_r.attribute_blink = m.vdc_r.frame_counter & 16
+            } else {
+                m.vdc_r.attribute_blink = m.vdc_r.frame_counter & 8
+            }
+            if m.vdc_r.update_geometry {
+                Vdc.update_geometry(mut m)
+            }
+        }
+    }
+    // END video signal handling section -------------------------------------------
+
+    // Address latch: where previous VICE builds latched screen/attr
+    // addresses — the 2nd raster line after the last displayed row (not the
+    // 1st; changing it to row_counter_y == 0 breaks RFO logo swinger).
+    if m.vdc_r.row_counter == Vdc.reg(m, 6) + 1
+        && (m.vdc_r.row_counter_y == 1 || (m.vdc_r.interlaced != 0 && m.vdc_r.row_counter_y == 2))
+    {
+        m.vdc_r.draw_active = false
+        m.vdc_r.draw_finished = true
+        m.vdc_r.screen_adr = ((Vdc.reg(m, 12) << 8) | Vdc.reg(m, 13)) & 0x3fff
+        m.vdc_r.attribute_adr = (((Vdc.reg(m, 20) << 8) | Vdc.reg(m, 21)) + m.vdc_r.attribute_offset) & 0x3fff
+        m.vdc_r.attribute_offset = 0
+        if Vdc.reg(m, 4) == 255 {
+            m.vdc_r.attribute_adr = (m.vdc_r.attribute_adr - Vdc.reg(m, 1)) & 0x3fff
+        }
+        if !((m.vdc_r.interlaced != 0) && (Vdc.reg(m, 25) & 0x80) != 0 && (m.vdc_r.frame_counter & 1) == 0) {
+            m.vdc_r.mem_counter = 0
+            m.vdc_r.bitmap_counter = 0
+            m.vdc_r.draw_active = false
+        }
+        Vdc.fill_buf_half(mut m, m.vdc_r.bufdraw, m.vdc_r.mem_counter, false)
+    }
+
+    // START drawing section -------------------------------------------------------
+    if m.vdc_r.prime_draw {
+        if m.vdc_r.row_counter == 0 && m.vdc_r.row_counter_y == (m.vdc_r.interlaced & m.vdc_r.frame_counter) {
+            // Set up for the smooth scroll comparison.
+            m.vdc_r.draw_counter_y = Vdc.reg(m, 24) & 0x1f
+            m.vdc_r.draw_counter = 0
+            m.vdc_r.draw_counter_latch = false
+            if (m.vdc_r.interlaced & m.vdc_r.frame_counter) != 0 {
+                m.vdc_r.draw_counter_y = (m.vdc_r.draw_counter_y + 1) % ((Vdc.reg(m, 9) & 0x1f) + 1)
+                m.vdc_r.bitmap_counter = (m.vdc_r.bitmap_counter + m.vdc_r.mem_counter_inc + m.vdc_r.skip_after_line) & 0x3fff
+            }
+        } else {
+            if m.vdc_r.draw_counter_y == (Vdc.reg(m, 9) & 0x1f)
+                || (m.vdc_r.draw_counter_y + m.vdc_r.interlaced) == (Vdc.reg(m, 9) & 0x1f)
+            {
+                // Latch on now; start drawing on the next call, even if that's
+                // invisible because it's above the top border.
+                m.vdc_r.draw_counter_y = ((m.vdc_r.draw_counter_y ^ Vdc.reg(m, 9)) ^ 1) & m.vdc_r.interlaced
+                m.vdc_r.draw_counter = m.vdc_r.draw_counter + 1
+                m.vdc_r.prime_draw = false
+                m.vdc_r.draw_active = true
+                m.vdc_r.draw_finished = false
+                if (m.vdc_r.interlaced != 0) && (Vdc.reg(m, 25) & 0x80) != 0 && (m.vdc_r.frame_counter & 1) == 0 {
+                    m.vdc_r.mem_counter_inc = m.vdc_r.screen_text_cols
+                    m.vdc_r.mem_counter = (m.vdc_r.mem_counter + m.vdc_r.mem_counter_inc + m.vdc_r.skip_after_line) & 0x3fff
+                }
+            } else {
+                m.vdc_r.draw_counter_y = (m.vdc_r.draw_counter_y + 1 + m.vdc_r.interlaced) & 0x1f
+                if m.vdc_r.interlaced != 0 {
+                    m.vdc_r.bitmap_counter = (m.vdc_r.bitmap_counter + m.vdc_r.mem_counter_inc + m.vdc_r.skip_after_line) & 0x3fff
+                }
+            }
+        }
+    } else if m.vdc_r.draw_active {
+        if m.vdc_r.draw_counter_latch {
+            // Last raster line of the current character row was just drawn.
+            m.vdc_r.draw_counter_y = ((m.vdc_r.draw_counter_y ^ Vdc.reg(m, 9)) ^ 1) & m.vdc_r.interlaced
+            m.vdc_r.draw_counter = m.vdc_r.draw_counter + 1
+            m.vdc_r.draw_counter_latch = false
+            // First line of the current character row: swap the buffers for
+            // reading vs drawing.
+            m.vdc_r.bufdraw = m.vdc_r.bufdraw ^ 0x100
+            // Increment memory pointers for a new character row.
+            m.vdc_r.mem_counter_inc = m.vdc_r.screen_text_cols
+            m.vdc_r.mem_counter = (m.vdc_r.mem_counter + m.vdc_r.mem_counter_inc + m.vdc_r.skip_after_line) & 0x3fff
+            m.vdc_r.bitmap_counter = (m.vdc_r.bitmap_counter + m.vdc_r.mem_counter_inc + m.vdc_r.skip_after_line) & 0x3fff
+        } else {
+            m.vdc_r.draw_counter_y = (m.vdc_r.draw_counter_y + 1 + m.vdc_r.interlaced) & 0x1f
+            m.vdc_r.bitmap_counter = (m.vdc_r.bitmap_counter + m.vdc_r.mem_counter_inc + m.vdc_r.skip_after_line) & 0x3fff
+        }
+        if m.vdc_r.draw_counter_y == (Vdc.reg(m, 9) & 0x1f)
+            || (m.vdc_r.draw_counter_y + m.vdc_r.interlaced) == (Vdc.reg(m, 9) & 0x1f)
+        {
+            m.vdc_r.draw_counter_latch = true
+        }
+    } else {
+        m.vdc_r.draw_counter_latch = false
+    }
+    m.vdc_r.ycounter = m.vdc_r.draw_counter_y
+    // END drawing section ---------------------------------------------------------
+
+    // Decide if the current raster line is visible, and set the draw mode.
+    if m.vdc_r.vsync {
+        m.vdc_r.video_mode = VDC_MODE_IDLE
+    } else if (Vdc.reg(m, 25) & 0x0f) > ((Vdc.reg(m, 22) >> 4) & 0x0f)
+        || ((Vdc.reg(m, 25) & 0x10) != 0 && (Vdc.reg(m, 25) & 0x0f) == ((Vdc.reg(m, 22) >> 4) & 0x0f))
+    {
+        // Smooth scroll > char width (or 40-col and ==): idle.
+        m.vdc_r.video_mode = VDC_MODE_IDLE
+    } else if (Vdc.reg(m, 34) > Vdc.reg(m, 0) && Vdc.reg(m, 35) <= Vdc.reg(m, 0))
+        || (Vdc.reg(m, 34) == Vdc.reg(m, 35) && Vdc.reg(m, 35) <= Vdc.reg(m, 0))
+    {
+        // Blank line (display enable begin/end).
+        m.vdc_r.video_mode = VDC_MODE_IDLE
+    } else if m.vdc_r.charwidth < 8 {
+        m.vdc_r.video_mode = VDC_MODE_IDLE
+    } else if m.vdc_r.draw_active && m.vdc_r.display_enable {
+        // vdc_set_video_mode: show stuff.
+        if (Vdc.reg(m, 25) & 0x80) != 0 {
+            m.vdc_r.video_mode = VDC_MODE_BITMAP
+        } else {
+            m.vdc_r.video_mode = VDC_MODE_TEXT
+        }
+        if m.vdc_r.draw_counter_y > (Vdc.reg(m, 9) & 0x1f) {
+            m.vdc_r.video_mode = VDC_MODE_IDLE
+        }
+    } else {
+        m.vdc_r.video_mode = VDC_MODE_IDLE
+    }
+
+    // Fill the non-draw buffer half for the next character row during the
+    // start of the current one.
+    if (m.vdc_r.draw_counter_y | m.vdc_r.interlaced) == m.vdc_r.interlaced {
+        Vdc.fill_buf_half(mut m, m.vdc_r.bufdraw ^ 0x100, 0, true)
+    }
+
+    // Actually draw the current raster line.
+    Vdc.render_line(mut m)
+}
+
+// --- line buffer prefetch ------------------------------------------------------
+
+// VICE's prefetch loops (three copies): fill one 256-byte buffer half with
+// screen/attribute bytes for the row starting at `base`, with the j == 82 -> 41
+// chip quirk. `next` reads one row ahead (mem_counter + mem_counter_inc +
+// skip_after_line), as the two restart/latch fills read at mem_counter.
+priv fn Vdc.fill_buf_half(mut m: Machine, half: u64, base: u64, next: bool) {
+    let adr_attr = m.vdc_r.attribute_adr
+    let adr_scrn = m.vdc_r.screen_adr
+    let mc = m.vdc_r.mem_counter
+    let extra = if next { m.vdc_r.mem_counter_inc + m.vdc_r.skip_after_line } else { 0 }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i <= m.vdc_r.mem_counter_inc {
+        if j == 82 {
+            j = 41
+        }
+        m.vdc_r.attrbuf[half | j] = Vdc.ram(m, adr_attr + mc + extra + i)
+        m.vdc_r.scrnbuf[half | j] = Vdc.ram(m, adr_scrn + mc + extra + i)
+        i = i + 1
+        j = j + 1
+    }
+}
+
+// --- rendering (VICE raster_line_emulate, cache disabled) ----------------------
+
+pub fn Vdc.render_line(mut m: Machine) {
+    let base = m.vdc_r.current_line * 856
+    let mode = m.vdc_r.video_mode
+    if mode == VDC_MODE_IDLE {
+        Vdc.draw_idle(mut m, base)
+    } else if mode == VDC_MODE_TEXT {
+        Vdc.draw_text(mut m, base)
+    } else {
+        Vdc.draw_bitmap(mut m, base)
+    }
+    // raster_line_draw_borders: left [0, display_xstart-1], right
+    // [display_xstop, 855], both border_color = regs[26] bits 0-3. (VICE
+    // latches display_xstop at geometry updates; computing it per line from
+    // the same registers gives the same value in steady state and tracks
+    // mid-frame register changes.)
+    let border_color = (Vdc.reg(m, 26) & 0x0f).to_u8()
+    let bw = m.vdc_r.border_width
+    let x: u64 = 0
+    while x < bw && x < 856 {
+        m.vdc_r.frame[base + x] = border_color
+        x = x + 1
+    }
+    let stop = m.vdc_r.border_width + m.vdc_r.charwidth * m.vdc_r.screen_text_cols
+    let xstop = if stop >= 856 { 855 } else { stop }
+    let x2: u64 = xstop
+    while x2 < 856 {
+        m.vdc_r.frame[base + x2] = border_color
+        x2 = x2 + 1
+    }
+    // Advance the raster line; wrap at the canvas height (end of frame).
+    m.vdc_r.current_line = m.vdc_r.current_line + 1
+    if m.vdc_r.current_line == m.vdc_r.canvas_height {
+        m.vdc_r.current_line = 0
+    }
+}
+
+// draw_idle: fill the display area with the background colour (reg 26 bits
+// 0-3), one 8-pixel (16 in double-pixel mode) cell per character.
+priv fn Vdc.draw_idle(mut m: Machine, base: u64) {
+    let bg = (Vdc.reg(m, 26) & 0x0f).to_u8()
+    let dp = (Vdc.reg(m, 25) & 0x10) != 0
+    let step: u64 = if dp { 16 } else { 8 }
+    // (raster.xsmooth is always 0 for the VDC — the draw code uses vdc.xsmooth.)
+    let p = m.vdc_r.border_width
+    let i: u64 = 0
+    while i < m.vdc_r.mem_counter_inc {
+        let k: u64 = 0
+        while k < step {
+            let x = p + k
+            if x < 856 {
+                m.vdc_r.frame[base + x] = bg
+            }
+            k = k + 1
+        }
+        p = p + step
+        i = i + 1
+    }
+}
+
+// draw_std_text: one raster line of text, drawn directly into the framebuffer
+// from the screen/attribute line buffers and the character generator.
+priv fn Vdc.draw_text(mut m: Machine, base: u64) {
+    let attr_mode = (Vdc.reg(m, 25) & 0x40) != 0
+    let dp = (Vdc.reg(m, 25) & 0x10) != 0
+    let cols = m.vdc_r.screen_text_cols
+    let charwidth = m.vdc_r.charwidth
+    let r22 = Vdc.reg(m, 22)
+    let r23 = Vdc.reg(m, 23)
+    let r26 = Vdc.reg(m, 26)
+    let r10 = Vdc.reg(m, 10)
+    let r11 = Vdc.reg(m, 11)
+    // Inter-character spacing: rendered when charwidth exceeds the base 8/16
+    // pixels; the gap bytes are drawn first and the next character overwrites
+    // all but (charwidth - base) of them (VICE's write order, kept as-is).
+    let has_gap: bool = if dp { charwidth > 16 } else { charwidth > 8 }
+    // Cursor address (VICE: cpos = (crsrpos & mask) - screen_adr - mem_counter,
+    // compared per character. All operands are < 2^16, so equality holds
+    // exactly when the character's screen address equals the cursor address;
+    // no 32-bit wrap can fake a match).
+    let cur_adr = m.vdc_r.crsrpos & 0x3fff
+    // Draw masks (calculate_draw_masks).
+    let (dmask, d2mask, semi_test, semi_mask, semi_type) = Vdc.draw_masks(m)
+    // Start pixel (VICE draw_std_text): border + smooth scroll, minus the
+    // inter-character width so the first character's tail lands under the
+    // left border. p is signed: it can run off both ends of the 856px line
+    // (VICE writes into draw-buffer padding there; those pixels are always
+    // covered by the borders afterwards, so we skip them).
+    let off2: u64 = if dp { 2 } else { 0 }
+    let off1: u64 = if dp { 2 } else { 1 }
+    let p: i64 = m.vdc_r.border_width.to_i64() + off2.to_i64()
+        + m.vdc_r.xsmooth.to_i64() * off1.to_i64() - (r22 >> 4).to_i64() * off1.to_i64()
+    let char_index = (m.vdc_r.chargen_adr & 0x3fff) + m.vdc_r.ycounter
+    let npx: u64 = if dp { 16 } else { 8 }
+    let gpx: u64 = if dp { 16 } else { 8 }
+    let goff: u64 = if dp { 16 } else { 8 }
+    let bg_col = (r26 & 0x0f).to_u8()
+    let i: u64 = 0
+    while i < cols {
+        let attr = m.vdc_r.attrbuf[m.vdc_r.bufdraw + i].to_u64()
+        let fg: u64 = 0
+        let bg: u64 = 0
+        if attr_mode {
+            // Attribute mode: background from reg 26, foreground from the
+            // attribute byte's low nibble.
+            fg = attr & 0x0f
+            bg = r26 & 0x0f
+        } else {
+            // Monochrome: both from reg 26.
+            fg = r26 >> 4
+            bg = r26 & 0x0f
+        }
+        let d: u64 = 0
+        if m.vdc_r.ycounter > r23 {
+            // Nothing if > vertical character size.
+            d = 0
+        } else {
+            let c = m.vdc_r.scrnbuf[m.vdc_r.bufdraw + i].to_u64()
+            let alt = if (attr & 0x80) != 0 { 0x100 * m.vdc_r.bytes_per_char } else { 0 }
+            d = Vdc.ram(m, char_index + alt + c * m.vdc_r.bytes_per_char).to_u64()
+        }
+        d = d & dmask
+        let d2: u64 = 0
+        // Underline: pixels-per-char does not apply, but it blinks/reverses
+        // and extends through the inter-character spacing (draw_std_text sets
+        // both d and d2).
+        if m.vdc_r.ycounter == Vdc.reg(m, 29) && (attr & 0x20) != 0 {
+            d = 0xff
+            d2 = 0xff
+        }
+        if m.vdc_r.attribute_blink != 0 && (attr & 0x10) != 0 {
+            d = 0
+            d2 = 0
+        }
+        if (d & semi_test) != 0 {
+            d = d | semi_mask
+            d2 = semi_type
+        }
+        if (attr & 0x40) != 0 {
+            // Per-character reverse.
+            d = d ^ 0xff
+            d2 = d2 ^ 0xff
+        }
+        if cur_adr == m.vdc_r.screen_adr + m.vdc_r.mem_counter + i {
+            // The VDC cursor reverses the character, within its line range,
+            // with the blink pattern from reg 10 bits 5-6.
+            if ((m.vdc_r.frame_counter | 1) & VDC_CRSRBLINK[(r10 >> 5) & 3]) != 0 {
+                if (m.vdc_r.ycounter >= (r10 & 0x1f) && m.vdc_r.ycounter < (r11 & 0x1f))
+                    || (m.vdc_r.ycounter == (r10 & 0x1f) && m.vdc_r.ycounter == (r11 & 0x1f))
+                    || ((r10 & 0x1f) > (r11 & 0x1f)
+                        && (m.vdc_r.ycounter >= (r10 & 0x1f) || m.vdc_r.ycounter < (r11 & 0x1f)))
+                {
+                    d = d ^ 0xff
+                    d2 = d2 ^ 0xff
+                }
+            }
+        }
+        if (Vdc.reg(m, 24) & 0x40) != 0 {
+            // Whole screen reverse.
+            d = d ^ 0xff
+            d2 = d2 ^ 0xff
+        }
+        d2 = d2 & d2mask
+        // Render: each bit of the character byte becomes one pixel (MSB
+        // first), doubled in double-pixel mode; the gap byte d2 renders the
+        // same way after the character.
+        let k: u64 = 0
+        while k < npx {
+            let sh: u64 = if dp { 7 - k / 2 } else { 7 - k }
+            let bit = (d >> sh) & 1
+            let x = p + k.to_i64()
+            if x >= 0 && x < 856 {
+                let col: u64 = if bit != 0 { fg } else { bg }
+                m.vdc_r.frame[base + x.to_u64()] = col.to_u8()
+            }
+            k = k + 1
+        }
+        if has_gap {
+            let k2: u64 = 0
+            while k2 < gpx {
+                let sh2: u64 = if dp { 7 - k2 / 2 } else { 7 - k2 }
+                let bit = (d2 >> sh2) & 1
+                let x = p + goff.to_i64() + k2.to_i64()
+                if x >= 0 && x < 856 {
+                    let col: u64 = if bit != 0 { fg } else { bg }
+                    m.vdc_r.frame[base + x.to_u64()] = col.to_u8()
+                }
+                k2 = k2 + 1
+            }
+        }
+        p = p + charwidth.to_i64()
+        i = i + 1
+    }
+    // Fill the last few pixels of the display with the background colour if
+    // the smooth scroll != character width.
+    let tail_start = p
+    let t: u64 = m.vdc_r.xsmooth
+    while t < (r22 >> 4) {
+        let x = tail_start + (t - m.vdc_r.xsmooth).to_i64()
+        if x >= 0 && x < 856 {
+            m.vdc_r.frame[base + x.to_u64()] = bg_col
+        }
+        t = t + 1
+    }
+}
+
+// draw_std_bitmap: one raster line of bitmap mode. Data comes from the screen
+// buffer at screen_adr + bitmap_counter; colours from reg 26 or the attribute
+// buffer.
+priv fn Vdc.draw_bitmap(mut m: Machine, base: u64) {
+    let attr_mode = (Vdc.reg(m, 25) & 0x40) != 0
+    let dp = (Vdc.reg(m, 25) & 0x10) != 0
+    let cols = m.vdc_r.screen_text_cols
+    let charwidth = m.vdc_r.charwidth
+    let r22 = Vdc.reg(m, 22)
+    let r23 = Vdc.reg(m, 23)
+    let r26 = Vdc.reg(m, 26)
+    let has_gap: bool = if dp { charwidth > 16 } else { charwidth > 8 }
+    let (dmask, d2mask, semi_test, semi_mask, semi_type) = Vdc.draw_masks(m)
+    let off2: u64 = if dp { 2 } else { 0 }
+    let off1: u64 = if dp { 2 } else { 1 }
+    let p: i64 = m.vdc_r.border_width.to_i64() + off2.to_i64()
+        + m.vdc_r.xsmooth.to_i64() * off1.to_i64() - (r22 >> 4).to_i64() * off1.to_i64()
+    let bitmap_index = m.vdc_r.screen_adr + m.vdc_r.bitmap_counter
+    let npx: u64 = 8
+    let gpx: u64 = 8
+    let goff: u64 = 8
+    let i: u64 = 0
+    while i < cols {
+        let attr = m.vdc_r.attrbuf[m.vdc_r.bufdraw + i].to_u64()
+        let fg: u64 = 0
+        let bg: u64 = 0
+        if attr_mode {
+            // VICE's bitmap body lookup: fg = attr & 0x0f, bg = attr >> 4
+            // (the tail fill below uses the opposite nibbles — faithful to
+            // VICE, including this inconsistency).
+            fg = attr & 0x0f
+            bg = (attr >> 4) & 0x0f
+        } else {
+            fg = r26 >> 4
+            bg = r26 & 0x0f
+        }
+        let d: u64 = 0
+        if m.vdc_r.ycounter > r23 {
+            d = 0
+        } else {
+            d = Vdc.ram(m, bitmap_index + i).to_u64()
+        }
+        d = d & dmask
+        let d2: u64 = 0
+        if (d & semi_test) != 0 {
+            d = d | semi_mask
+            d2 = semi_type
+        }
+        if (Vdc.reg(m, 24) & 0x40) != 0 {
+            d = d ^ 0xff
+            d2 = d2 ^ 0xff
+        }
+        d2 = d2 & d2mask
+        if dp {
+            let k: u64 = 0
+            while k < 16 {
+                let bit = (d >> (7 - k / 2)) & 1
+                let x = p + k.to_i64()
+                if x >= 0 && x < 856 {
+                    let col: u64 = if bit != 0 { fg } else { bg }
+                    m.vdc_r.frame[base + x.to_u64()] = col.to_u8()
+                }
+                k = k + 1
+            }
+            if has_gap {
+                let k2: u64 = 0
+                while k2 < 16 {
+                    let bit = (d2 >> (7 - k2 / 2)) & 1
+                    let x = p + 16 + k2.to_i64()
+                    if x >= 0 && x < 856 {
+                        let col: u64 = if bit != 0 { fg } else { bg }
+                        m.vdc_r.frame[base + x.to_u64()] = col.to_u8()
+                    }
+                    k2 = k2 + 1
+                }
+            }
+        } else {
+            let k: u64 = 0
+            while k < 8 {
+                let bit = (d >> (7 - k)) & 1
+                let x = p + k.to_i64()
+                if x >= 0 && x < 856 {
+                    let col: u64 = if bit != 0 { fg } else { bg }
+                    m.vdc_r.frame[base + x.to_u64()] = col.to_u8()
+                }
+                k = k + 1
+            }
+            if has_gap {
+                let k2: u64 = 0
+                while k2 < 8 {
+                    let bit = (d2 >> (7 - k2)) & 1
+                    let x = p + 8 + k2.to_i64()
+                    if x >= 0 && x < 856 {
+                        let col: u64 = if bit != 0 { fg } else { bg }
+                        m.vdc_r.frame[base + x.to_u64()] = col.to_u8()
+                    }
+                    k2 = k2 + 1
+                }
+            }
+        }
+        p = p + charwidth.to_i64()
+        i = i + 1
+    }
+    // Tail: fill the remaining pixels with the (possibly reversed) bitmap
+    // byte at index i == cols.
+    let mut_d = Vdc.ram(m, bitmap_index + i).to_u64()
+    if (Vdc.reg(m, 24) & 0x40) != 0 {
+        mut_d = mut_d ^ 0xff
+    }
+    let tail_attr = m.vdc_r.attrbuf[m.vdc_r.bufdraw + i].to_u64()
+    let tfg: u64 = 0
+    let tbg: u64 = 0
+    if attr_mode {
+        tfg = (tail_attr >> 4) & 0x0f
+        tbg = tail_attr & 0x0f
+    } else {
+        tfg = r26 >> 4
+        tbg = r26 & 0x0f
+    }
+    let t: u64 = m.vdc_r.xsmooth
+    let j: u64 = 0x80
+    while t < (r22 >> 4) {
+        let x = p + (t - m.vdc_r.xsmooth).to_i64()
+        if x >= 0 && x < 856 {
+            let col: u64 = if (mut_d & j) != 0 { tfg } else { tbg }
+            m.vdc_r.frame[base + x.to_u64()] = col.to_u8()
+        }
+        t = t + 1
+        j = j >> 1
+    }
+}
+
+// calculate_draw_masks: returns (dmask, d2mask, semi_gfx_test, semi_gfx_mask,
+// semi_gfx_type) for the current reg 22/25 values.
+priv fn Vdc.draw_masks(m: Machine) -> (u64, u64, u64, u64, u64) {
+    let r22 = Vdc.reg(m, 22)
+    let dp = (Vdc.reg(m, 25) & 0x10) != 0
+    let displayedpixels: u64 = 0
+    let dmask: u64 = 0
+    let d2mask: u64 = 0
+    let semi_test: u64 = 0
+    let semi_mask: u64 = 0
+    let semi_type: u64 = 0
+    if dp {
+        // Half the values for 40-column mode are 0x10 further down the
+        // table, so compensate the lookup.
+        let idx = r22
+        if (r22 & 0x08) == 0 && r22 >= 0x10 {
+            idx = r22 - 0x10
+        }
+        displayedpixels = VDC_DISPLAYEDWIDTH[idx]
+        // (VICE checks displayedpixels < 0; the table has no negative
+        // entries, so the zero case flows through the normal path below.)
+        if (Vdc.reg(m, 25) & 0x20) != 0 || ((r22 >> 4) & 0x0f) == (r22 & 0x0f) {
+            if ((r22 >> 4) & 0x0f) == (r22 & 0x0f) {
+                // Extra weirdness: in 40-col mode if displayed width == total
+                // width, semigfx is enabled either way, width at least 1.
+                if (r22 & 0x0f) <= 8 {
+                    displayedpixels = 1
+                }
+            } else if displayedpixels == 0 {
+                // No width 0 in semigfx mode.
+                displayedpixels = 8
+            }
+            let sti = if displayedpixels > 0 { displayedpixels - 1 } else { 0 }
+            semi_test = VDC_SEMIGFXTEST16[sti]
+            semi_type = VDC_SEMIGFXTYPE[idx]
+        } else {
+            semi_test = 0
+        }
+        dmask = VDC_DISPLAYEDPIXMASK[displayedpixels]
+        if (r22 >> 4) > 8 {
+            d2mask = VDC_DISPLAYEDPIXMASK[(r22 >> 4) - 6]
+        } else {
+            d2mask = 0
+        }
+    } else {
+        displayedpixels = VDC_DISPLAYEDWIDTH[r22]
+        if (Vdc.reg(m, 25) & 0x20) != 0 {
+            if displayedpixels == 0 {
+                displayedpixels = 8
+            }
+            let sti = if displayedpixels > 0 { displayedpixels - 1 } else { 0 }
+            semi_test = VDC_SEMIGFXTEST16[sti]
+            semi_type = VDC_SEMIGFXTYPE[r22]
+        } else {
+            semi_test = 0
+        }
+        dmask = VDC_DISPLAYEDPIXMASK[displayedpixels]
+        if (r22 >> 4) >= 8 {
+            d2mask = VDC_DISPLAYEDPIXMASK[(r22 >> 4) - 6]
+        } else {
+            d2mask = 0
+        }
+    }
+    if displayedpixels > 0 {
+        semi_mask = VDC_SEMIGFXMASK16[displayedpixels - 1]
+    } else {
+        semi_mask = 0
+    }
+    return (dmask, d2mask, semi_test, semi_mask, semi_type)
+}
+
+// --- small helpers -------------------------------------------------------------
+
+pub fn Vdc.reg(m: Machine, n: u64) -> u64 {
+    m.vdc_regs[n].to_u64()
+}
+
+// vdc_ram_read: 16K addressing mode (regs[28] bit 4 clear, no 64K expansion)
+// — the default C128 configuration.
+pub fn Vdc.ram(m: Machine, addr: u64) -> u8 {
+    m.vdc[addr & 0x3fff]
+}
