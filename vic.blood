@@ -255,15 +255,28 @@ pub fn Vic.write(mut vic: Vic, addr: u16, v: u8) {
 // VIC sees 16K selected by CIA2 PA0-1 (inverted); character ROM is mapped
 // at $1000-$1FFF in banks 0 and 2.
 priv fn vic_read(mut m: Machine, vic_addr: u64) -> u8 {
-    let bank = ((m.cia2.port_a ^ 3) & 3).to_u64()
     let a = vic_addr & 0x3fff
-    let v: u8 = if Cart.is_ultimax(m.cart) {
-        if a >= 0x3000 { Cart.vic_romh_read(m.cart, a) }
-        else { m.ram[bank * 16384 + a] }
-    } else if (bank == 0 || bank == 2) && a >= 0x1000 && a < 0x2000 && m.chargen.len() >= 4096 {
-        m.chargen[a - 0x1000]
+    let v: u8 = if m.is_c128 {
+        // C128: vbank is always 0; the fetch base is vic_ram_base (bit 6 of
+        // $D506). The chargen window is mode-dependent (set in
+        // c128_update_config): C64 mode $1000-$1FFF always, C128 mode
+        // $1000-$1FFF unless the 40/80 key disables it. Hits go to the
+        // character ROM at chargen_ptr; misses to RAM at vic_ram_base.
+        if (a.to_i32() & m.chargen_mask) == m.chargen_value {
+            m.chargen[(m.chargen_ptr + (a.to_i32() & 0xfff)).to_u64()]
+        } else {
+            m.ram128[(m.vic_ram_base + a.to_i32()).to_u64()]
+        }
     } else {
-        m.ram[bank * 16384 + a]
+        let bank = ((m.cia2.port_a ^ 3) & 3).to_u64()
+        if Cart.is_ultimax(m.cart) {
+            if a >= 0x3000 { Cart.vic_romh_read(m.cart, a) }
+            else { m.ram[bank * 16384 + a] }
+        } else if (bank == 0 || bank == 2) && a >= 0x1000 && a < 0x2000 && m.chargen.len() >= 4096 {
+            m.chargen[a - 0x1000]
+        } else {
+            m.ram[bank * 16384 + a]
+        }
     }
     m.vic.last_bus = v
     v
@@ -734,7 +747,11 @@ priv fn step_cycle(mut m: Machine) {
         let screen_base = (m.vic.regs[0x18] >> 4).to_u64() * 1024
         let vc = m.vic.mem_counter & 0x3ff
         m.vic.vbuf[m.vic.vmli] = vic_read(mut m, screen_base + vc)
-        m.vic.cbuf[m.vic.vmli] = m.color[vc] & 0x0f
+        m.vic.cbuf[m.vic.vmli] = if m.is_c128 {
+            m.color128[(m.color_vic_off + vc.to_i32()).to_u64()] & 0x0f
+        } else {
+            m.color[vc] & 0x0f
+        }
     }
 
     // 8. Sprite pointer & DMA fetches (VICE viciisc/vicii-chip-model.c).

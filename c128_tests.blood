@@ -1,0 +1,934 @@
+namespace bloodC64
+
+// C128 diagnostics + phase-1 tests. Boot is verified empirically: the
+// C128 KERNAL's default boot runs 80-column C128 mode with the screen in
+// VDC RAM (the P1 stub has no renderer), so the READY prompt is NOT at
+// $0400 in CPU RAM until the machine switches to C64 mode.
+
+priv fn hx2(v: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (v >> 4) & 15
+    let lo = v & 15
+    let o = ""
+    o.push(digits[hi..hi + 1])
+    o.push(digits[lo..lo + 1])
+    o
+}
+
+priv fn hx4(v: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let o = ""
+    let d3 = (v >> 12) & 15
+    let d2 = (v >> 8) & 15
+    let d1 = (v >> 4) & 15
+    let d0 = v & 15
+    o.push(digits[d3..d3 + 1])
+    o.push(digits[d2..d2 + 1])
+    o.push(digits[d1..d1 + 1])
+    o.push(digits[d0..d0 + 1])
+    o
+}
+
+priv fn c128_fresh() -> Machine needs { std.sys.Fs } fails { std.sys.IoError } {
+    let roms = fc_find_c128_roms(".")
+    assert fc_c128_roms_complete(roms)
+    let basic64 = std.sys.Fs.read(roms.basic64)?
+    let kernal64 = std.sys.Fs.read(roms.kernal64)?
+    let chargen = std.sys.Fs.read(roms.chargen)?
+    let basiclo = std.sys.Fs.read(roms.basiclo)?
+    let basichi = std.sys.Fs.read(roms.basichi)?
+    let k128 = std.sys.Fs.read(roms.kernal)?
+    Machine.new_c128(model_for(.Pal), basic64, kernal64, chargen, basiclo, basichi, k128, true)
+}
+
+priv fn c128_boot(mut m: Machine, frames: u64) fails { std.NotFound, std.Malformed } {
+    for _ in 0..frames { Machine.run_frame(mut m)? }
+}
+
+test "c128 diag: direct ram write/read" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        Machine.write(mut m, 0x0200, 0x42)
+        assert Machine.read(mut m, 0x0200) == 0x42
+        Machine.write(mut m, 0x0102, 0x33)
+        assert Machine.read(mut m, 0x0102) == 0x33
+        Machine.write(mut m, 0x2000, 0x55)
+        assert Machine.read(mut m, 0x2000) == 0x55
+        // $8000: mmu[0]=0 -> BASIC ROM reads, RAM writes (VICE basic_store).
+        Machine.write(mut m, 0x8000, 0x66)
+        assert m.ram128[0x8000] == 0x66
+        // Zero page target: $0002-$00FF -> ram128[$0002..]
+        Machine.write(mut m, 0x0318, 0x34)
+        Machine.write(mut m, 0x0319, 0x12)
+        assert m.ram128[0x318] == 0x34
+        assert m.ram128[0x319] == 0x12
+        // Stack page
+        Machine.write(mut m, 0x01FE, 0x77)
+        assert m.ram128[0x1fe] == 0x77
+        std.sys.Stdio.eprintln("unit ram ok")
+        assert true
+    }
+}
+
+test "c128 diag: mmu registers" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // mmu[0] = 0: $D500-$D50B read/write.
+        Machine.write(mut m, 0xd501, 0xab)
+        assert Machine.read(mut m, 0xd501) == 0xab
+        Machine.write(mut m, 0xd505, 0x30)
+        // peek: (mmu[5] & 0x0f) | 0x30 (no cart: GAME/EXROM read high) |
+        // bit 7 (40/80 key: 0 = down = 80 columns, the power-up default).
+        assert Machine.read(mut m, 0xd505) == 0x30
+        m.c128_40col = true
+        assert Machine.read(mut m, 0xd505) == 0xb0 // key up: bit 7 = 40 columns
+        m.c128_40col = false
+        assert !m.c64_mode
+        // mmu[5] bit 6 -> C64 mode.
+        Machine.write(mut m, 0xd505, 0x70)
+        assert m.c64_mode
+        assert m.c64_mode_bank == 0 // (mmu[0] >> 6) & 1
+        // Back to C128 mode is impossible from C64 mode ($D5 open bus) —
+        // verify $D505 writes are ignored now.
+        Machine.write(mut m, 0xd505, 0x30)
+        assert m.c64_mode
+        std.sys.Stdio.eprintln("unit mmu ok")
+        assert true
+    }
+}
+
+// Bank switching + ROM banking (VICE c128meminit.c map, mmu[0] indexed).
+test "c128: unit bank + ROM banking" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // mmu[0] = 0: RAM bank 0; $4000-$CFFF ROM reads / RAM writes;
+        // $E000-$FFFF KERNAL ROM reads.
+        Machine.write(mut m, 0x0200, 0x42)
+        assert Machine.read(mut m, 0x0200) == 0x42
+        assert m.ram128[0x200] == 0x42
+        // $C000 editor ROM: reads from c128_basic_rom, writes hit RAM.
+        Machine.write(mut m, 0xc000, 0x5a)
+        assert m.ram128[0xc000] == 0x5a
+        assert Machine.read(mut m, 0xc000) == m.c128_basic_rom[0x8000]
+        // $4000 lo BASIC / $8000 hi BASIC / $E000 KERNAL.
+        assert Machine.read(mut m, 0x4000) == m.c128_basic_rom[0]
+        assert Machine.read(mut m, 0x8000) == m.c128_basic_rom[0x4000]
+        assert Machine.read(mut m, 0xe000) == m.c128_kernal_rom[0]
+        assert Machine.read(mut m, 0xffff) == m.c128_kernal_rom[0x1fff]
+        // $FFFC/$FFFD reset vector: $FF3D (from the ROM image).
+        let vec: u64 = Machine.read(mut m, 0xfffc).to_u64() | (Machine.read(mut m, 0xfffd).to_u64() << 8)
+        assert vec == 0xff3d
+        // mmu[0] bit 6: RAM bank 1 — $0200 now hits ram128[$10200].
+        Machine.write(mut m, 0xd500, 0x40)
+        assert m.mmu[0] == 0x40
+        Machine.write(mut m, 0x0200, 0x99)
+        assert m.ram128[0x10200] == 0x99
+        assert Machine.read(mut m, 0x0200) == 0x99
+        assert m.ram128[0x200] == 0x42 // bank 0 untouched
+        // Back to bank 0.
+        Machine.write(mut m, 0xd500, 0x00)
+        assert Machine.read(mut m, 0x0200) == 0x42
+        std.sys.Stdio.eprintln("unit bank ok")
+        assert true
+    }
+}
+
+// $D5xx window + $FF00-$FF04 aliasing/latches (VICE mmu_peek/mmu_store/
+// mmu_ffxx_store): RAW stores below $0B, latched P0H/P1H, $FF01-$FF04
+// reload mmu[0] from mmu[1..4] ignoring the written value.
+test "c128: unit mmu window" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // Raw registers read back as written.
+        Machine.write(mut m, 0xd501, 0xab)
+        assert Machine.read(mut m, 0xd501) == 0xab
+        Machine.write(mut m, 0xd507, 0x11)
+        assert Machine.read(mut m, 0xd507) == 0x11
+        assert m.page_zero == 0x11
+        // Reg 8/10: writes latch, mmu[8]/mmu[10] unchanged until committed;
+        // reads return mmu[8]/mmu[10] | 0xf0.
+        Machine.write(mut m, 0xd508, 0xa5)
+        assert m.mmu_p0h == 0xa5
+        assert Machine.read(mut m, 0xd508) == 0xf0
+        Machine.write(mut m, 0xd507, 0x02) // any write commits the latch
+        assert m.mmu[8] == 0xa5
+        assert m.page_zero == 0x02
+        assert Machine.read(mut m, 0xd508) == 0xf5 // 0xa5 | 0xf0
+        // Reg 11 always reads 0x20; $0C and above read 0xff.
+        assert Machine.read(mut m, 0xd50b) == 0x20
+        assert Machine.read(mut m, 0xd50c) == 0xff
+        // $FF00/$FF01 raw readback of mmu[0]/mmu[1].
+        assert Machine.read(mut m, 0xff00) == 0x00
+        assert Machine.read(mut m, 0xff01) == 0xab
+        // $FF00 write = RAM bank select.
+        Machine.write(mut m, 0xff00, 0x03)
+        assert m.mmu[0] == 0x03
+        assert Machine.read(mut m, 0xff00) == 0x03
+        // $FF01-$FF04 writes reload mmu[0] from mmu[1..4] (data ignored).
+        // mmu[2] must be set while I/O is selected (mmu[0] bit 0 = 0): with
+        // bit 0 set, $D5 is no longer the MMU window (VICE c128meminit maps
+        // the MMU only when mmu[0] bit 0 = 0).
+        Machine.write(mut m, 0xff00, 0x00) // I/O back on
+        Machine.write(mut m, 0xd502, 0x05) // mmu[2] = 5
+        Machine.write(mut m, 0xff00, 0x03) // bank 3 again
+        Machine.write(mut m, 0xff02, 0xff) // reload mmu[0] from mmu[2]
+        assert m.mmu[0] == 0x05
+        // With I/O off (bit 0 set), $D5 writes bypass the MMU entirely.
+        Machine.write(mut m, 0xff00, 0x01) // I/O off
+        Machine.write(mut m, 0xd502, 0x77) // function-ROM/RAM path, not the MMU
+        assert m.mmu[2].to_u64() == 5      // unchanged
+        // Reset defaults: mmu[9] = 1, stack page targets $0100.
+        assert m.mmu[9] == 1
+        assert m.page_one == 1
+        std.sys.Stdio.eprintln("unit mmu window ok")
+        assert true
+    }
+}
+
+// Parallel port at $00/$01 (VICE c64pla_config_changed, pull-up 0x57) and the
+// color-RAM half selection it drives (mem_update_config: pport bit 0 -> CPU
+// half, bit 1 -> VIC half).
+test "c128: unit pport" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // All inputs: readback = pull-up 0x57.
+        assert Machine.read(mut m, 0x0000) == 0
+        assert Machine.read(mut m, 0x0001) == 0x57
+        // All outputs, drive data: readback follows.
+        Machine.write(mut m, 0x0000, 0xff)
+        Machine.write(mut m, 0x0001, 0xa5)
+        assert Machine.read(mut m, 0x0000) == 0xff
+        assert Machine.read(mut m, 0x0001) == 0xa5
+        // config64 = ((dir ^ 0xff) | data) & 7.
+        assert m.config64 == 5
+        // Drive bit 0 low as an output: readback bit 0 clears -> the CPU color
+        // half switches to the upper 1K.
+        Machine.write(mut m, 0x0001, 0xa4)
+        assert (m.pport_data_read & 1) == 0
+        assert m.color_cpu_off == 0x400
+        Machine.write(mut m, 0x0001, 0xa5)
+        assert m.color_cpu_off == 0
+        std.sys.Stdio.eprintln("unit pport ok")
+        assert true
+    }
+}
+
+// $D800-$DBFF color-RAM window (VICE c128mem.c colorram_read/store): writes
+// keep the low nibble, reads OR in phi1, 1K halves selected by pport bit 0.
+test "c128: unit color RAM window" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // Writes keep the low nibble (VICE colorram_store: value & 0x0f).
+        Machine.write(mut m, 0xd800, 0x5e)
+        assert m.color128[0] == 0x0e
+        // Reads OR in the open-bus upper nibble (VICE: phi1 & 0xf0). A fresh
+        // machine has last_bus = $ff, so the upper nibble reads back as $f0.
+        assert Machine.read(mut m, 0xd800) == 0xfe
+        m.vic.last_bus = 0
+        assert Machine.read(mut m, 0xd800) == 0x0e // bus idle low: low nibble only
+        Machine.write(mut m, 0xd801, 0x07)
+        assert m.color128[1] == 0x07
+        // The window is one 1K half (addr & 0x3ff): $D900 is a different
+        // byte at offset $100, not a mirror of $D800.
+        Machine.write(mut m, 0xd900, 0x02)
+        assert m.color128[0x100] == 0x02
+        assert m.color128[0] == 0x0e
+        // CPU half via pport bit 0 (driven low as an output).
+        Machine.write(mut m, 0x0000, 0x01)
+        Machine.write(mut m, 0x0001, 0x00)
+        assert m.color_cpu_off == 0x400
+        Machine.write(mut m, 0xd800, 0x03)
+        assert m.color128[0x400] == 0x03
+        assert m.color128[0] == 0x0e // half 0 untouched
+        assert Machine.read(mut m, 0xd800) == 0x03
+        std.sys.Stdio.eprintln("unit colorram ok")
+        assert true
+    }
+}
+
+// VDC stub (VICE vdc-mem.c): status byte, register pointer, reg-31 data
+// read/write with pointer increment, reg-30 fill/copy (vdc_perform_fillcopy).
+test "c128: unit VDC stub" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // Even read = status: rev 1 | ready | in border (display off).
+        assert Machine.read(mut m, 0xd600) == 0xa1
+        // Register pointer writes mask to 0x3f.
+        Machine.write(mut m, 0xd600, 0x5f)
+        assert m.vdc_update_reg == 31
+        // Update address $0400 via regs 18/19, then reg-31 data writes.
+        Machine.write(mut m, 0xd600, 18)
+        Machine.write(mut m, 0xd601, 0x04)
+        Machine.write(mut m, 0xd600, 19)
+        Machine.write(mut m, 0xd601, 0x00)
+        Machine.write(mut m, 0xd600, 31)
+        Machine.write(mut m, 0xd601, 0x41) // 'A' at $0400
+        assert m.vdc[0x400] == 0x41
+        assert (m.vdc_regs[18].to_u64() << 8) | m.vdc_regs[19].to_u64() == 0x401
+        // Reg-31 read returns the byte at the pointer and increments it.
+        Machine.write(mut m, 0xd600, 31)
+        assert Machine.read(mut m, 0xd601) == 0x00 // $0401: power-up odd = 0
+        assert (m.vdc_regs[18].to_u64() << 8) | m.vdc_regs[19].to_u64() == 0x402
+        // Register readback (masked): reg 5 reads back with 0xe0 set.
+        Machine.write(mut m, 0xd600, 5)
+        assert (Machine.read(mut m, 0xd601) & 0xe0) == 0xe0
+        // Fill: reg 31 = data, a reg-30 write fills blklen bytes at the
+        // update address (VICE vdc_perform_fillcopy) and advances it.
+        Machine.write(mut m, 0xd600, 31)
+        Machine.write(mut m, 0xd601, 0x20) // stores $0402 = 0x20, ptr -> $0403
+        Machine.write(mut m, 0xd600, 30)
+        Machine.write(mut m, 0xd601, 0x04) // fill 4 more bytes
+        assert m.vdc[0x402] == 0x20 && m.vdc[0x403] == 0x20 && m.vdc[0x406] == 0x20
+        assert (m.vdc_regs[18].to_u64() << 8) | m.vdc_regs[19].to_u64() == 0x407
+        // Copy: reg 24 bit 7 + source regs 32/33; regs 31/32/33 advance.
+        Machine.write(mut m, 0xd600, 24)
+        Machine.write(mut m, 0xd601, 0x80)
+        Machine.write(mut m, 0xd600, 32)
+        Machine.write(mut m, 0xd601, 0x04) // src hi = $0400
+        Machine.write(mut m, 0xd600, 33)
+        Machine.write(mut m, 0xd601, 0x00)
+        Machine.write(mut m, 0xd600, 30)
+        Machine.write(mut m, 0xd601, 0x02) // copy 2 bytes to $0407/$0408
+        assert m.vdc[0x407] == 0x41 // copied from $0400
+        assert m.vdc[0x408] == 0x00 // copied from $0401
+        assert (m.vdc_regs[18].to_u64() << 8) | m.vdc_regs[19].to_u64() == 0x409
+        assert m.vdc_regs[32].to_u64() == 0x04 && m.vdc_regs[33].to_u64() == 0x02
+        std.sys.Stdio.eprintln("unit vdc ok")
+        assert true
+    }
+}
+
+// Phase-1 boot smoke: cold start to the KERNAL input-idle loop. Asserts the
+// stable idle state ($C25E wait, empty input queues, 80-column VDC mode), the
+// MMU register file and the KERNAL/BASIC vectors after cold start, and the
+// banner text landing in VDC screen RAM (not in the 40-column RAM screen).
+test "c128: P1 boot smoke" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        let i: u64 = 0
+        let idle: u64 = 0
+        while i < 600000 {
+            i = i + 1
+            if (m.cpu.pc & 0xffff) == 0xc25e { idle = 1; break }
+            Machine.step(mut m)?
+        }
+        assert idle == 1
+        // Stable idle: the $C25E/$C260/$C262 wait loop runs, pc stays inside.
+        let k: u64 = 0
+        while k < 200 {
+            k = k + 1
+            Machine.step(mut m)?
+            let pc16 = (m.cpu.pc & 0xffff)
+            assert pc16 == 0xc25e || pc16 == 0xc260 || pc16 == 0xc262
+        }
+        // Input queues empty, editor parked in the wait loop.
+        assert !m.c64_mode
+        assert Machine.read(mut m, 0x00d0) == 0
+        assert Machine.read(mut m, 0x00d1) == 0
+        assert Machine.read(mut m, 0x009a) == 3
+        assert Machine.read(mut m, 0x0a21) == 0
+        // 80-column VDC mode (the 40/80 key reads down at power-up).
+        assert Machine.read(mut m, 0x00d7) == 0x80
+        // MMU register file after BASIC + KERNAL init.
+        // mmu[5] ends at $37, NOT $B7: the KERNAL CIA1 serial toggle
+        // (LDA $D505 / AND #$F7 / STA $D505 at $E5D2/$E5DB) re-stores the
+        // *peek* (bit 7 = 0, key down = 80 columns) over the $BF raw stored
+        // at cold start. VICE ends at $B7 only because its 40/80 key reads
+        // as up by default; bit 7 of the RAW value is never consulted again.
+        let want: Vec<u64> = [0x00, 0x3f, 0x7f, 0x01, 0x41, 0x37, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00]
+        for j in 0..12 {
+            assert m.mmu[j].to_u64() == want[j]
+        }
+        // Vectors set during cold start.
+        assert Machine.read(mut m, 0x0300) == 0x3f && Machine.read(mut m, 0x0301) == 0x4d
+        assert Machine.read(mut m, 0x0302) == 0xc6 && Machine.read(mut m, 0x0303) == 0x4d
+        assert Machine.read(mut m, 0x0314) == 0x65 && Machine.read(mut m, 0x0315) == 0xfa
+        assert Machine.read(mut m, 0x0322) == 0x26 && Machine.read(mut m, 0x0323) == 0xf2
+        assert Machine.read(mut m, 0x0324) == 0x06 && Machine.read(mut m, 0x0325) == 0xef
+        assert Machine.read(mut m, 0x0326) == 0x79 && Machine.read(mut m, 0x0327) == 0xef
+        assert Machine.read(mut m, 0x0a00) == 0x03 && Machine.read(mut m, 0x0a01) == 0x40 && Machine.read(mut m, 0x0a02) == 0xa5
+        // Banner text in VDC screen RAM (screen codes: A=$01 .. Z=$1a,
+        // space = $20); the 40-column RAM screen must NOT hold it.
+        let pat: Vec<u64> = [0x03, 0x0f, 0x0d, 0x0d, 0x0f, 0x04, 0x0f, 0x12, 0x05, 0x20, 0x02, 0x01, 0x13, 0x09, 0x03]
+        let vfound: u64 = 0
+        let vbase: u64 = 0
+        while vbase < 0x4000 {
+            let ok: u64 = 1
+            let q: u64 = 0
+            while q < 15 {
+                if m.vdc[(vbase + q) & 0x3fff].to_u64() != pat[q] { ok = 0 }
+                q = q + 1
+            }
+            if ok == 1 { vfound = vfound + 1 }
+            vbase = vbase + 1
+        }
+        assert vfound >= 1
+        let rfound: u64 = 0
+        let rbase: u64 = 0
+        while rbase < 0x20000 {
+            let ok: u64 = 1
+            let q: u64 = 0
+            while q < 15 {
+                if m.ram128[(rbase + q) & 0x1ffff].to_u64() != pat[q] { ok = 0 }
+                q = q + 1
+            }
+            if ok == 1 { rfound = rfound + 1 }
+            rbase = rbase + 1
+        }
+        assert rfound == 0
+        std.sys.Stdio.eprintln("P1 boot smoke ok: ${i} instrs to idle")
+        assert true
+    }
+}
+
+test "c128 diag: trace" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        c128_boot(mut m, 100)?
+        // Instruction-level trace from here.
+        for i in 0..120 {
+            let pc16 = (m.cpu.pc & 0xffff).to_u64()
+            let op = Machine.read(mut m, pc16.to_u16())
+            let cm: u64 = if m.c64_mode { 1 } else { 0 }
+            std.sys.Stdio.eprintln("t${i}: pc=${hx2(pc16 >> 8)}${hx2(pc16 & 0xff)} op=${hx2(op.to_u64())} a=${hx2(m.cpu.a.to_u64())} x=${hx2(m.cpu.x.to_u64())} sp=${hx2(m.cpu.sp.to_u64())} c64=${cm}")
+            Machine.step(mut m)?
+        }
+        assert true
+    }
+}
+
+test "c128 diag: boot state" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        for stage in 1..13 {
+            c128_boot(mut m, 25)?
+            let cm: u64 = if m.c64_mode { 1 } else { 0 }
+            std.sys.Stdio.eprintln("stage ${stage}: pc=${hx2((m.cpu.pc >> 8).to_u64())}${hx2((m.cpu.pc & 0xff).to_u64())} sp=${hx2(m.cpu.sp.to_u64())} a=${hx2(m.cpu.a.to_u64())} c64=${cm} mmu5=${hx2(m.mmu[5].to_u64())} mmu0=${hx2(m.mmu[0].to_u64())} mmu6=${hx2(m.mmu[6].to_u64())} ram0200=${hx2(m.ram128[0x200].to_u64())} ram0400=${hx2(m.ram128[0x400].to_u64())} ram0102=${hx2(m.ram128[0x102].to_u64())}")
+        }
+        let cm: u64 = if m.c64_mode { 1 } else { 0 }
+        let out = "pc=${hx2((m.cpu.pc >> 8).to_u64())}${hx2((m.cpu.pc & 0xff).to_u64())} a=${hx2(m.cpu.a.to_u64())} x=${hx2(m.cpu.x.to_u64())} y=${hx2(m.cpu.y.to_u64())} sp=${hx2(m.cpu.sp.to_u64())}\n"
+        let mmu_s = "mmu:"
+        for i in 0..12 {
+            mmu_s.push(" ${hx2(m.mmu[i].to_u64())}")
+        }
+        std.sys.Stdio.eprintln(out)
+        std.sys.Stdio.eprintln(mmu_s)
+        std.sys.Stdio.eprintln("c64_mode=${cm} config64=${m.config64} vic_ram_base=${m.vic_ram_base} chargen_ptr=${m.chargen_ptr} chargen_window=${hx2(m.chargen_mask.to_u64())}/${hx2(m.chargen_value.to_u64())}")
+        std.sys.Stdio.eprintln("page0=${m.page_zero} page1=${m.page_one} bottom_shared=${m.bottom_shared} top_shared=${m.top_shared_limit}")
+        std.sys.Stdio.eprintln("pport dir=${hx2(m.pport_dir.to_u64())} data=${hx2(m.pport_data.to_u64())} dout=${hx2(m.pport_data_out.to_u64())} dread=${hx2(m.pport_data_read.to_u64())}")
+        for bank in 0..2 {
+            let base = bank * 65536
+            let row = "ram bank${bank}:"
+            for a in [0x0000u64, 0x0001, 0x0002, 0x0400, 0x0401, 0x1000, 0x2000] {
+                row.push(" ${hx2(m.ram128[base + a].to_u64())}")
+            }
+            std.sys.Stdio.eprintln(row)
+        }
+        assert true
+    }
+}
+
+// Path trace: record every PC from reset into a ring buffer and stop at the
+// first $C25E hit, so we see the exact call chain into the editor wait loop.
+test "c128 diag: path trace" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        let hist: Vec<u64> = Vec.new()
+        let cap: u64 = 4096
+        let n: u64 = 0
+        let head: Vec<u64> = Vec.new()
+        let i: u64 = 0
+        let hit: u64 = 0
+        while i < 3000000 {
+            i = i + 1
+            let pc16 = (m.cpu.pc & 0xffff)
+            if n < 120 { head.push(pc16.to_u64()) }
+            if n < cap {
+                hist.push(pc16.to_u64())
+            } else {
+                hist[n & (cap - 1)] = pc16.to_u64()
+            }
+            n = n + 1
+            if pc16 == 0xc25e { hit = 1; break }
+            Machine.step(mut m)?
+        }
+        std.sys.Stdio.eprintln("stopped after ${i} instrs, hit=${hit} pc=${hx2((m.cpu.pc >> 8).to_u64())}${hx2((m.cpu.pc & 0xff).to_u64())}")
+        std.sys.Stdio.eprintln("a=${hx2(m.cpu.a.to_u64())} x=${hx2(m.cpu.x.to_u64())} y=${hx2(m.cpu.y.to_u64())} sp=${hx2(m.cpu.sp.to_u64())}")
+        std.sys.Stdio.eprintln("first 120 PCs:")
+        for k in 0u64..120 {
+            std.sys.Stdio.eprintln("  [${k}] ${hx2(head[k] >> 8)}${hx2(head[k] & 0xff)}")
+        }
+        let start = if n > 400 { n - 400 } else { 0 }
+        std.sys.Stdio.eprintln("last PCs before hit:")
+        for k in start..n {
+            let idx = k & (cap - 1)
+            let p = hist[idx]
+            std.sys.Stdio.eprintln("  ${hx2(p >> 8)}${hx2(p & 0xff)}")
+        }
+        let v = "vectors:"
+        for a in [0x0302u64, 0x0303, 0x0322, 0x0323, 0x0324, 0x0325, 0x0a00, 0x0a01, 0x0a02, 0x0a04] {
+            v.push(" [${hx2(a)}]=${hx2(Machine.read(mut m, a.to_u16()).to_u64())}")
+        }
+        std.sys.Stdio.eprintln(v)
+        assert hit == 1 // must reach the editor input wait, not run off
+    }
+}
+
+// mmu write trace: single-step from reset and report every change to any mmu[]
+// slot with the PC that caused it, so unexpected rewrites are pinpointed.
+test "c128 diag: mmu write trace" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        let prev: Vec<u64> = Vec.new()
+        for j in 0..12 { prev.push(m.mmu[j].to_u64()) }
+        let i: u64 = 0
+        let hits: u64 = 0
+        while i < 2000000 {
+            i = i + 1
+            let pc16 = (m.cpu.pc & 0xffff).to_u64()
+            if pc16 == 0xc25e { break }
+            Machine.step(mut m)?
+            for j in 1u64..12 {
+                let now = m.mmu[j].to_u64()
+                if now != prev[j] {
+                    hits = hits + 1
+                    if hits < 80 {
+                        std.sys.Stdio.eprintln("instr ${i} pc=${hx2(pc16 >> 8)}${hx2(pc16 & 0xff)} mmu[${j}] ${hx2(prev[j])}->${hx2(now)}")
+                    }
+                    prev[j] = now
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("done: ${i} instrs, ${hits} mmu writes, pc=${hx2((m.cpu.pc >> 8).to_u64())}${hx2((m.cpu.pc & 0xff).to_u64())}")
+        let mmu_s = "final mmu:"
+        for j in 0..12 { mmu_s.push(" ${hx2(m.mmu[j].to_u64())}") }
+        std.sys.Stdio.eprintln(mmu_s)
+        // Final register file after BASIC + KERNAL init (see P1 boot smoke).
+        // mmu[5] ends at $37, NOT $B7: the KERNAL CIA1 serial toggle
+        // (LDA $D505 / AND #$F7 / STA $D505 at $E5D2/$E5DB) re-stores the
+        // *peek* (bit 7 = 0, key down = 80 columns) over the $BF raw stored
+        // at cold start. VICE ends at $B7 only because its 40/80 key reads
+        // as up by default; bit 7 of the RAW value is never consulted again.
+        let want: Vec<u64> = [0x00, 0x3f, 0x7f, 0x01, 0x41, 0x37, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00]
+        for j in 0..12 { assert m.mmu[j].to_u64() == want[j] }
+    }
+}
+
+// VDC layout probe: dump the first rows raw and locate the READY screen codes.
+test "c128 diag: vdc layout" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        c128_boot(mut m, 300)?
+        // First 160 VDC bytes raw (2 rows of 80 in interleaved mode).
+        for row in 0u64..2 {
+            let line = "row"
+            for col in 0u64..80 {
+                let b = m.vdc[row * 80 + col]
+                line.push(hx2(b.to_u64()))
+                if col & 7 == 7 { line.push(" ") }
+            }
+            std.sys.Stdio.eprintln(line)
+        }
+        // Search for READY = 12 05 01 04 19, contiguous and interleaved.
+        let pat: Vec<u64> = Vec.new()
+        pat.push(0x12); pat.push(0x05); pat.push(0x01); pat.push(0x04); pat.push(0x19)
+        for start in 0u64..16384 {
+            let ok: u64 = 1
+            for k in 0u64..5 {
+                if m.vdc[start + k].to_u64() != pat[k] { ok = 0; break }
+            }
+            if ok == 1 { std.sys.Stdio.eprintln("READY contiguous at ${start}") }
+            let ok2: u64 = 1
+            for k in 0u64..5 {
+                if m.vdc[start + k * 2].to_u64() != pat[k] { ok2 = 0; break }
+            }
+            if ok2 == 1 { std.sys.Stdio.eprintln("READY interleaved at ${start}") }
+        }
+        // Where is the first non-00/non-20 byte?
+        let first: i32 = -1
+        for i in 0..16384 {
+            let b = m.vdc[i]
+            if b != 0 && b != 0x20 { first = i.to_i32(); break }
+        }
+        std.sys.Stdio.eprintln("first text byte at ${first}")
+        // Non-blank histogram per 4K region (where does the text live?).
+        for r in 0u64..4 {
+            let cnt: u64 = 0
+            for i in 0..4096 {
+                let b = m.vdc[r * 4096 + i]
+                if b != 0 && b != 0x20 { cnt = cnt + 1 }
+            }
+            std.sys.Stdio.eprintln("region ${r} (${r * 4096}-${r * 4096 + 4095}): ${cnt} non-blank")
+        }
+        // Value histogram (every value with count > 0).
+        for v in 0u64..256 {
+            let cnt: u64 = 0
+            for i in 0..16384 {
+                if m.vdc[i].to_u64() == v { cnt = cnt + 1 }
+            }
+            if cnt > 0 { std.sys.Stdio.eprintln("value ${hx2(v)}: ${cnt}") }
+        }
+        // 512-byte block map: dominant value per block.
+        for blk in 0u64..32 {
+            let counts: Vec<u64> = Vec.new()
+            for j in 0..256 { counts.push(0) }
+            for i in 0..512 {
+                let v = m.vdc[blk * 512 + i].to_u64()
+                counts[v] = counts[v] + 1
+            }
+            // top 2 values
+            let b1: u64 = 0
+            let b2: u64 = 0
+            let v1: u64 = 0
+            let v2: u64 = 0
+            for j in 0..256 {
+                if counts[j] > b1 { b2 = b1; v2 = v1; b1 = counts[j]; v1 = j }
+                else if counts[j] > b2 { b2 = counts[j]; v2 = j }
+            }
+            std.sys.Stdio.eprintln("blk ${hx2(blk)} (${blk * 512}): ${hx2(v1)}x${b1} ${hx2(v2)}x${b2}")
+        }
+        assert true
+    }
+}
+
+// VDC write-stream trace: single-step from reset; after each step compare the
+// VDC update pointer (regs 18/19). A +1 advance means a reg-31 data write —
+// read back the byte stored at the old pointer. Any other change is an explicit
+// pointer set or a fill/copy (reg 30). Runs are summarized per (pc, kind).
+test "c128 diag: vdc write trace" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        // Event packing: kind<<56 | val<<48 | pc<<32 | new_ptr<<16 | old_ptr
+        // kind: 1 = reg-31 write (val = byte), 2 = fill/copy (val = reg31, new_ptr slot = wordcount).
+        let log: Vec<u64> = Vec.new()
+        let prev_ptr: u64 = (m.vdc_regs[18].to_u64() << 8) | m.vdc_regs[19].to_u64()
+        let prev_r30: u64 = m.vdc_regs[30].to_u64()
+        let i: u64 = 0
+        let n: u64 = 0
+        while i < 3000000 {
+            i = i + 1
+            if (m.cpu.pc & 0xffff) == 0xc25e { break }
+            Machine.step(mut m)?
+            let cur_ptr = (m.vdc_regs[18].to_u64() << 8) | m.vdc_regs[19].to_u64()
+            let cur_r30 = m.vdc_regs[30].to_u64()
+            if cur_r30 != prev_r30 && n < 30000 {
+                n = n + 1
+                let e = (2u64 << 56) | (m.vdc_regs[31].to_u64() << 48) | ((m.cpu.pc & 0xffff).to_u64() << 32) | (cur_r30 << 16) | prev_ptr
+                log.push(e)
+            }
+            if cur_ptr != prev_ptr && n < 30000 {
+                n = n + 1
+                let kind: u64 = 0
+                let v: u64 = 0
+                if (prev_ptr + 1) & 0xffff == cur_ptr {
+                    kind = 1
+                    v = m.vdc[(prev_ptr & 0x3fff)].to_u64()
+                }
+                let e = (kind << 56) | (v << 48) | ((m.cpu.pc & 0xffff).to_u64() << 32) | (cur_ptr << 16) | prev_ptr
+                log.push(e)
+            }
+            prev_r30 = cur_r30
+            prev_ptr = cur_ptr
+        }
+        std.sys.Stdio.eprintln("stopped after ${i} instrs, ${n} vdc events, pc=${hx4((m.cpu.pc & 0xffff).to_u64())}")
+        let len = log.len()
+        // First 30 and last 30 events in full detail.
+        std.sys.Stdio.eprintln("--- first events ---")
+        let f = if len < 30 { len } else { 30 }
+        for k in 0..f {
+            let e = log[k]
+            let kind = (e >> 56) & 0xff
+            let v = (e >> 48) & 0xff
+            let pc = (e >> 32) & 0xffff
+            let np = (e >> 16) & 0xffff
+            let op = e & 0xffff
+            if kind == 2 { std.sys.Stdio.eprintln("  [${k}] fill  pc=${hx4(pc)} data=${hx2(v)} wc=${hx4(np)} from=${hx4(op)}") }
+            else if kind == 1 { std.sys.Stdio.eprintln("  [${k}] write pc=${hx4(pc)} at=${hx4(op)} val=${hx2(v)}") }
+            else { std.sys.Stdio.eprintln("  [${k}] jump  pc=${hx4(pc)} ${hx4(op)}->${hx4(np)}") }
+        }
+        std.sys.Stdio.eprintln("--- last events ---")
+        let s = if len > 30 { len - 30 } else { 0 }
+        for k in s..len {
+            let e = log[k]
+            let kind = (e >> 56) & 0xff
+            let v = (e >> 48) & 0xff
+            let pc = (e >> 32) & 0xffff
+            let np = (e >> 16) & 0xffff
+            let op = e & 0xffff
+            if kind == 2 { std.sys.Stdio.eprintln("  [${k}] fill  pc=${hx4(pc)} data=${hx2(v)} wc=${hx4(np)} from=${hx4(op)}") }
+            else if kind == 1 { std.sys.Stdio.eprintln("  [${k}] write pc=${hx4(pc)} at=${hx4(op)} val=${hx2(v)}") }
+            else { std.sys.Stdio.eprintln("  [${k}] jump  pc=${hx4(pc)} ${hx4(op)}->${hx4(np)}") }
+        }
+        // Run-length summary: consecutive events with the same (pc, kind).
+        std.sys.Stdio.eprintln("--- runs ---")
+        let k: u64 = 0
+        while k < len {
+            let e0 = log[k]
+            let pc0 = (e0 >> 32) & 0xffff
+            let kind0 = (e0 >> 56) & 0xff
+            let v0 = (e0 >> 48) & 0xff
+            let a0 = e0 & 0xffff
+            let cnt: u64 = 0
+            let min_a = a0
+            let max_a = a0
+            let last_v = v0
+            let j0 = k
+            while k < len {
+                let e = log[k]
+                if ((e >> 32) & 0xffff) != pc0 || ((e >> 56) & 0xff) != kind0 { break }
+                let op = e & 0xffff
+                if op < min_a { min_a = op }
+                if op > max_a { max_a = op }
+                last_v = (e >> 48) & 0xff
+                cnt = cnt + 1
+                k = k + 1
+            }
+            std.sys.Stdio.eprintln("  [${j0}] pc=${hx4(pc0)} kind=${kind0} x${cnt} addr=${hx4(min_a)}-${hx4(max_a)} first=${hx2(v0)} last=${hx2(last_v)}")
+        }
+        assert true
+    }
+}
+
+// Boot-completion probe: the 80-col READY banner lives in VDC video RAM, and
+// the $C25E idle loop waits on zp $D0/$D1. Report both.
+test "c128 diag: vdc ready + zp d0/d1" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        c128_boot(mut m, 300)?
+        std.sys.Stdio.eprintln("pc=${hx2((m.cpu.pc >> 8).to_u64())}${hx2((m.cpu.pc & 0xff).to_u64())} zp_d0=${hx2(Machine.read(mut m, 0x00d0).to_u64())} zp_d1=${hx2(Machine.read(mut m, 0x00d1).to_u64())}")
+        // The screen clear fills VDC RAM with 0x20. Any byte that is neither
+        // 0x00 nor 0x20 is real text/attribute data — the READY banner shows up
+        // here in screen-code form regardless of encoding.
+        let text: u64 = 0
+        for i in 0..16384 {
+            let b = m.vdc[i]
+            if b != 0 && b != 0x20 { text = text + 1 }
+        }
+        std.sys.Stdio.eprintln("vdc text(non-00/non-20)=${text}")
+        let cnt: u64 = 0
+        for i in 0..16384 {
+            let b = m.vdc[i]
+            if b != 0 && b != 0x20 && cnt < 140 {
+                std.sys.Stdio.eprintln("vdc[${hx2(i)}]=${hx2(b.to_u64())}")
+                cnt = cnt + 1
+            }
+        }
+        assert true
+    }
+}
+
+// Boot flow probe v2: region counts + targeted counters for the whole boot chain:
+// 128 BASIC cold start ($417A mmu / $4251 vectors / $4045 / $419B banner / $4D37
+// main loop / $4DC6 / $4F93 GETIN), the CHROUT chain ($9269 -> $A845 -> $FFD2 ->
+// $EF79 -> $C00C -> $C72D editor), the $0A21 wait ($C734) and the $C25E input
+// wait. Captures the first 600 PCs from the first $C72D and the last 400 PCs of
+// the run, plus final editor/KERNAL state.
+test "c128 diag: boot flow" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        let n_low: u64 = 0
+        let n_basic: u64 = 0
+        let n_editor: u64 = 0
+        let n_io: u64 = 0
+        let n_kernal: u64 = 0
+        let first_basic: u64 = 0
+        let n_banner: u64 = 0
+        let first_banner: u64 = 0
+        let n_print: u64 = 0
+        let first_print: u64 = 0
+        let n_a845: u64 = 0
+        let n_c734: u64 = 0
+        let first_c734: u64 = 0
+        let n_c25e: u64 = 0
+        let first_c25e: u64 = 0
+        let n_getchar: u64 = 0
+        let first_getchar: u64 = 0
+        let n_ef79: u64 = 0
+        let n_c00c: u64 = 0
+        let n_4d37: u64 = 0
+        let n_4dc6: u64 = 0
+        let n_4f93: u64 = 0
+        let n_c258: u64 = 0
+        let cap: Vec<u64> = Vec.new()
+        let tail: Vec<u64> = Vec.new()
+        let i: u64 = 0
+        while i < 600000 {
+            i = i + 1
+            let pc16 = (m.cpu.pc & 0xffff)
+            if pc16 >= 0x4000 && pc16 < 0xc000 {
+                n_basic = n_basic + 1
+                if first_basic == 0 { first_basic = i }
+            } else if pc16 >= 0xc000 && pc16 < 0xd000 {
+                n_editor = n_editor + 1
+            } else if pc16 >= 0xd000 && pc16 < 0xe000 {
+                n_io = n_io + 1
+            } else if pc16 >= 0xe000 {
+                n_kernal = n_kernal + 1
+            } else {
+                n_low = n_low + 1
+            }
+            if pc16 >= 0x419b && pc16 <= 0x41ba {
+                n_banner = n_banner + 1
+                if first_banner == 0 { first_banner = i }
+            }
+            if pc16 >= 0x9269 && pc16 <= 0x926c {
+                n_print = n_print + 1
+                if first_print == 0 { first_print = i }
+            }
+            if pc16 >= 0xa845 && pc16 <= 0xa84c { n_a845 = n_a845 + 1 }
+            if pc16 >= 0xc734 && pc16 <= 0xc737 {
+                n_c734 = n_c734 + 1
+                if first_c734 == 0 { first_c734 = i }
+            }
+            if pc16 >= 0xc25e && pc16 <= 0xc262 {
+                n_c25e = n_c25e + 1
+                if first_c25e == 0 { first_c25e = i }
+            }
+            if pc16 == 0xc72d {
+                n_getchar = n_getchar + 1
+                if first_getchar == 0 { first_getchar = i }
+            }
+            if pc16 == 0xef79 { n_ef79 = n_ef79 + 1 }
+            if pc16 == 0xc00c { n_c00c = n_c00c + 1 }
+            if pc16 >= 0x4d37 && pc16 <= 0x4d3e { n_4d37 = n_4d37 + 1 }
+            if pc16 >= 0x4dc6 && pc16 <= 0x4dcf { n_4dc6 = n_4dc6 + 1 }
+            if pc16 >= 0x4f93 && pc16 <= 0x4f9f { n_4f93 = n_4f93 + 1 }
+            if pc16 == 0xc258 { n_c258 = n_c258 + 1 }
+            if first_getchar != 0 && cap.len() < 600 { cap.push(pc16.to_u64()) }
+            tail.push((i << 16) | pc16.to_u64())
+            if tail.len() > 900 {
+                let start = tail.len() - 400
+                let keep: Vec<u64> = Vec.new()
+                let j = start
+                while j < tail.len() {
+                    keep.push(tail[j])
+                    j = j + 1
+                }
+                tail = keep
+            }
+            Machine.step(mut m)?
+        }
+        std.sys.Stdio.eprintln("ran ${i} instrs, pc=${hx4((m.cpu.pc & 0xffff).to_u64())} sp=${hx2(m.cpu.sp.to_u64())} a=${hx2(m.cpu.a.to_u64())}")
+        std.sys.Stdio.eprintln("regions: low=${n_low} basic=${n_basic} editor=${n_editor} io=${n_io} kernal=${n_kernal}")
+        std.sys.Stdio.eprintln("first basic=${first_basic} banner=${first_banner} print9269=${first_print} c734=${first_c734} getcharC72D=${first_getchar} c25E=${first_c25e}")
+        std.sys.Stdio.eprintln("counts: banner=${n_banner} print=${n_print} a845=${n_a845} c734=${n_c734} c25e=${n_c25e} getchar=${n_getchar} ef79=${n_ef79} c00c=${n_c00c} 4d37=${n_4d37} 4dc6=${n_4dc6} 4f93=${n_4f93} c258=${n_c258}")
+        std.sys.Stdio.eprintln("first ${cap.len()} PCs from first C72D:")
+        let tk: u64 = 0
+        while tk < cap.len() {
+            std.sys.Stdio.eprintln("  [${first_getchar + tk}] ${hx4(cap[tk])}")
+            tk = tk + 1
+        }
+        std.sys.Stdio.eprintln("last ${tail.len()} PCs of run:")
+        let tk2: u64 = 0
+        while tk2 < tail.len() {
+            let e = tail[tk2]
+            std.sys.Stdio.eprintln("  [${e >> 16}] ${hx4(e & 0xffff)}")
+            tk2 = tk2 + 1
+        }
+        let v = "state:"
+        for a in [0x00d0u64, 0x00d1, 0x00d6, 0x00ef, 0x00f0, 0x0a21, 0x0099, 0x009a, 0x0a00, 0x0a01, 0x0a02, 0x0a04, 0x02fc, 0x02fd, 0x0300, 0x0301, 0x0302, 0x0303, 0x0314, 0x0315, 0x0322, 0x0323, 0x0324, 0x0325, 0x0326, 0x0327] {
+            v.push(" [${hx2(a)}]=${hx2(Machine.read(mut m, a.to_u16()).to_u64())}")
+        }
+        std.sys.Stdio.eprintln(v)
+        let mmus = "mmu:"
+        for j in 0..12 {
+            mmus.push(" ${hx2(m.mmu[j].to_u64())}")
+        }
+        std.sys.Stdio.eprintln(mmus)
+        assert true
+    }
+}
+// Diagnostic: where does the editor's banner output go? The $D7 bit-7 flag
+// selects VDC output ($CC4A path) vs the ($E0),Y pointer path ($CC44). The VDC
+// font/screen-clear ran through the editor's $CDCC (pc=$CDD7), so $D7 should
+// have been set then; at the first banner char ($C72D) it is clear. Capture
+// editor state at the first $CDCC entries, first $C72D entries and first
+// ($E0),Y writes ($C4B5), then scan RAM for the banner screen codes.
+test "c128 diag: banner target" {
+    provide { std.sys.Host } {
+        let m = c128_fresh()?
+        let n_cdcc: u64 = 0
+        let n_c72d: u64 = 0
+        let n_c4b5: u64 = 0
+        let i: u64 = 0
+        while i < 600000 {
+            i = i + 1
+            let pc16 = (m.cpu.pc & 0xffff)
+            if pc16 == 0xcdcc && n_cdcc < 3 {
+                n_cdcc = n_cdcc + 1
+                std.sys.Stdio.eprintln("CDCC #${n_cdcc} at ${i}: D7=${hx2(Machine.read(mut m, 0x00d7).to_u64())} 0A3B=${hx2(Machine.read(mut m, 0x0a3b).to_u64())} 0A2E=${hx2(Machine.read(mut m, 0x0a2e).to_u64())} 0A2F=${hx2(Machine.read(mut m, 0x0a2f).to_u64())} E0-E3=${hx2(Machine.read(mut m, 0x00e0).to_u64())}${hx2(Machine.read(mut m, 0x00e1).to_u64())}-${hx2(Machine.read(mut m, 0x00e2).to_u64())}${hx2(Machine.read(mut m, 0x00e3).to_u64())}")
+            }
+            if pc16 == 0xc72d && n_c72d < 3 {
+                n_c72d = n_c72d + 1
+                std.sys.Stdio.eprintln("C72D #${n_c72d} at ${i}: A=${hx2(m.cpu.a.to_u64())} D7=${hx2(Machine.read(mut m, 0x00d7).to_u64())} 0A3B=${hx2(Machine.read(mut m, 0x0a3b).to_u64())} 0A2E=${hx2(Machine.read(mut m, 0x0a2e).to_u64())} 0A2F=${hx2(Machine.read(mut m, 0x0a2f).to_u64())} E0-E3=${hx2(Machine.read(mut m, 0x00e0).to_u64())}${hx2(Machine.read(mut m, 0x00e1).to_u64())}-${hx2(Machine.read(mut m, 0x00e2).to_u64())}${hx2(Machine.read(mut m, 0x00e3).to_u64())} E4=${hx2(Machine.read(mut m, 0x00e4).to_u64())} E5=${hx2(Machine.read(mut m, 0x00e5).to_u64())} E6=${hx2(Machine.read(mut m, 0x00e6).to_u64())} E7=${hx2(Machine.read(mut m, 0x00e7).to_u64())}")
+            }
+            if pc16 == 0xc4b5 && n_c4b5 < 3 {
+                n_c4b5 = n_c4b5 + 1
+                let lo = Machine.read(mut m, 0x00e0).to_u64()
+                let hi = Machine.read(mut m, 0x00e1).to_u64()
+                let tgt = ((hi << 8) | lo) + m.cpu.y.to_u64()
+                std.sys.Stdio.eprintln("C4B5 #${n_c4b5} at ${i}: addr=${hx4(tgt & 0xffff)} val=${hx2(m.cpu.a.to_u64())} Y=${hx2(m.cpu.y.to_u64())} E7=${hx2(Machine.read(mut m, 0x00e7).to_u64())} D7=${hx2(Machine.read(mut m, 0x00d7).to_u64())}")
+            }
+            if pc16 == 0xc25e { break }
+            Machine.step(mut m)?
+        }
+        let fin = "final:"
+        for a in [0x00d7u64, 0x0a3b, 0x0a2e, 0x0a2f, 0x00e0, 0x00e1, 0x00e2, 0x00e3, 0x00e4, 0x00e5, 0x00e6, 0x00e7] {
+            fin.push(" [${hx2(a)}]=${hx2(Machine.read(mut m, a.to_u16()).to_u64())}")
+        }
+        std.sys.Stdio.eprintln(fin)
+        // Scan all 128K RAM and the 16K VDC RAM for the screen-code pattern
+        // of "COMMODO" (C=$03 O=$0F M=$0D M=$0D O=$0F D=$04 O=$0F R=$12).
+        let pat: Vec<u64> = [0x03, 0x0f, 0x0d, 0x0d, 0x0f, 0x04, 0x0f, 0x12]
+        let base: u64 = 0
+        let hits: u64 = 0
+        while base < 0x20000 && hits < 8 {
+            let k: u64 = 0
+            let ok: u64 = 1
+            while k < 8 {
+                if m.ram128[(base + k) & 0x1ffff].to_u64() != pat[k] { ok = 0 }
+                k = k + 1
+            }
+            if ok == 1 {
+                std.sys.Stdio.eprintln("COMMODO pattern at ram128 offset ${hx4(base)}")
+                hits = hits + 1
+                base = base + 1
+            } else {
+                base = base + 1
+            }
+        }
+        if hits == 0 { std.sys.Stdio.eprintln("COMMODO pattern NOT found in RAM") }
+        assert hits == 0 // 80-col boot: the banner must not go to the RAM screen
+        let vbase: u64 = 0
+        let vhits: u64 = 0
+        let first_vhit: u64 = 0
+        while vbase < 0x4000 && vhits < 8 {
+            let k: u64 = 0
+            let ok: u64 = 1
+            while k < 8 {
+                if m.vdc[(vbase + k) & 0x3fff].to_u64() != pat[k] { ok = 0 }
+                k = k + 1
+            }
+            if ok == 1 {
+                std.sys.Stdio.eprintln("COMMODO pattern at VDC offset ${hx4(vbase)}")
+                if vhits == 0 { first_vhit = vbase }
+                vhits = vhits + 1
+                vbase = vbase + 1
+            } else {
+                vbase = vbase + 1
+            }
+        }
+        if vhits == 0 { std.sys.Stdio.eprintln("COMMODO pattern NOT found in VDC RAM") }
+        assert vhits >= 1 // banner lands in VDC screen RAM
+        if vhits > 0 {
+            let row = "vdc screen:"
+            let j: u64 = first_vhit
+            while j < first_vhit + 80 {
+                row.push(" ${hx2(m.vdc[j & 0x3fff].to_u64())}")
+                j = j + 1
+            }
+            std.sys.Stdio.eprintln(row)
+        }
+        assert true
+    }
+}

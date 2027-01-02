@@ -342,7 +342,9 @@ priv fn sdr_change_direction(mut cia: Cia, v: u8) {
 
 pub fn Cia.read(mut cia: Cia, addr: u16) -> u8 {
     match addr & 0x0f {
-        0 => { let v = cia.port_a | cia.ddra; cia.irq_pending = cia.irq_pending & 0x7f; v }
+        // VICE ciacore: PRA read returns PRA | ~DDRA — input pins (DDRA=0)
+        // read back as 1 (pull-up), output pins read the driven latch value.
+        0 => { let v = cia.port_a | (cia.ddra ^ 0xff); cia.irq_pending = cia.irq_pending & 0x7f; v }
         1 => { let v = Cia.port_b_value(cia); cia.irq_pending = cia.irq_pending & 0x7f; v }
         2 => cia.ddra
         3 => cia.ddrb

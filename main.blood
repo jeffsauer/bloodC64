@@ -113,6 +113,8 @@ Available command-line options:
 	Specify name of BASIC ROM image
 -chargen <Name>
 	Specify name of character generator ROM image
+-machine <Machine>
+	Set machine model (c64/c128); startup only, no hot-swap
 -kernalrev <Revision>
 	Patch the Kernal ROM to the specified <revision>
 -acia1
@@ -327,8 +329,22 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 return 1
             }
         }
+        // C128 needs its own ROM set in res/rom/c128 (the C64 ROMs above are
+        // still required: C64 mode on the C128 uses KERNAL64/BASIC64).
+        if res.machine == "c128" {
+            let c128_roms = fc_find_c128_roms(rom_base)
+            if !fc_c128_roms_complete(c128_roms) {
+                std.sys.Stdio.eprintln(fc_c128_rom_missing_message())
+                return 1
+            }
+        }
         if args.len() == 0 {
-            let m = Machine.new(model_for(res.video_standard), load_if_exists(res.basic_name)?, load_if_exists(res.kernal_name)?, load_if_exists(res.chargen_name)?, res.sid_model != 0)
+            let m = if res.machine == "c128" {
+                let roms = fc_find_c128_roms(rom_base)
+                Machine.new_c128(model_for(res.video_standard), load_if_exists(roms.basic64)?, load_if_exists(roms.kernal64)?, load_if_exists(roms.chargen)?, load_if_exists(roms.basiclo)?, load_if_exists(roms.basichi)?, load_if_exists(roms.kernal)?, res.sid_model != 0)
+            } else {
+                Machine.new(model_for(res.video_standard), load_if_exists(res.basic_name)?, load_if_exists(res.kernal_name)?, load_if_exists(res.chargen_name)?, res.sid_model != 0)
+            }
             m.joy_active_port = Resources.joy_active_port(res)
             m.keyset_enabled = res.keyset_enable
             m.warp = res.warp_mode
@@ -401,6 +417,16 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                     if !need_arg(args, i) { return 1 }
                     i = i + 1
                     if model_from_name(args[i]) is .Some(m) { res.video_standard = m.standard }
+                }
+                "-machine" => {
+                    if !need_arg(args, i) { return 1 }
+                    i = i + 1
+                    if args[i] == "c64" { res.machine = "c64" }
+                    else if args[i] == "c128" { res.machine = "c128" }
+                    else {
+                        std.sys.Stdio.eprintln("-machine expects c64 or c128.\n")
+                        return 1
+                    }
                 }
                 "-sidmodel" => {
                     if !need_arg(args, i) { return 1 }
@@ -484,7 +510,12 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         let basic = load_if_exists(res.basic_name)?
         let kernal = load_if_exists(res.kernal_name)?
         let chargen = load_if_exists(res.chargen_name)?
-        let m = Machine.new(model_for(res.video_standard), basic, kernal, chargen, res.sid_model != 0)
+        let m = if res.machine == "c128" {
+            let roms = fc_find_c128_roms(rom_base)
+            Machine.new_c128(model_for(res.video_standard), load_if_exists(roms.basic64)?, load_if_exists(roms.kernal64)?, load_if_exists(roms.chargen)?, load_if_exists(roms.basiclo)?, load_if_exists(roms.basichi)?, load_if_exists(roms.kernal)?, res.sid_model != 0)
+        } else {
+            Machine.new(model_for(res.video_standard), basic, kernal, chargen, res.sid_model != 0)
+        }
         m.joy_active_port = Resources.joy_active_port(res)
         m.keyset_enabled = res.keyset_enable
         m.warp = res.warp_mode

@@ -1,5 +1,61 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-02: C128 phase 1 — MMU/memory map, boots to 80-col BASIC, 191/191)
+
+`blood check` ok, **191/191 tests** green. C128 emulation phase 1: the
+same binary now also emulates a C128, selected at startup.
+
+- **Machine selection**: `Machine` key in the `[C64SC]` config file
+  (`c64`/`c128`) plus a `-machine` CLI override (startup only, no hot
+  swap); invalid values are ignored (resources test). C128 ROMs live in
+  `res/rom/c128/` (kernal-318020-05, basiclo-318018-04,
+  basichi-318019-04, chargen-390059-01, kernal64/basic64 for C64
+  mode); `fc_find_c128_roms` looks for them next to the executable and
+  prints a clear error when the set is incomplete.
+- **C128 memory** (`machine.blood`, from VICE c128mmu.c / c128mem.c):
+  the `$D500-$D50B` window with RAW stores, MCR readback
+  (`(mmu[5]&0x0f)|0x30|40/80-bit`), P0H/P1H latches committed by
+  $D507/$D509, reg 11 = 0x20, ≥ $0C = 0xff; `$FF00-$FF04` raw readback
+  and the mmu[0]-reload quirk (and the rule that $D5 stops being the
+  MMU window when mmu[0] bit 0 selects I/O off); page 0/1 wrap chain
+  with shared-RAM limits and forced-bank targets; RAM bank switching
+  via mmu[0] bit 6; $4000-$BFFF BASIC / $C000 editor / $E000 KERNAL
+  ROM banking with write-through to RAM; chargen and function-RAM
+  windows; parallel port at $00/$01 (0x57 pull-up, capacitor bit 7)
+  driving the color-RAM half selection; $D800-$DBFF color-RAM window
+  (low-nibble stores, phi1-OR reads); C64-mode entry via pport/config64
+  (configs 0-7 without a cart).
+- **40/80 key**: the `c128_40col` flag feeds peek bit 7 (0 = down =
+  80 columns, the real-hardware power-on default). VICE's own default
+  (key up) is a quirk; with our polarity the KERNAL takes the VDC path
+  and the banner lands in VDC screen RAM — verified by test (the
+  COMMODORE pattern is in VDC RAM and absent from RAM). The final
+  mmu[5] is $37 (not VICE's $B7): the CIA1 serial toggle
+  (LDA $D505 / AND #$F7 / STA $D505) re-stores the peek, and bit 7 of
+  the RAW value is never consulted again.
+- **VDC stub** (no renderer yet — phase 2): status byte 0xA1, register
+  pointer with read masks, reg-31 data read/write with pointer
+  increment, reg-30 fill/copy exactly per VICE vdc_perform_fillcopy;
+  the font load and screen clear during boot go through it.
+- **CIA PRA read fix** (`cia.blood`): case 0 now returns
+  `port_a | (ddra ^ 0xff)` (VICE `(PRA | ~DDRA)`) — floating input pins
+  read high. Required for the C128 KERNAL's CIA2-PRA wait loop at
+  $E3AE and matches the open-collector IEC lines on the C64; the 8
+  replay baselines were re-recorded (identical across two runs).
+- **Tests**: `c128_tests.blood` grows 11 → 17 — unit tests for bank +
+  ROM banking, the $D5xx window + $FF00-$FF04 quirks, pport, the
+  color-RAM window and the VDC stub, plus a P1 boot smoke (cold start
+  to the $C25E editor wait, stable idle, final MMU file, KERNAL/BASIC
+  vectors, banner placement). Suite 191/191.
+- **GUI verified in the omabox box `bloodC64`**: `-machine c128` opens
+  the window and runs at 50.1 fps / 100% cpu with the VIC-II rendering
+  main RAM (green border + grey display — the banner lives in VDC RAM
+  and only becomes visible when the phase-2 VDC renderer lands); the
+  default C64 still boots to READY. (No VDC display in P1 by design.)
+
+Phase 2 (VDC 80-column rendering) is next; then 1571/1581 + D71/D81,
+Z80/CP/M and settings/UI parity.
+
 ## Current status (2027-01-01: file chooser last row clickable, 174/174)
 
 `blood check` ok, **174/174 tests** green. Fixed the Smart-attach file

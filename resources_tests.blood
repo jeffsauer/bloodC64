@@ -14,6 +14,7 @@ test "resources format and parse round-trip in VICE format" {
     r.joy_device1 = 2
     r.joy_device2 = 0
     r.cartridge_reset = false
+    r.machine = "c128"
     r.kernal_name = "custom/kernal.bin"
     r.window_width = 1024
     r.window_height = 768
@@ -28,12 +29,16 @@ test "resources format and parse round-trip in VICE format" {
 
 test "resources parser clamps bounds and ignores other machine sections" {
     let r = Resources.default()
-    let cfg = "[VIC20]\nSoundVolume=10\n[C64SC]\n# comment\nSoundVolume=999\nSpeed=5\nJoyDevice1=2\nJoyDevice2=0\nUnknownKey=123\n"
+    let cfg = "[VIC20]\nSoundVolume=10\n[C64SC]\n# comment\nSoundVolume=999\nSpeed=5\nJoyDevice1=2\nJoyDevice2=0\nMachine=c128dump\nUnknownKey=123\n"
     Resources.parse_into(mut r, cfg)
     assert r.sound_volume == 100
     assert r.speed == 10
     assert r.joy_device1 == 2
     assert r.joy_device2 == 0
+    assert r.machine == "c64" // invalid Machine values are ignored
+    let r2 = Resources.default()
+    Resources.parse_into(mut r2, "[C64SC]\nMachine=c128\n")
+    assert r2.machine == "c128"
 }
 
 test "resources save_file and load_file persist to config file" {

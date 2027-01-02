@@ -75,6 +75,50 @@ pub struct Machine {
     pub paused: bool = false
     pub step_frames: u64 = 0
     pub keyset_enabled: bool = true
+    // --- C128 (all unused when is_c128 = false) ---
+    pub is_c128: bool = false          // machine selected at startup (-machine c128)
+    pub ram128: Vec<u8> = Vec.new()    // 128K main RAM
+    pub color128: Vec<u8> = Vec.new()  // 2K color RAM
+    pub mmu: Vec<i32> = Vec.new()      // MMU registers 0..11 ($D500-$D50B)
+    pub mmu_p0h: i32 = 0               // page-0 bank latch (last value written to $D508)
+    pub mmu_p1h: i32 = 0               // page-1 bank latch (last value written to $D50A)
+    pub pport_dir: i32 = 0             // parallel port direction ($00)
+    pub pport_data: i32 = 0            // parallel port data ($01)
+    pub pport_dir_read: i32 = 0        // parallel port direction readback (pport.dir after pla_config_changed)
+    pub pport_data_out: i32 = 0        // parallel port driven output
+    pub pport_data_read: i32 = 0       // parallel port readback
+    pub pport_cap_bit7: i32 = 0        // bit-7 "capacitor": last driven/floating value
+    pub pport_cap_clk: i64 = 0         // cycle the capacitor starts dropping (reset + 53000)
+    pub pport_cap_fall: i32 = 0        // capacitor discharging (1 = timer running)
+    pub c128_basic_rom: Vec<u8> = Vec.new()  // 36K: lo BASIC + hi BASIC + editor ($4000-$CFFF)
+    pub c128_kernal_rom: Vec<u8> = Vec.new() // 8K: C128 KERNAL ($E000-$FFFF)
+    pub vdc: Vec<u8> = Vec.new()       // 16K stub behind $D600/$D601 (no rendering yet)
+    pub vdc_regs: Vec<u8> = Vec.new()  // 38 VDC registers (stub: no rendering side effects)
+    pub vdc_update_reg: i32 = 0        // VDC register pointer ($D600 writes, masked 0x3f)
+    pub vic_ram_base: i32 = 0          // vic bank base from $D506 bit 6 (C64-mode CPU bank)
+    pub vic_vbank: i32 = 0             // VIC-II bank (C64 mode: bits 0-1 of $D506; C128 mode: bit 6)
+    pub shared_size: i32 = 1024        // shared RAM size from $D506 bits 0-1
+    pub shared_bottom: bool = false    // $D506 bit 2: $0000-$shared_size is shared
+    pub shared_top: bool = false       // $D506 bit 3: $10000-shared_size-$FFFF is shared
+    pub bottom_shared: i32 = 0         // bottom shared limit (shared_bottom ? shared_size : 0)
+    pub top_shared_limit: i32 = 0xffff // top shared limit (shared_top ? 0xffff-shared_size : 0xffff)
+    pub page_zero: i32 = 0             // zero-page target page (mmu[7])
+    pub page_one: i32 = 1              // stack-page target page (mmu[9])
+    pub page_zero_bank: i32 = 0        // zero-page bank (mmu[8] & 1)
+    pub page_one_bank: i32 = 0         // stack-page bank (mmu[10] & 1)
+    pub page_zero_target_ram: bool = false // zero-page target is valid RAM
+    pub page_one_target_ram: bool = false  // stack-page target is valid RAM
+    pub zp_sp_shared: bool = false     // page 0/1 falls in shared RAM
+    pub c64_mode: bool = false         // $D505 bit 6 set
+    pub c64_mode_bank: i32 = 0         // CPU RAM bank latched when entering C64 mode ((mmu[0]>>6)&1)
+    pub config64: i32 = 0              // C64-mode config index (mmu-derived, $DE-$DF)
+    pub chargen_ptr: i32 = 0x1000      // C128 character-generator offset into chargen ROM
+    pub chargen_mask: i32 = 0xffff     // VIC chargen window: (addr & mask) == value -> chargen
+    pub chargen_value: i32 = 0xffff
+    pub color_cpu_off: i32 = 0         // CPU color-RAM half offset into color128 (0 or 0x400)
+    pub color_vic_off: i32 = 0         // VIC color-RAM half offset into color128 (0 or 0x400)
+    pub c128_40col: bool = false       // 40/80 key position: false = down = 80 columns (real-machine
+                                       // default, bit 7 of $D505 reads 0); true = up = 40 columns.
 }
 
 pub fn Machine.new(move model: Model, move basic: Vec<u8>, move kernal: Vec<u8>, move chargen: Vec<u8>, sid_8580: bool) -> Machine {
@@ -121,8 +165,13 @@ pub fn Machine.reset(mut m: Machine) {
     Cia.set_timing(mut m.cia2, m.model.cpu_freq, power_freq)
     Sid.reset(mut m.sid)
     Vic.reset(mut m.vic)
-    // $01 port: RAM+IO+BASIC+KERNAL (0x37), as after reset
-    m.ram[1] = 0x37
+    if m.is_c128 {
+        // C128: MMU/pport/128K-RAM state; $01 is the parallel port, not the $01 port.
+        Machine.c128_reset_state(mut m)
+    } else {
+        // $01 port: RAM+IO+BASIC+KERNAL (0x37), as after reset
+        m.ram[1] = 0x37
+    }
     Cart.reset(mut m.cart)
     let cpu = m.cpu
     Cpu.reset(mut cpu, mut m)
@@ -133,6 +182,1167 @@ pub fn Machine.reset(mut m: Machine) {
     }
 }
 
+// --- C128: construction and reset -------------------------------------------
+//
+// One package, one binary: the Machine struct carries the C128 board next to
+// the C64 one; `is_c128` (set at startup from the `Machine` config key / the
+// -machine flag) selects the C128 memory map. The C64 code paths are untouched.
+//
+// ROM assembly (VICE c128rom.c + c128mem.h): the 16K "kernal" image is
+// editor(4K) + Z80 BIOS(4K, unused in P1) + C128 KERNAL(8K); the 36K BASIC
+// array is basiclo(16K) + basichi(16K) + editor(4K). All $4000-$CFFF reads
+// index c128_basic_rom[addr - 0x4000]; kernal reads c128_kernal_rom[addr &
+// 0x1fff].
+
+pub fn Machine.new_c128(move model: Model, move basic64: Vec<u8>, move kernal64: Vec<u8>, move chargen: Vec<u8>, move basiclo: Vec<u8>, move basichi: Vec<u8>, move c128_kernal_image: Vec<u8>, sid_8580: bool) -> Machine {
+    let m = Machine.new(move model, basic64, kernal64, chargen, sid_8580)
+    m.is_c128 = true
+    m.ram128 = Vec.filled<u8>(131072, 0)
+    m.color128 = Vec.filled<u8>(2048, 0x0e)
+    m.mmu = Vec.filled<i32>(12, 0)
+    m.vdc = Vec.filled<u8>(16384, 0)
+    m.vdc_regs = Vec.filled<u8>(38, 0)
+    let basic_rom = Vec.filled<u8>(36864, 0)
+    for i in 0..16384 { basic_rom[i] = basiclo[i] }
+    for i in 0..16384 { basic_rom[16384 + i] = basichi[i] }
+    for i in 0..4096 { basic_rom[32768 + i] = c128_kernal_image[i] }
+    m.c128_basic_rom = basic_rom
+    let kernal_rom = Vec.filled<u8>(8192, 0)
+    for i in 0..8192 { kernal_rom[i] = c128_kernal_image[8192 + i] }
+    m.c128_kernal_rom = kernal_rom
+    Machine.reset(mut m)
+    m
+}
+
+// Power-cycle reset: RAM clear + full hardware reset (VICE C128 power cycle).
+pub fn Machine.c128_reset_state(mut m: Machine) {
+    for i in 0..131072 { m.ram128[i] = 0 }
+    for i in 0..2048 { m.color128[i] = 0x0e }
+    // VDC power-up (VICE vdc_powerup): RAM alternating 0xff/0x00, registers
+    // re-defaulted (vdc_reset). The P1 stub has no renderer; reads and writes
+    // stay self-consistent.
+    for i in 0..16384 {
+        let power_pattern: u8 = if i % 2 == 0 { 0xff } else { 0x00 }
+        m.vdc[i] = power_pattern
+    }
+    m.vdc_update_reg = 0
+    m.vdc_regs = Vec.filled<u8>(38, 0)
+    m.vdc_regs[0] = 126
+    m.vdc_regs[1] = 102
+    m.vdc_regs[4] = 39
+    m.vdc_regs[6] = 25
+    m.vdc_regs[9] = 7
+    m.vdc_regs[22] = 0x78
+    Machine.c128_reset_hardware(mut m)
+}
+
+// Hardware reset without RAM clear (soft CPU reset; also the tail of the
+// power-cycle reset). VICE mem_initialize_memory tail + mmu_reset +
+// c64pla_pport_reset.
+pub fn Machine.c128_reset_hardware(mut m: Machine) {
+    for i in 0..12 { m.mmu[i] = 0 }
+    m.mmu[9] = 1 // stack page targets $0100 by default (VICE mmu_reset)
+    m.mmu_p0h = 0
+    m.mmu_p1h = 0
+    m.pport_dir = 0
+    m.pport_data = 0
+    m.pport_dir_read = 0
+    m.pport_data_out = 0
+    m.pport_data_read = 0
+    m.pport_cap_bit7 = 0
+    m.pport_cap_clk = 0
+    m.pport_cap_fall = 0
+    m.c64_mode = false
+    m.c64_mode_bank = 0
+    Machine.c128_update_page01(mut m)
+    Machine.c128_update_shared(mut m, 0)
+    Machine.c128_pla_config_changed(mut m)
+}
+
+// Shared RAM limits + VIC RAM base (VICE mem_set_ram_config, called from the
+// $D506 write after mmu_set_dma_bank). Note VICE computes vic_ram_base from
+// the dma bank, i.e. bit 6 of the written value.
+pub fn Machine.c128_update_shared(mut m: Machine, value: i32) {
+    m.vic_ram_base = ((value >> 6) & 1) << 16
+    let shared_size = if (value & 3) == 0 { 1024 } else { 4096 << ((value & 3) - 1) }
+    m.shared_size = shared_size
+    m.shared_top = (value & 8) != 0
+    m.top_shared_limit = if (value & 8) != 0 { 0xffff - shared_size } else { 0xffff }
+    m.shared_bottom = (value & 4) != 0
+    m.bottom_shared = if (value & 4) != 0 { shared_size } else { 0 }
+}
+
+// Page 0/1 target pointers (VICE mmu_update_page01_pointers). The stored bank
+// fields stay unforced (the wrap chain uses them); the RAM targets below get
+// the forced bank via c128_page01_target when the target page is shared.
+pub fn Machine.c128_update_page01(mut m: Machine) {
+    let current_bank = (m.mmu[0] >> 6) & 1
+    let p0_bank = m.mmu[8] & 1
+    let p1_bank = m.mmu[10] & 1
+    m.page_zero_target_ram = Machine.c128_is_valid_ram(m, m.mmu[7], p0_bank, current_bank)
+    m.page_one_target_ram = Machine.c128_is_valid_ram(m, m.mmu[9], p1_bank, current_bank)
+    m.page_zero_bank = p0_bank
+    m.page_one_bank = p1_bank
+    m.page_zero = m.mmu[7]
+    m.page_one = m.mmu[9]
+    m.zp_sp_shared = Machine.c128_is_in_shared_ram(m, 0)
+}
+
+// RAM address of a page 0/1 target: VICE forces the pointer bank to 0 when
+// the target page itself is in shared RAM.
+priv fn c128_page01_target(m: Machine, page: i32, bank: i32) -> u64 {
+    let fb = if Machine.c128_is_in_shared_ram(m, page << 8) { 0 } else { bank }
+    (fb.to_u64() << 16) | (page.to_u64() << 8)
+}
+
+// VICE mmu_is_in_shared_ram — note the shared_size formula differs from
+// mem_set_ram_config's (2048 << n vs 1024 / 4096 << (n-1)); both are in the
+// original and both are kept as-is.
+pub fn Machine.c128_is_in_shared_ram(m: Machine, address: i32) -> bool {
+    let shared_size = if (m.mmu[6] & 3) != 0 { 2048 << (m.mmu[6] & 3) } else { 1024 }
+    if (m.mmu[6] & 4) != 0 && address < shared_size {
+        return true
+    }
+    if (m.mmu[6] & 8) != 0 && address >= shared_size {
+        return true
+    }
+    false
+}
+
+// VICE mmu_is_valid_ram: is the given page reachable as RAM in the given bank?
+pub fn Machine.c128_is_valid_ram(m: Machine, page: i32, bank: i32, current_bank: i32) -> bool {
+    if bank != current_bank {
+        return false
+    }
+    let hi_ram = (m.mmu[0] & 0x30) >> 4
+    let mid_ram = (m.mmu[0] & 0x0c) >> 2
+    let lo_ram = (m.mmu[0] & 0x02) >> 1
+    let io_ram = m.mmu[0] & 1
+    if page <= 0x3f {
+        return true
+    }
+    if page >= 0x40 && page <= 0x7f && lo_ram == 1 {
+        return true
+    }
+    if page >= 0x80 && page <= 0xbf && mid_ram == 3 {
+        return true
+    }
+    if ((page >= 0xc0 && page <= 0xcf) || (page >= 0xe0 && page <= 0xfe)) && hi_ram == 3 {
+        return true
+    }
+    if page >= 0xd0 && page <= 0xdf && io_ram == 1 && hi_ram == 3 {
+        return true
+    }
+    false
+}
+
+// Parallel port / C64 config (VICE c64pla_config_changed + mem_pla_config_
+// changed). P1: no tape, no write/motor in, CAPS key fixed at "released"
+// (caps_sense = 1), pull-up 0x57. The 4080 key and the DIN/ASCII chargen
+// select are INT-only shortcuts handled in c128_update_config.
+pub fn Machine.c128_pla_config_changed(mut m: Machine) {
+    let dir = m.pport_dir
+    m.pport_data_out = (m.pport_data_out & (dir ^ 0xff)) | (m.pport_data & dir)
+    let data_read = (m.pport_data | (dir ^ 0xff)) & (m.pport_data_out | 0x57)
+    // (pullup & 0x40 && !caps_sense) never fires in P1 (caps_sense fixed 1).
+    if (dir & 0x20) == 0 {
+        data_read = data_read & 0xdf
+    }
+    // tape/write/motor masks: P1 skips (all inputs false).
+    m.pport_data_read = data_read & 0xff
+    m.pport_dir_read = dir
+    // mmu_set_config64: no cart -> exrom = game = 0.
+    m.config64 = ((dir ^ 0xff) | m.pport_data) & 7
+    Machine.c128_update_config(mut m)
+}
+
+// Mode switch + derived video state (VICE mmu_update_config ->
+// mmu_switch_to_c64mode/c128mode -> mem_update_config). P1 skips the tape
+// init, keyboard-alternative and go64-bank steps (translate-only / P1).
+pub fn Machine.c128_update_config(mut m: Machine) {
+    if (m.mmu[5] & 0x40) != 0 {
+        // C64 mode: latch the CPU RAM bank on entry only.
+        if !m.c64_mode {
+            m.c64_mode_bank = (m.mmu[0] >> 6) & 1
+            m.c64_mode = true
+        }
+        // INT: chargen pointer 0; color RAM halves 0/0; VIC window 0x7000/0x1000.
+        m.chargen_ptr = 0
+        m.color_cpu_off = 0
+        m.color_vic_off = 0
+        m.chargen_mask = 0x7000
+        m.chargen_value = 0x1000
+    } else {
+        m.c64_mode = false
+        // INT: chargen pointer 0x1000; color halves + VIC window follow pport.
+        m.chargen_ptr = 0x1000
+        m.color_cpu_off = if (m.pport_data_read & 1) != 0 { 0 } else { 0x400 }
+        m.color_vic_off = if (m.pport_data_read & 2) != 0 { 0 } else { 0x400 }
+        if (m.pport_data_read & 4) != 0 {
+            m.chargen_mask = 0xffff
+            m.chargen_value = 0xffff
+        } else {
+            m.chargen_mask = 0x3000
+            m.chargen_value = 0x1000
+        }
+    }
+}
+
+// --- C128: MMU registers, page 0/1 wrap chain -------------------------------
+//
+// VICE c128mmu.c + the c128mem.c wrap chain. `ram_bank` / `mem_page_zero` /
+// `mem_page_one` are expressed as base offsets into ram128; the wrap chain
+// translates page 0/1 accesses through the MMU page targets (sentinel 0x100 =
+// "not remapped", the caller falls back to its normal path).
+
+// CPU RAM bank base: bit 6 of mmu[0] (VICE mmu_set_ram_bank, non-full-banks).
+priv fn c128_ram_base(m: Machine) -> i32 {
+    if (m.mmu[0] & 0x40) != 0 { 65536 } else { 0 }
+}
+
+// Physical base of the zero/stack page target. The stored bank fields stay
+// unforced; the pointer bank is forced to 0 when the target page itself is in
+// shared RAM (VICE mmu_update_page01_pointers).
+priv fn c128_zp_base(m: Machine) -> i32 {
+    let bank = if Machine.c128_is_in_shared_ram(m, m.page_zero << 8) { 0 } else { m.page_zero_bank }
+    (bank << 16) | (m.page_zero << 8)
+}
+
+priv fn c128_sp_base(m: Machine) -> i32 {
+    let bank = if Machine.c128_is_in_shared_ram(m, m.page_one << 8) { 0 } else { m.page_one_bank }
+    (bank << 16) | (m.page_one << 8)
+}
+
+// VICE mmu_peek: $D500-$D50B readback. Register 5: bit 7 mirrors the 40/80
+// key (1 = up = 40 columns, 0 = down = 80 columns; the real machine powers up
+// in 80 columns), bits 4+5 read the GAME/EXROM lines (P1 has no cart: both
+// lines high -> both bits set). Reg 8/10 upper nibble always reads 1, reg 11
+// always reads 0x20; $0C and above read 0xff.
+pub fn Machine.c128_mmu_peek(m: Machine, off: i32) -> u8 {
+    if off < 0xc {
+        if off == 5 {
+            let bit7: i32 = if m.c128_40col { 0x80 } else { 0 }
+            ((m.mmu[5] & 0x0f) | 0x30 | bit7).to_u8()
+        } else if off == 8 || off == 10 {
+            (m.mmu[off.to_u64()] | 0xf0).to_u8()
+        } else if off == 11 {
+            0x20
+        } else {
+            m.mmu[off.to_u64()].to_u8()
+        }
+    } else {
+        0xff
+    }
+}
+
+// VICE c128_mmu_read/c128_mmu_store: the $D5 page in C128 mode.
+pub fn Machine.c128_mmu_read(m: Machine, addr: u16) -> u8 {
+    Machine.c128_mmu_peek(m, (addr & 0xff).to_i32())
+}
+
+pub fn Machine.c128_mmu_store(mut m: Machine, addr: u16, value: u8) {
+    let off = (addr & 0xff).to_i32()
+    if off < 0xb {
+        let oldvalue = m.mmu[off.to_u64()]
+        m.mmu[off.to_u64()] = value.to_i32()
+        let v = value.to_i32()
+        if off == 5 {
+            // Mode register: the RAW value stays stored; VICE's checks below
+            // use (value & 0x7f) | 0x30. P1 is 8502-only, so the CPU switch
+            // and the cart C64-mode notification are no-ops; the actual mode
+            // change happens in c128_update_config below.
+        } else if off == 6 {
+            // RAM config: dma bank (VIC fetch base) first, then shared limits.
+            Machine.c128_update_shared(mut m, v)
+        } else if off == 8 {
+            // Bank latch: not committed until the page-0 low byte is written.
+            m.mmu[off.to_u64()] = oldvalue
+            m.mmu_p0h = v
+        } else if off == 10 {
+            m.mmu[off.to_u64()] = oldvalue
+            m.mmu_p1h = v
+        } else if off == 7 {
+            m.mmu[8] = m.mmu_p0h
+        } else if off == 9 {
+            m.mmu[10] = m.mmu_p1h
+        }
+        // case 0 needs no action: c128_ram_base reads mmu[0] live.
+        Machine.c128_update_page01(mut m)
+        Machine.c128_update_config(mut m)
+    }
+}
+
+// $FF00-$FF04/$FF05+ in C128 mode (VICE mmu_ffxx_read/mmu_ffxx_store).
+pub fn Machine.c128_mmu_ffxx_read(mut m: Machine, addr: u16) -> u8 {
+    let a = addr.to_i32()
+    if a >= 0xff00 && a <= 0xff04 {
+        // RAW mmu readback (no |0xf0).
+        m.mmu[(a & 0xf).to_u64()].to_u8()
+    } else if (m.mmu[0] & 0x30) == 0x00 {
+        Machine.c128_hi_read(m, addr)
+    } else if (m.mmu[0] & 0x30) == 0x10 {
+        m.vic.last_bus // internal function ROM, no cart -> open bus
+    } else if (m.mmu[0] & 0x30) == 0x20 {
+        m.vic.last_bus // external function ROM, no cart -> open bus
+    } else {
+        Machine.c128_top_shared_read(m, addr)
+    }
+}
+
+pub fn Machine.c128_mmu_ffxx_store(mut m: Machine, addr: u16, value: u8) {
+    let a = addr.to_i32()
+    if a == 0xff00 {
+        Machine.c128_mmu_store(mut m, 0, value)
+    } else if a <= 0xff04 {
+        // Quirk: $FF01-$FF04 stores reload mmu[0] from mmu[1..4]; the written
+        // value is ignored.
+        Machine.c128_mmu_store(mut m, 0, m.mmu[(a & 0xf).to_u64()].to_u8())
+    } else {
+        Machine.c128_hi_store(mut m, addr, value)
+    }
+}
+
+// VICE c128_mem_mmu_wrap_read: returns 0x100 when the access is NOT remapped
+// (caller falls back to its normal path), otherwise the remapped byte.
+priv fn c128_wrap_read(m: Machine, address: u16) -> i32 {
+    if address == 0 || address == 1 {
+        return 0x100
+    }
+    let pos = (address & 0xff).to_i32()
+    let page = (address >> 8).to_i32()
+    let bank = 0
+    let remapped = false
+    if ((page == 0 || page == 1)) && m.c64_mode && m.zp_sp_shared {
+        remapped = true // shared RAM, bank stays 0
+    } else if page == 0 && m.c64_mode && !m.zp_sp_shared && m.page_one == 0 {
+        page = 1
+        bank = m.c64_mode_bank
+        remapped = true
+    } else if page == 1 && m.c64_mode && !m.zp_sp_shared && m.page_one == 0 && m.page_zero == 1 {
+        page = 0
+        bank = m.c64_mode_bank
+        remapped = true
+    } else if ((page == 0 || page == 1)) && m.c64_mode && !m.zp_sp_shared {
+        bank = m.c64_mode_bank
+        remapped = true
+    } else if m.page_zero == 0 && m.page_one == 1 && m.page_zero_bank == 0 && m.page_one_bank == 0 {
+        return 0x100
+    } else if m.zp_sp_shared && page == 1 {
+        page = m.page_one
+        remapped = true
+    } else if m.zp_sp_shared && page == 0 {
+        page = m.page_zero
+        remapped = true
+    } else if page == 1 {
+        page = m.page_one
+        bank = m.page_one_bank
+        remapped = true
+    } else if page == m.page_one && m.c64_mode && m.page_one_bank == m.c64_mode_bank {
+        page = 1
+        bank = m.page_one_bank
+        remapped = true
+    } else if page == m.page_one && m.page_one_target_ram {
+        page = 1
+        bank = m.page_one_bank
+        remapped = true
+    } else if page == 0 {
+        page = m.page_zero
+        bank = m.page_zero_bank
+        remapped = true
+    } else if page == m.page_zero && m.c64_mode && m.page_zero_bank == m.c64_mode_bank {
+        page = 0
+        bank = m.page_zero_bank
+        remapped = true
+    } else if page == m.page_zero && m.page_zero_target_ram {
+        page = 0
+        bank = m.page_zero_bank
+        remapped = true
+    }
+    if remapped {
+        m.ram128[(((bank << 16) | (page << 8)) + pos).to_u64()].to_i32()
+    } else {
+        0x100
+    }
+}
+
+// VICE c128_mem_mmu_wrap_read_zero: same translation, page 0 bytes only.
+priv fn c128_wrap_read_zero(m: Machine, address: u16) -> i32 {
+    if address == 0 || address == 1 {
+        return 0x100
+    }
+    let pos = (address & 0xff).to_i32()
+    if m.c64_mode && m.zp_sp_shared {
+        return m.ram128[pos.to_u64()].to_i32()
+    }
+    if m.c64_mode && !m.zp_sp_shared && m.page_one == 0 {
+        return m.ram128[((m.c64_mode_bank << 16) | 0x100 | pos).to_u64()].to_i32()
+    }
+    if m.c64_mode && !m.zp_sp_shared {
+        return m.ram128[((m.c64_mode_bank << 16) | pos).to_u64()].to_i32()
+    }
+    if m.page_zero == 0 && m.page_zero_bank == 0 {
+        return 0x100
+    }
+    if m.zp_sp_shared {
+        return m.ram128[((m.page_zero << 8) | pos).to_u64()].to_i32()
+    }
+    m.ram128[((m.page_zero_bank << 16) | (m.page_zero << 8) | pos).to_u64()].to_i32()
+}
+
+// VICE c128_mem_mmu_wrap_store: returns true when the store was remapped and
+// done (the caller must NOT write), false when the caller must do its normal
+// write. Note the store chain's target branches differ from the read chain's
+// (no bank==c64_mode_bank condition) — that asymmetry is in VICE and kept.
+priv fn c128_wrap_store(mut m: Machine, address: u16, value: u8) -> bool {
+    if address == 0 || address == 1 {
+        return false
+    }
+    let pos = (address & 0xff).to_i32()
+    let page = (address >> 8).to_i32()
+    let bank = 0
+    let remapped = false
+    if ((page == 0 || page == 1)) && m.c64_mode && m.zp_sp_shared {
+        remapped = true
+    } else if page == 0 && m.c64_mode && !m.zp_sp_shared && m.page_one == 0 {
+        page = 1
+        bank = m.c64_mode_bank
+        remapped = true
+    } else if page == 1 && m.c64_mode && !m.zp_sp_shared && m.page_one == 0 && m.page_zero == 1 {
+        page = 0
+        bank = m.c64_mode_bank
+        remapped = true
+    } else if ((page == 0 || page == 1)) && m.c64_mode && !m.zp_sp_shared {
+        bank = m.c64_mode_bank
+        remapped = true
+    } else if m.page_zero == 0 && m.page_one == 1 && m.page_zero_bank == 0 && m.page_one_bank == 0 {
+        return false
+    } else if m.zp_sp_shared && page == 1 {
+        page = m.page_one
+        remapped = true
+    } else if m.zp_sp_shared && page == 0 {
+        page = m.page_zero
+        remapped = true
+    } else if page == 1 {
+        page = m.page_one
+        bank = m.page_one_bank
+        remapped = true
+    } else if page == m.page_one && m.c64_mode {
+        page = 1
+        bank = m.page_one_bank
+        remapped = true
+    } else if page == m.page_one && m.page_one_target_ram {
+        page = 1
+        bank = m.page_one_bank
+        remapped = true
+    } else if page == 0 {
+        page = m.page_zero
+        bank = m.page_zero_bank
+        remapped = true
+    } else if page == m.page_zero && m.c64_mode {
+        page = 0
+        bank = m.page_zero_bank
+        remapped = true
+    } else if page == m.page_zero && m.page_zero_target_ram {
+        page = 0
+        bank = m.page_zero_bank
+        remapped = true
+    }
+    if remapped {
+        m.ram128[(((bank << 16) | (page << 8)) + pos).to_u64()] = value
+        return true
+    }
+    false
+}
+
+// --- C128 region handlers (VICE c128mem.c) ----------------------------------
+//
+// Shared-RAM macros: READ/STORE_TOP_SHARED pick between the bank-0 copy
+// (mem_ram[addr]) and the CPU's bank copy (ram_bank[addr]) using strict `>` /
+// `<` against the shared limits. P1 skips the mem_dma_rw branches and the
+// cartridge hooks.
+
+// $D000 chargen ROM page (C128 mode, mmu[0] bit 0 set + HIGH == 0).
+priv fn c128_chargen_read(m: Machine, addr: u16) -> u8 {
+    m.chargen[(m.chargen_ptr + (addr.to_i32() & 0xfff)).to_u64()]
+}
+
+// Zero page $00-$FF: $00/$01 are the parallel port, the rest goes through the
+// page-0 wrap chain into the zero-page target.
+pub fn Machine.c128_zero_read(mut m: Machine, addr: u16) -> u8 {
+    let a = (addr & 0xff).to_i32()
+    if a == 0 {
+        m.pport_dir_read.to_u8()
+    } else if a == 1 {
+        // data readback + bit-7 "capacitor": discharge when the drop-off
+        // timer expired, then force bit 7 from the capacitor for input pins.
+        let v = m.pport_data_read.to_u8()
+        if m.pport_cap_fall != 0 && m.pport_cap_clk < m.cycles.to_i64() {
+            m.pport_cap_fall = 0
+            m.pport_cap_bit7 = 0
+        }
+        if (m.pport_dir_read & 0x80) == 0 {
+            (v & 0x7f) | (m.pport_cap_bit7.to_u8() & 0x80)
+        } else {
+            v
+        }
+    } else {
+        let r = c128_wrap_read_zero(m, addr)
+        if r == 0x100 {
+            m.ram128[(c128_zp_base(m) + a).to_u64()]
+        } else {
+            r.to_u8()
+        }
+    }
+}
+
+pub fn Machine.c128_zero_store(mut m: Machine, addr: u16, value: u8) {
+    let a = (addr & 0xff).to_i32()
+    if a == 0 {
+        // The phi1 bus value lands in the zero-page target first, then the
+        // port itself updates (VICE zero_store case 0).
+        m.ram128[c128_zp_base(m).to_u64()] = m.vic.last_bus
+        // Charge transfer: bit 7 flipped while it is an output.
+        if (m.pport_dir & 0x80) != 0 && ((m.pport_dir ^ value.to_i32()) & 0x80) != 0 {
+            m.pport_cap_clk = m.cycles.to_i64() + 53000
+            m.pport_cap_bit7 = m.pport_data & 0x80
+            m.pport_cap_fall = 1
+        }
+        if m.pport_dir != value.to_i32() {
+            m.pport_dir = value.to_i32()
+            Machine.c128_pla_config_changed(mut m)
+        }
+    } else if a == 1 {
+        m.ram128[(c128_sp_base(m) + 1).to_u64()] = m.vic.last_bus
+        // Writing an output bit 7 charges the capacitor.
+        if (m.pport_dir & 0x80) != 0 {
+            m.pport_cap_bit7 = value.to_i32() & 0x80
+            m.pport_cap_clk = m.cycles.to_i64() + 53000
+            m.pport_cap_fall = 1
+        }
+        if m.pport_data != value.to_i32() {
+            m.pport_data = value.to_i32()
+            Machine.c128_pla_config_changed(mut m)
+        }
+    } else {
+        if !c128_wrap_store(mut m, addr, value) {
+            m.ram128[(c128_zp_base(m) + a).to_u64()] = value
+        }
+    }
+}
+
+// Stack page $0100-$01FF.
+pub fn Machine.c128_one_read(m: Machine, addr: u16) -> u8 {
+    let r = c128_wrap_read(m, addr)
+    if r == 0x100 {
+        m.ram128[(c128_sp_base(m) + (addr.to_i32() - 0x100)).to_u64()]
+    } else {
+        r.to_u8()
+    }
+}
+
+pub fn Machine.c128_one_store(mut m: Machine, addr: u16, value: u8) {
+    if !c128_wrap_store(mut m, addr, value) {
+        m.ram128[(c128_sp_base(m) + (addr.to_i32() - 0x100)).to_u64()] = value
+    }
+}
+
+// $0200-$3FFF: RAM, or shared bottom RAM / lo-BASIC-area handling.
+pub fn Machine.c128_lo_read(m: Machine, addr: u16) -> u8 {
+    let r = c128_wrap_read(m, addr)
+    if r == 0x100 {
+        if addr.to_i32() < m.bottom_shared {
+            m.ram128[addr.to_u64()]
+        } else {
+            m.ram128[(c128_ram_base(m) + addr.to_i32()).to_u64()]
+        }
+    } else {
+        r.to_u8()
+    }
+}
+
+pub fn Machine.c128_lo_store(mut m: Machine, addr: u16, value: u8) {
+    if !c128_wrap_store(mut m, addr, value) {
+        if addr.to_i32() < m.bottom_shared {
+            m.ram128[addr.to_u64()] = value
+        } else {
+            m.ram128[(c128_ram_base(m) + addr.to_i32()).to_u64()] = value
+        }
+    }
+}
+
+// Plain RAM (bank-selected via mmu[0] bit 6, wrap chain, no shared logic).
+pub fn Machine.c128_ram_read(m: Machine, addr: u16) -> u8 {
+    let r = c128_wrap_read(m, addr)
+    if r == 0x100 {
+        m.ram128[(c128_ram_base(m) + addr.to_i32()).to_u64()]
+    } else {
+        r.to_u8()
+    }
+}
+
+pub fn Machine.c128_ram_store(mut m: Machine, addr: u16, value: u8) {
+    if !c128_wrap_store(mut m, addr, value) {
+        m.ram128[(c128_ram_base(m) + addr.to_i32()).to_u64()] = value
+    }
+}
+
+// $4000-$BFFF BASIC ROM reads (no cart replacement in P1); stores go straight
+// to the RAM bank (no wrap, no shared logic).
+pub fn Machine.c128_basic_read(m: Machine, addr: u16) -> u8 {
+    m.c128_basic_rom[(addr.to_i32() - 0x4000).to_u64()]
+}
+
+pub fn Machine.c128_basic_store(mut m: Machine, addr: u16, value: u8) {
+    m.ram128[(c128_ram_base(m) + addr.to_i32()).to_u64()] = value
+}
+
+// $C000-$CFFF editor ROM read; stores go to shared/normal RAM directly.
+pub fn Machine.c128_editor_read(m: Machine, addr: u16) -> u8 {
+    m.c128_basic_rom[(addr.to_i32() - 0x4000).to_u64()]
+}
+
+pub fn Machine.c128_editor_store(mut m: Machine, addr: u16, value: u8) {
+    if addr.to_i32() > m.top_shared_limit {
+        m.ram128[addr.to_u64()] = value
+    } else {
+        m.ram128[(c128_ram_base(m) + addr.to_i32()).to_u64()] = value
+    }
+}
+
+// $E000-$FEFF KERNAL ROM read; stores go to shared/normal RAM directly.
+pub fn Machine.c128_hi_read(m: Machine, addr: u16) -> u8 {
+    m.c128_kernal_rom[(addr.to_i32() & 0x1fff).to_u64()]
+}
+
+pub fn Machine.c128_hi_store(mut m: Machine, addr: u16, value: u8) {
+    if addr.to_i32() > m.top_shared_limit {
+        m.ram128[addr.to_u64()] = value
+    } else {
+        m.ram128[(c128_ram_base(m) + addr.to_i32()).to_u64()] = value
+    }
+}
+
+// Top shared region with page 0/1 translation.
+pub fn Machine.c128_top_shared_read(m: Machine, addr: u16) -> u8 {
+    let r = c128_wrap_read(m, addr)
+    if r == 0x100 {
+        if addr.to_i32() > m.top_shared_limit {
+            m.ram128[addr.to_u64()]
+        } else {
+            m.ram128[(c128_ram_base(m) + addr.to_i32()).to_u64()]
+        }
+    } else {
+        r.to_u8()
+    }
+}
+
+pub fn Machine.c128_top_shared_store(mut m: Machine, addr: u16, value: u8) {
+    if !c128_wrap_store(mut m, addr, value) {
+        if addr.to_i32() > m.top_shared_limit {
+            m.ram128[addr.to_u64()] = value
+        } else {
+            m.ram128[(c128_ram_base(m) + addr.to_i32()).to_u64()] = value
+        }
+    }
+}
+
+// $D800-$DBFF color RAM (CPU half offset from pport; reads OR in phi1).
+pub fn Machine.c128_colorram_read(m: Machine, addr: u16) -> u8 {
+    m.color128[(m.color_cpu_off + (addr.to_i32() & 0x3ff)).to_u64()] | (m.vic.last_bus & 0xf0)
+}
+
+pub fn Machine.c128_colorram_store(mut m: Machine, addr: u16, value: u8) {
+    m.color128[(m.color_cpu_off + (addr.to_i32() & 0x3ff)).to_u64()] = value & 0x0f
+}
+
+// --- C128 I/O dispatch and VDC stub -----------------------------------------
+//
+// VICE c128io_init device list: VIC $D000-$D3FF (mask 0x3f, HIGH), SID
+// $D400-$D4FF (both halves mirror $D400-$D41F), VDC $D600-$D6FF (mask 0x01,
+// NORMAL), CIA2 $DD00-$DDFF (mask 0x0f, HIGH). No cart in P1, so $DE/$DF have
+// no device and read as phi1. No io list match -> phi1 (open bus).
+
+priv fn c128_io_read(mut m: Machine, addr: u16) -> u8 {
+    let a = addr.to_i32()
+    if a >= 0xd000 && a <= 0xd3ff {
+        return Vic.read(mut m.vic, addr)
+    }
+    if a >= 0xd400 && a <= 0xd4ff {
+        return Sid.read(mut m.sid, addr)
+    }
+    if a >= 0xd600 && a <= 0xd6ff {
+        return Machine.c128_vdc_read(mut m, addr)
+    }
+    if a >= 0xdd00 && a <= 0xddff {
+        if (addr & 0x0f) == 0 && m.drive1541.enabled {
+            Drive1541.catch_up(mut m)
+            return Drive1541.cia2_read_pa(m.drive1541, m.cia2)
+        }
+        return Cia.read(mut m.cia2, addr)
+    }
+    m.vic.last_bus
+}
+
+priv fn c128_io_write(mut m: Machine, addr: u16, v: u8) {
+    let a = addr.to_i32()
+    if a >= 0xd000 && a <= 0xd3ff {
+        Vic.write(mut m.vic, addr, v)
+    } else if a >= 0xd400 && a <= 0xd4ff {
+        Sid.write(mut m.sid, addr, v)
+    } else if a >= 0xd600 && a <= 0xd6ff {
+        Machine.c128_vdc_store(mut m, addr, v)
+    } else if a >= 0xdd00 && a <= 0xddff {
+        if m.in_cpu_step {
+            let r = addr & 0x0f
+            if (r == 0 || r == 2) && m.drive1541.enabled {
+                Drive1541.catch_up_at(mut m, m.cycles + 1)
+                Cia.write(mut m.cia2, addr, v)
+                Drive1541.iec_from_cia2(mut m.drive1541, m.cia2)
+            } else {
+                Cia.write(mut m.cia2, addr, v)
+            }
+        } else {
+            m.cia_writes.push((addr, v))
+        }
+    }
+    // $D7xx/$DExx/$DFxx: no device in P1 -> no-op.
+}
+
+// CIA1 with the keyboard/joystick matrix on $DC00/$DC01 (same as the C64 path).
+priv fn c128_cia1_read(mut m: Machine, addr: u16) -> u8 {
+    let v = Cia.read(mut m.cia1, addr)
+    if addr == 0xdc00 {
+        return Machine.cia1_pa(m)
+    }
+    if addr == 0xdc01 {
+        let base = Machine.cia1_pb(m)
+        let pins = Cia.port_b_value(m.cia1)
+        let with_ta = if (m.cia1.cra & 0x02) != 0 { (base & 0xbf) | (pins & 0x40) } else { base }
+        if (m.cia1.crb & 0x02) != 0 { (with_ta & 0x7f) | (pins & 0x80) } else { with_ta }
+    } else {
+        v
+    }
+}
+
+priv fn c128_cia1_write(mut m: Machine, addr: u16, v: u8) {
+    if m.in_cpu_step {
+        Cia.write(mut m.cia1, addr, v)
+    } else {
+        m.cia_writes.push((addr, v))
+    }
+}
+
+priv fn c128_cia2_read(mut m: Machine, addr: u16) -> u8 {
+    if (addr & 0x0f) == 0 && m.drive1541.enabled {
+        Drive1541.catch_up(mut m)
+        return Drive1541.cia2_read_pa(m.drive1541, m.cia2)
+    }
+    Cia.read(mut m.cia2, addr)
+}
+
+priv fn c128_cia2_write(mut m: Machine, addr: u16, v: u8) {
+    if m.in_cpu_step {
+        let r = addr & 0x0f
+        if (r == 0 || r == 2) && m.drive1541.enabled {
+            Drive1541.catch_up_at(mut m, m.cycles + 1)
+            Cia.write(mut m.cia2, addr, v)
+            Drive1541.iec_from_cia2(mut m.drive1541, m.cia2)
+        } else {
+            Cia.write(mut m.cia2, addr, v)
+        }
+    } else {
+        m.cia_writes.push((addr, v))
+    }
+}
+
+// VDC stub (P1: no renderer). Even read = revision 1 | ready | in-border
+// (display stays disabled, status always ready, lightpen idle). Odd read =
+// register value with read-only mask; pointer 31 reads VDC RAM and increments
+// the 16-bit pointer. Even write sets the register pointer (mask 0x3f); odd
+// write stores the register (16/17 are read-only, 31 writes VDC RAM at the
+// pointer). Rendering side effects are skipped.
+priv fn c128_vdc_regmask(ptr: i32) -> u8 {
+    if ptr == 5 { 0xe0 }
+    else if ptr == 8 { 0xfc }
+    else if ptr == 9 { 0xe0 }
+    else if ptr == 10 { 0x80 }
+    else if ptr == 11 { 0xe0 }
+    else if ptr == 23 { 0xe0 }
+    else if ptr == 28 { 0x0f }
+    else if ptr == 29 { 0xe0 }
+    else if ptr == 36 { 0xf0 }
+    else if ptr == 37 { 0x3f }
+    else { 0 }
+}
+
+pub fn Machine.c128_vdc_read(mut m: Machine, addr: u16) -> u8 {
+    if (addr & 1) != 0 {
+        if m.vdc_update_reg == 31 {
+            let ptr = (m.vdc_regs[18].to_i32() << 8) | m.vdc_regs[19].to_i32()
+            let v = m.vdc[(ptr & 0x3fff).to_u64()]
+            let nptr = (ptr + 1) & 0xffff
+            m.vdc_regs[18] = ((nptr >> 8) & 0xff).to_u8()
+            m.vdc_regs[19] = (nptr & 0xff).to_u8()
+            v
+        } else if m.vdc_update_reg < 38 {
+            m.vdc_regs[m.vdc_update_reg.to_u64()] | c128_vdc_regmask(m.vdc_update_reg)
+        } else {
+            0xff
+        }
+    } else {
+        0xa1
+    }
+}
+
+pub fn Machine.c128_vdc_store(mut m: Machine, addr: u16, value: u8) {
+    if (addr & 1) != 0 {
+        let ptr = m.vdc_update_reg
+        if ptr < 38 {
+            m.vdc_regs[ptr.to_u64()] = value
+            if ptr == 30 {
+                // Word Count + initiate fill or copy (VICE vdc_perform_fillcopy).
+                // Advances the update-address pointer (regs 18/19) by blklen.
+                let blklen = if m.vdc_regs[30] != 0 { m.vdc_regs[30].to_i32() } else { 256 }
+                let adr = (m.vdc_regs[18].to_i32() << 8) | m.vdc_regs[19].to_i32()
+                if (m.vdc_regs[24].to_i32() & 0x80) != 0 {
+                    // COPY from block start address (regs 32/33).
+                    let adr2 = (m.vdc_regs[32].to_i32() << 8) | m.vdc_regs[33].to_i32()
+                    for i in 0..blklen {
+                        m.vdc[(((adr + i) & 0x3fff)).to_u64()] = m.vdc[(((adr2 + i) & 0x3fff)).to_u64()]
+                    }
+                    adr2 = (adr2 + blklen) & 0xffff
+                    m.vdc_regs[31] = m.vdc[(((adr2 - 1) & 0x3fff)).to_u64()]
+                    m.vdc_regs[32] = ((adr2 >> 8) & 0xff).to_u8()
+                    m.vdc_regs[33] = (adr2 & 0xff).to_u8()
+                } else {
+                    // FILL: write reg 31 to blklen bytes at the update address.
+                    for i in 0..blklen {
+                        m.vdc[(((adr + i) & 0x3fff)).to_u64()] = m.vdc_regs[31]
+                    }
+                }
+                adr = (adr + blklen) & 0xffff
+                m.vdc_regs[18] = ((adr >> 8) & 0xff).to_u8()
+                m.vdc_regs[19] = (adr & 0xff).to_u8()
+            } else if ptr == 31 {
+                // Data for memory write (VICE vdc_write_data): store at the
+                // update address, then increment the 16-bit pointer.
+                let adr = (m.vdc_regs[18].to_i32() << 8) | m.vdc_regs[19].to_i32()
+                m.vdc[(adr & 0x3fff).to_u64()] = value
+                let nptr = (adr + 1) & 0xffff
+                m.vdc_regs[18] = ((nptr >> 8) & 0xff).to_u8()
+                m.vdc_regs[19] = (nptr & 0xff).to_u8()
+            }
+        }
+    } else {
+        m.vdc_update_reg = (value & 0x3f).to_i32()
+    }
+}
+
+// --- C128 memory map ---------------------------------------------------------
+//
+// C128 mode (VICE c128meminit.c): the table is indexed by mmu[0] — bit 0 IO,
+// bit 1 LO ROM, bits 2-3 MID, bits 4-5 HIGH, bit 6 bank. Function-ROM areas
+// read as phi1 open bus and store through to RAM (no cart in P1). C64 mode
+// (config64 0-7 without a cart): $00/$01 pport, $02-$3F lo, $40-$BF RAM,
+// $C0-$FE top-shared; $D0-$DF per config (chargen for 1-3, C128 I/O for
+// 5-7); $E0-$FF KERNAL64 for 2/3/6/7; $FF writes always go to RAM.
+
+pub fn Machine.c128_read_raw(mut m: Machine, addr: u16) -> u8 {
+    if m.c64_mode {
+        return Machine.c128_c64_read(mut m, addr)
+    }
+    let j = m.mmu[0] & 0xff
+    let page = (addr >> 8).to_i32()
+    if page == 0 {
+        return Machine.c128_zero_read(mut m, addr)
+    }
+    if page == 1 {
+        return Machine.c128_one_read(m, addr)
+    }
+    if page <= 0x3f {
+        if (j & 0xc0) == 0 {
+            return Machine.c128_ram_read(m, addr)
+        }
+        return Machine.c128_lo_read(m, addr)
+    }
+    if page <= 0x7f {
+        if (j & 2) == 0 {
+            return Machine.c128_basic_read(m, addr)
+        }
+        return Machine.c128_ram_read(m, addr)
+    }
+    if page <= 0xbf {
+        let sel = (j >> 2) & 3
+        if sel == 0 {
+            return Machine.c128_basic_read(m, addr)
+        }
+        if sel == 3 {
+            return Machine.c128_ram_read(m, addr)
+        }
+        return m.vic.last_bus // internal/external function ROM, no cart
+    }
+    if page <= 0xcf {
+        let sel = (j >> 4) & 3
+        if sel == 0 {
+            return Machine.c128_editor_read(m, addr)
+        }
+        if sel == 3 {
+            if (j & 0xc0) == 0 {
+                return Machine.c128_ram_read(m, addr)
+            }
+            return Machine.c128_top_shared_read(m, addr)
+        }
+        return m.vic.last_bus // function ROM, no cart
+    }
+    if page <= 0xdf {
+        if (j & 1) != 0 {
+            // chargen / function-RAM side
+            let sel = (j >> 4) & 3
+            if sel == 0 {
+                return c128_chargen_read(m, addr)
+            }
+            if sel == 3 {
+                if (j & 0xc0) == 0 {
+                    return Machine.c128_ram_read(m, addr)
+                }
+                return Machine.c128_top_shared_read(m, addr)
+            }
+            return m.vic.last_bus // function ROM, no cart
+        }
+        // I/O page
+        if page <= 0xd4 {
+            return c128_io_read(mut m, addr)
+        }
+        if page == 0xd5 {
+            return Machine.c128_mmu_read(m, addr)
+        }
+        if page == 0xd6 || page == 0xd7 {
+            return c128_io_read(mut m, addr)
+        }
+        if page <= 0xdb {
+            return Machine.c128_colorram_read(m, addr)
+        }
+        if page == 0xdc {
+            return c128_cia1_read(mut m, addr)
+        }
+        if page == 0xdd {
+            return c128_cia2_read(mut m, addr)
+        }
+        return c128_io_read(mut m, addr) // $DE/$DF cart I/O, no cart -> phi1
+    }
+    if page <= 0xfe {
+        let sel = (j >> 4) & 3
+        if sel == 0 {
+            return Machine.c128_hi_read(m, addr)
+        }
+        if sel == 3 {
+            if (j & 0xc0) == 0 {
+                return Machine.c128_ram_read(m, addr)
+            }
+            return Machine.c128_top_shared_read(m, addr)
+        }
+        return m.vic.last_bus // function ROM, no cart
+    }
+    Machine.c128_mmu_ffxx_read(mut m, addr)
+}
+
+pub fn Machine.c128_write_raw(mut m: Machine, addr: u16, v: u8) {
+    if m.c64_mode {
+        return Machine.c128_c64_write(mut m, addr, v)
+    }
+    let j = m.mmu[0] & 0xff
+    let page = (addr >> 8).to_i32()
+    if page == 0 {
+        return Machine.c128_zero_store(mut m, addr, v)
+    }
+    if page == 1 {
+        return Machine.c128_one_store(mut m, addr, v)
+    }
+    if page <= 0x3f {
+        if (j & 0xc0) == 0 {
+            return Machine.c128_ram_store(mut m, addr, v)
+        }
+        return Machine.c128_lo_store(mut m, addr, v)
+    }
+    if page <= 0x7f {
+        if (j & 2) == 0 {
+            return Machine.c128_basic_store(mut m, addr, v)
+        }
+        return Machine.c128_ram_store(mut m, addr, v)
+    }
+    if page <= 0xbf {
+        let sel = (j >> 2) & 3
+        if sel == 0 {
+            return Machine.c128_basic_store(mut m, addr, v)
+        }
+        if sel == 3 {
+            return Machine.c128_ram_store(mut m, addr, v)
+        }
+        // function ROM area, no cart: stores fall through to RAM
+        return Machine.c128_ram_store(mut m, addr, v)
+    }
+    if page <= 0xcf {
+        let sel = (j >> 4) & 3
+        if sel == 0 {
+            return Machine.c128_editor_store(mut m, addr, v)
+        }
+        if sel == 3 {
+            if (j & 0xc0) == 0 {
+                return Machine.c128_ram_store(mut m, addr, v)
+            }
+            return Machine.c128_top_shared_store(mut m, addr, v)
+        }
+        // function ROM, no cart (bank-0 split only matters for carts)
+        if (j & 0xc0) == 0 {
+            return Machine.c128_ram_store(mut m, addr, v)
+        }
+        return Machine.c128_top_shared_store(mut m, addr, v)
+    }
+    if page <= 0xdf {
+        if (j & 1) != 0 {
+            let sel = (j >> 4) & 3
+            if sel == 0 {
+                // chargen area writes go to the KERNAL-style RAM path
+                return Machine.c128_hi_store(mut m, addr, v)
+            }
+            if sel == 3 {
+                if (j & 0xc0) == 0 {
+                    return Machine.c128_ram_store(mut m, addr, v)
+                }
+                return Machine.c128_top_shared_store(mut m, addr, v)
+            }
+            if (j & 0xc0) == 0 {
+                return Machine.c128_ram_store(mut m, addr, v)
+            }
+            return Machine.c128_top_shared_store(mut m, addr, v)
+        }
+        // I/O page
+        if page <= 0xd4 {
+            return c128_io_write(mut m, addr, v)
+        }
+        if page == 0xd5 {
+            return Machine.c128_mmu_store(mut m, addr, v)
+        }
+        if page == 0xd6 || page == 0xd7 {
+            return c128_io_write(mut m, addr, v)
+        }
+        if page <= 0xdb {
+            return Machine.c128_colorram_store(mut m, addr, v)
+        }
+        if page == 0xdc {
+            return c128_cia1_write(mut m, addr, v)
+        }
+        if page == 0xdd {
+            return c128_cia2_write(mut m, addr, v)
+        }
+        // $DE/$DF cart I/O: no cart in P1 -> ignore
+        ()
+    } else if page <= 0xfe {
+        let sel = (j >> 4) & 3
+        if sel == 0 {
+            return Machine.c128_hi_store(mut m, addr, v)
+        }
+        if sel == 3 {
+            if (j & 0xc0) == 0 {
+                return Machine.c128_ram_store(mut m, addr, v)
+            }
+            return Machine.c128_top_shared_store(mut m, addr, v)
+        }
+        // function ROM, no cart
+        if (j & 0xc0) == 0 {
+            return Machine.c128_ram_store(mut m, addr, v)
+        }
+        Machine.c128_top_shared_store(mut m, addr, v)
+    } else {
+        Machine.c128_mmu_ffxx_store(mut m, addr, v)
+    }
+}
+
+// C64 mode read (config64 0-7; P1 has no cart bits).
+priv fn Machine.c128_c64_read(mut m: Machine, addr: u16) -> u8 {
+    let cfg = m.config64 & 7
+    let page = (addr >> 8).to_i32()
+    if page == 0 {
+        return Machine.c128_zero_read(mut m, addr)
+    }
+    if page == 1 {
+        return Machine.c128_one_read(m, addr)
+    }
+    if page <= 0x3f {
+        return Machine.c128_lo_read(m, addr)
+    }
+    if page <= 0xbf {
+        return Machine.c128_ram_read(m, addr)
+    }
+    if page <= 0xdf {
+        if cfg == 1 || cfg == 2 || cfg == 3 {
+            return c128_chargen_read(m, addr)
+        }
+        if cfg == 5 || cfg == 6 || cfg == 7 {
+            return c128_c64_mode_io_read(mut m, addr)
+        }
+        return Machine.c128_top_shared_read(m, addr)
+    }
+    if cfg == 2 || cfg == 3 || cfg == 6 || cfg == 7 {
+        // KERNAL64 at $E000-$FFFF
+        return if m.kernal.len() > 0 {
+            m.kernal[(addr.to_i32() & 0x1fff).to_u64()]
+        } else {
+            m.vic.last_bus
+        }
+    }
+    Machine.c128_top_shared_read(m, addr)
+}
+
+// C64 mode write: $FF always goes to RAM (the MMU is frozen in C64 mode —
+// $D5 is open bus, so there is no other MMU write path).
+priv fn Machine.c128_c64_write(mut m: Machine, addr: u16, v: u8) {
+    let cfg = m.config64 & 7
+    let page = (addr >> 8).to_i32()
+    if page == 0 {
+        return Machine.c128_zero_store(mut m, addr, v)
+    }
+    if page == 1 {
+        return Machine.c128_one_store(mut m, addr, v)
+    }
+    if page <= 0x3f {
+        return Machine.c128_lo_store(mut m, addr, v)
+    }
+    if page >= 0xd0 && page <= 0xdf && (cfg == 5 || cfg == 6 || cfg == 7) {
+        if page == 0xd5 {
+            () // open bus, writes ignored
+        } else if page >= 0xd8 && page <= 0xdb {
+            Machine.c128_colorram_store(mut m, addr, v)
+        } else if page == 0xdc {
+            c128_cia1_write(mut m, addr, v)
+        } else if page == 0xdd {
+            c128_cia2_write(mut m, addr, v)
+        } else {
+            c128_io_write(mut m, addr, v)
+        }
+    } else {
+        Machine.c128_top_shared_store(mut m, addr, v)
+    }
+}
+
+// C64 mode $D0-$DF I/O (configs 5-7): $D5 is open bus, $D8-$DB color RAM,
+// $DC/$DD direct CIA, everything else through the device list.
+priv fn c128_c64_mode_io_read(mut m: Machine, addr: u16) -> u8 {
+    let page = (addr >> 8).to_i32()
+    if page == 0xd5 {
+        return m.vic.last_bus // open bus in C64 mode
+    }
+    if page >= 0xd8 && page <= 0xdb {
+        return Machine.c128_colorram_read(m, addr)
+    }
+    if page == 0xdc {
+        return c128_cia1_read(mut m, addr)
+    }
+    if page == 0xdd {
+        return c128_cia2_read(mut m, addr)
+    }
+    c128_io_read(mut m, addr)
+}
 
 // Effective keyboard: a key is down if held by the host or pressed by the typing queue.
 priv fn key_down(m: Machine, row: u64, col: u64) -> bool {
@@ -336,6 +1546,11 @@ pub fn Machine.tick_one_cycle(mut m: Machine) {
 }
 
 priv fn read_raw(mut m: Machine, addr: u16) -> u8 {
+    if m.is_c128 {
+        // C128: full MMU memory map (no $0001 special case — page 0 goes
+        // through the zero-page handler, where $00/$01 are the parallel port).
+        return Machine.c128_read_raw(mut m, addr)
+    }
     if addr == 0x0001 { return m.ram[1] }
     let cfg = (m.ram[1] & 7) | Cart.pla_bits(m.cart)
     // C64 PLA (VICE c64meminit.c, 32 configs):
@@ -397,7 +1612,9 @@ pub fn Machine.read16(mut m: Machine, addr: u16) -> u16 {
 }
 
 pub fn Machine.write(mut m: Machine, addr: u16, v: u8) {
-    if addr == 0x0001 {
+    if m.is_c128 {
+        Machine.c128_write_raw(mut m, addr, v)
+    } else if addr == 0x0001 {
         m.ram[1] = v
     } else {
         let cfg = (m.ram[1] & 7) | Cart.pla_bits(m.cart)
@@ -427,7 +1644,16 @@ pub fn Machine.write(mut m: Machine, addr: u16, v: u8) {
     }
 }
 
-pub fn Machine.inject(mut m: Machine, addr: u16, v: u8) { m.ram[addr.to_u64()] = v }
+pub fn Machine.inject(mut m: Machine, addr: u16, v: u8) {
+    if m.is_c128 {
+        // Inject into the CPU's current RAM bank of ram128 (VICE injects
+        // through the memory map; the bank base follows mmu[0] bit 6).
+        let base = if (m.mmu[0] & 0x40) != 0 { 65536 } else { 0 }
+        m.ram128[(base + addr.to_i32()).to_u64()] = v
+    } else {
+        m.ram[addr.to_u64()] = v
+    }
+}
 
 pub fn Machine.set_key(mut m: Machine, row: u64, col: u64, pressed: bool) {
     if row < 8 && col < 8 {
@@ -556,13 +1782,24 @@ pub fn Machine.step(mut m: Machine) -> u64 fails { std.NotFound, std.Malformed }
 
 // Scan C64 screen RAM ($0400-$07E7) for the last row starting with "READY."
 // (screen codes 18, 5, 1, 4, 25, 46), matching VICE autostart.c check("READY.").
+// Screen byte for READY-row scanning: C128 reads the CPU's RAM bank of
+// ram128 (bank base from mmu[0] bit 6), C64 reads the 64K image.
+priv fn ready_byte(m: Machine, a: u16) -> u8 {
+    if m.is_c128 {
+        let base = if (m.mmu[0] & 0x40) != 0 { 65536 } else { 0 }
+        m.ram128[(base + a.to_i32()).to_u64()]
+    } else {
+        m.ram[a.to_u64()]
+    }
+}
+
 priv fn find_last_ready_row(m: Machine) -> i64 {
     let found: i64 = -1
     let row: u64 = 0
     while row < 25 {
         let base = 0x0400 + row * 40
-        if m.ram[base] == 18 && m.ram[base + 1] == 5 && m.ram[base + 2] == 1
-           && m.ram[base + 3] == 4 && m.ram[base + 4] == 25 && m.ram[base + 5] == 46 {
+        if ready_byte(m, base.to_u16()) == 18 && ready_byte(m, (base + 1).to_u16()) == 5 && ready_byte(m, (base + 2).to_u16()) == 1
+           && ready_byte(m, (base + 3).to_u16()) == 4 && ready_byte(m, (base + 4).to_u16()) == 25 && ready_byte(m, (base + 5).to_u16()) == 46 {
             found = row.to_i64()
         }
         row = row + 1
@@ -630,7 +1867,13 @@ pub fn Machine.take_samples(mut m: Machine) -> Vec<i16> {
 pub fn Machine.load_prg(mut m: Machine, data: [u8]) fails { std.Malformed } {
     if data.len() < 2 { fail std.Malformed { at: 0 } }
     let addr = (data[0].to_u64() | (data[1].to_u64() << 8)).to_u16()
-    let orig_start = (m.ram[0x2b].to_u64() | (m.ram[0x2c].to_u64() << 8)).to_u16()
+    let orig_start = if m.is_c128 {
+        let lo = Machine.c128_zero_read(mut m, 0x002b)
+        let hi = Machine.c128_zero_read(mut m, 0x002c)
+        (lo.to_u64() | (hi.to_u64() << 8)).to_u16()
+    } else {
+        (m.ram[0x2b].to_u64() | (m.ram[0x2c].to_u64() << 8)).to_u16()
+    }
     for i in 2..data.len() { Machine.inject(mut m, (addr.to_u64() + i - 2).to_u16(), data[i]) }
     let end = (addr.to_u64() + data.len() - 2).to_u16()
     // $2B/$2C = start (preserved); $2D/$2E = end. Mirrors: $AC/$AD=start,
@@ -1004,7 +2247,13 @@ pub fn Machine.reset_soft(mut m: Machine) {
     Cia.set_timing(mut m.cia2, m.model.cpu_freq, power_freq)
     Sid.reset(mut m.sid)
     Vic.reset(mut m.vic)
-    m.ram[1] = 0x37
+    if m.is_c128 {
+        // Soft reset on the C128: re-run the MMU/PLA reset (VICE
+        // c128_reset_hardware) — RAM contents stay intact.
+        Machine.c128_reset_hardware(mut m)
+    } else {
+        m.ram[1] = 0x37
+    }
     Cart.reset(mut m.cart)
     let cpu = m.cpu
     Cpu.reset(mut cpu, mut m)

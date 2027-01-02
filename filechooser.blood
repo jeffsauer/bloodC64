@@ -421,6 +421,47 @@ pub fn fc_rom_missing_message() -> str needs { std.sys.Process } {
     "bloodC64: C64 ROM files not found (kernal.bin, basic.bin, chargen.bin, dos1541.bin).\nLooked in:\n  ${exe}/res/rom (next to the executable)\n  ./res/rom (current directory)\n  $$XDG_DATA_HOME/bloodC64/res/rom\nCopy the res/rom directory next to the bloodC64 executable, or set KernalName/BasicName/ChargenName/DosName1541 in the config.\n"
 }
 
+// --- C128 ROMs ---
+
+pub struct C128Roms {
+    pub basic64: str = ""
+    pub kernal64: str = ""
+    pub chargen: str = ""
+    pub basiclo: str = ""
+    pub basichi: str = ""
+    pub kernal: str = ""
+}
+
+// The C128 ROM set lives in <dir>/res/rom/c128 (VICE names carry a revision
+// suffix, e.g. basic64-901226-01.bin, so match by prefix; the hyphen keeps
+// "kernal-" from matching "kernal64-"). Empty fields = set not found.
+pub fn fc_find_c128_roms(dir: str) -> C128Roms needs { std.sys.Fs } {
+    let roms = C128Roms {}
+    let romdir = fc_join(dir, "res/rom/c128")
+    let entries = try { std.sys.Fs.list(romdir)? } catch { _ => return roms }
+    for e in entries {
+        let name = e.name
+        if !name.ends_with(".bin") { continue }
+        if roms.basic64.len() == 0 && name.starts_with("basic64-") { roms.basic64 = fc_join(romdir, name) }
+        if roms.kernal64.len() == 0 && name.starts_with("kernal64-") { roms.kernal64 = fc_join(romdir, name) }
+        if roms.chargen.len() == 0 && name.starts_with("chargen-") { roms.chargen = fc_join(romdir, name) }
+        if roms.basiclo.len() == 0 && name.starts_with("basiclo-") { roms.basiclo = fc_join(romdir, name) }
+        if roms.basichi.len() == 0 && name.starts_with("basichi-") { roms.basichi = fc_join(romdir, name) }
+        if roms.kernal.len() == 0 && name.starts_with("kernal-") { roms.kernal = fc_join(romdir, name) }
+    }
+    roms
+}
+
+pub fn fc_c128_roms_complete(r: C128Roms) -> bool {
+    r.basic64.len() > 0 && r.kernal64.len() > 0 && r.chargen.len() > 0 &&
+    r.basiclo.len() > 0 && r.basichi.len() > 0 && r.kernal.len() > 0
+}
+
+pub fn fc_c128_rom_missing_message() -> str needs { std.sys.Process } {
+    let exe = fc_exe_dir()
+    "bloodC64: C128 ROM files not found in res/rom/c128 (basic64, basiclo, basichi, chargen, kernal, kernal64).\nLooked in:\n  ${exe}/res/rom/c128 (next to the executable)\n  ./res/rom/c128 (current directory)\n  $$XDG_DATA_HOME/bloodC64/res/rom/c128\nCopy the VICE C128 ROM set into res/rom/c128.\n"
+}
+
 
 
 // ------------------------------------------------------------ chooser state

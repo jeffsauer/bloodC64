@@ -8,9 +8,12 @@ namespace bloodC64
 //
 // The expected hashes are bloodC64 self-baselines, originally recorded at
 // 149043e and re-recorded when the TOD hash input changed to the four BCD
-// clock registers in the CIA TOD/serial and SID reads change. They are not
-// zinc64's hashes: zinc64 hashes a different state (visible RAM, the
-// framebuffer and audio samples) with Rust's DefaultHasher.
+// clock registers in the CIA TOD/serial and SID reads change, and again
+// after the CIA PRA read fix (input pins now read high, `port_a | ~ddra`,
+// matching VICE's open-collector IEC handling — the C64 KERNAL's serial
+// wait loop sees the idle-high line and the demos end in different states).
+// They are not zinc64's hashes: zinc64 hashes a different state (visible
+// RAM, the framebuffer and audio samples) with Rust's DefaultHasher.
 
 @overflow(wrap)
 priv fn mix(h: u64, b: u8) -> u64 {
@@ -73,48 +76,48 @@ priv fn replay(path: str, frames: u64) -> u64 needs { std.sys.Fs } fails { std.s
 test "replay MusicIrq" {
     provide { std.sys.Host } {
         let h = replay("testdata/MusicIrq.prg", 400)?
-        assert h == 4949281614686794738
+        assert h == 12956019447509320986
     }
 }
 test "replay Scroll" {
     provide { std.sys.Host } {
         let h = replay("testdata/Scroll.prg", 400)?
-        assert h == 3870639476456666280
+        assert h == 16248628510104574192
     }
 }
 test "replay SimpleSplits" {
     provide { std.sys.Host } {
         let h = replay("testdata/SimpleSplits.prg", 400)?
-        assert h == 9838786191819491024
+        assert h == 14697695963143391304
     }
 }
 test "replay SineAndGraphics" {
     provide { std.sys.Host } {
         let h = replay("testdata/SineAndGraphics.prg", 400)?
-        assert h == 8747558014557865050
+        assert h == 17705045947098353074
     }
 }
 test "replay KoalaShower" {
     provide { std.sys.Host } {
         let h = replay("testdata/KoalaShower.prg", 400)?
-        assert h == 15622974828259296777
+        assert h == 2439581335132884049
     }
 }
 test "replay FloydSteinberg" {
     provide { std.sys.Host } {
         let h = replay("testdata/FloydSteinberg.prg", 400)?
-        assert h == 10877279435859598240
+        assert h == 7262447655760911864
     }
 }
 test "replay Message" {
     provide { std.sys.Host } {
         let h = replay("testdata/Message.prg", 400)?
-        assert h == 374277279284490151
+        assert h == 14628618542563376767
     }
 }
 test "replay SID_Player" {
     provide { std.sys.Host } {
         let h = replay("testdata/SID_Player.prg", 400)?
-        assert h == 4459769853119489418
+        assert h == 3978605559741218274
     }
 }
