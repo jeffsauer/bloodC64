@@ -24,10 +24,10 @@ pub fn Cpu.new() -> Cpu { Cpu { a: 0, x: 0, y: 0, sp: 0xfd, pc: 0, p: 0x24, jam:
 pub fn Cpu.new_drive() -> Cpu { Cpu { a: 0, x: 0, y: 0, sp: 0xfd, pc: 0, p: 0x24, jam: false, total_cycles: 0, is_drive: true } }
 
 priv fn cpu_read(cpu: Cpu, mut m: Machine, addr: u16) -> u8 {
-    if cpu.is_drive { Drive1541.read(mut m.drive1541, addr) } else { Machine.read(mut m, addr) }
+    if cpu.is_drive { Drive.read(mut m.drive8, addr) } else { Machine.read(mut m, addr) }
 }
 priv fn cpu_write(cpu: Cpu, mut m: Machine, addr: u16, v: u8) {
-    if cpu.is_drive { Drive1541.write(mut m.drive1541, addr, v) } else { Machine.write(mut m, addr, v) }
+    if cpu.is_drive { Drive.write(mut m.drive8, addr, v) } else { Machine.write(mut m, addr, v) }
 }
 priv fn cpu_read16(cpu: Cpu, mut m: Machine, addr: u16) -> u16 {
     let lo = cpu_read(cpu, mut m, addr)

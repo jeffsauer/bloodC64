@@ -324,7 +324,7 @@ pub fn load_dos1541_rom(dos1541_path: str) -> Vec<u8> needs { std.sys.Fs } fails
 pub fn enable_drive8_at_power_on(mut m: Machine, dos1541_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let drom = load_dos1541_rom(dos1541_path)?
     if drom.len() >= 16384 {
-        Machine.enable_drive1541(mut m, drom)
+        Machine.enable_drive(mut m, drom)
     }
 }
 
@@ -338,10 +338,10 @@ pub fn attach_media_file(mut m: Machine, path: str, mode: AttachMode, dos1541_pa
     }
     let iname = std.text.lower(img.name)
     let needs_drive = mode is .DiskAttach || iname.ends_with(".d64")
-    if needs_drive && !m.drive1541.enabled {
+    if needs_drive && !m.drive8.enabled {
         let drom = load_dos1541_rom(dos1541_path)?
         if drom.len() >= 16384 {
-            Machine.enable_drive1541(mut m, drom)
+            Machine.enable_drive(mut m, drom)
         }
     }
     if img.flip_names.len() > 1 {

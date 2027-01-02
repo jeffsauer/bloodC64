@@ -102,7 +102,7 @@ test "machine detach_drive and fliplist add/remove/clear work" {
     assert m.flip_names.len() == 0
     Machine.detach_drive(mut m)
     assert m.drive_name == ""
-    assert m.drive.len() == 0
+    assert !m.drive8.disk.loaded
 }
 
 test "scale_samples respects volume and mute" {

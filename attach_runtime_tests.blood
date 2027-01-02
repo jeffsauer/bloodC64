@@ -20,7 +20,7 @@ priv fn fresh_machine() -> Machine needs { std.sys.Fs } fails { std.sys.IoError 
 test "drive 8 is enabled at power-on like VICE true drive emulation" {
     provide { std.sys.Host } {
         let m = fresh_machine()?
-        assert m.drive1541.enabled
+        assert m.drive8.enabled
         boot_frames(mut m, 200)?
         // With the drive on the bus the KERNAL leaves ATN released (CIA2 PA $57/$97).
         assert (m.cia2.port_a & 0x08) == 0
