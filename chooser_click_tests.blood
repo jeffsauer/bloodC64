@@ -1,0 +1,66 @@
+// Regression guard for the file-chooser list: every row — including the last
+// one — must deliver its click.
+//
+// The list container used to `on_input { .Down => .Take }`, which latches a
+// pointer capture on the list; that capture swallowed the click on the final
+// row's button. The container now lets pointer Downs fall through (focus is set
+// explicitly via Cmds.focus on open/click, and typeahead is fed by
+// poll_host_keys). This test drives the real `gui_draw_chooser` and clicks the
+// last row; it fails if a pointer-capturing `.Take` is ever re-added.
+
+namespace bloodC64
+
+@derive(Copy)
+priv struct ChooserClickApp {
+    last_ix: i64 = -1
+}
+
+// Draws the real chooser dialog with a fixed 9-item listing (directories off,
+// so all entries are files) built fresh each pass so the layout is stable.
+priv fn chooser_click_draw(_s: ChooserClickApp, mut v: ui.View<GuiMsg>) {
+    let items = Vec.new<DirItem>()
+    for i in 0..9u64 {
+        items.push(DirItem { name: "f${i}", is_dir: false })
+    }
+    let c = GuiChrome {}
+    c.dialog = .Chooser
+    c.chooser.dir = "/tmp"
+    c.chooser.items = items
+    c.chooser.sel = 0
+    gui_draw_chooser(c, mut v)
+}
+
+priv fn chooser_click_on(mut s: ChooserClickApp, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> {
+    match msg {
+        .ChooserClick { ix } => s.last_ix = ix.to_i64()
+        _ => ()
+    }
+    cmds
+}
+
+// Click the centre of row `row` and return the ix it delivered, or -1.
+priv fn click_row(mut w: ui.Scene<GuiMsg>, row: u64) -> i64 {
+    let id = ui.Id.root().child("chooser_overlay").child("chooser_center").child("chooser_panel").child("fc_body").child("fc_list").child("row_${row}")
+    let .Some(ix) = w.slab.shown.find(id) else { return -1 }
+    let r = w.slab.shown.presented[ix]
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    let app = ChooserClickApp {}
+    w.input_with(mut app, .Move { x, y }, chooser_click_draw, chooser_click_on)
+    w.input_with(mut app, .Down { x, y }, chooser_click_draw, chooser_click_on)
+    w.input_with(mut app, .Up { x, y }, chooser_click_draw, chooser_click_on)
+    app.last_ix
+}
+
+test "chooser: every file-list row, including the last, is clickable" {
+    let app = ChooserClickApp {}
+    let w = ui.Scene.open<GuiMsg>(64, 1200.0, 900.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, chooser_click_draw)
+    // Rows 0..8 are drawn (9 items, fc_rows() == 16). Every one must click.
+    for r in 0..9u64 {
+        let got = click_row(mut w, r)
+        assert got == r.to_i64()
+    }
+}

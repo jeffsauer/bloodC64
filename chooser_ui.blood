@@ -108,7 +108,12 @@ pub fn gui_draw_chooser(c: GuiChrome, mut v: ui.View<GuiMsg>) {
                         v.on_input { move event =>
                             match event.kind {
                                 .Text { text } => .Send(.Text { text: text.clone() })
-                                .Down { .. } => .Take
+                                // Do NOT `.Take` pointer Downs here: taking them latches a
+                                // pointer capture on the list that swallows the click on the
+                                // last row's button (engine capture routing drops the final
+                                // child). Keyboard focus is set explicitly via Cmds.focus on
+                                // open and on each .ChooserClick, and typeahead is fed by
+                                // poll_host_keys, so nothing needs the capture.
                                 _ => .Pass
                             }
                         }

@@ -1,5 +1,34 @@
 # bloodC64 — Session notes (2026-12-31)
 
+## Current status (2027-01-01: file chooser last row clickable, 174/174)
+
+`blood check` ok, **174/174 tests** green. Fixed the Smart-attach file
+chooser: the last item of the left-column list could not be clicked.
+
+- Root cause: `fc_list`'s `on_input` returned `.Take` for pointer
+  `.Down`. Per `pkg/ui` view.blood, a `Down` returning `.Send`/`.Take`
+  latches an `InputGrip` pointer capture (until `Up`/`Cancel`) and moves
+  keyboard focus to the node; the grip swallows the following `.Up` of the
+  row's `button_box`, so the click on the final row never resolved to
+  `.ChooserClick`. A headless repro reproduced exactly the reported
+  pattern: with the `.Take` arm, middle rows work but the last row is
+  dead; without it, every row works.
+- Fix (`chooser_ui.blood`): removed the `.Down { .. } => .Take` arm so
+  pointer Downs fall through to `_ => .Pass`; rows handle their own clicks.
+  Safe because keyboard focus is set explicitly via
+  `ui.Cmds.focus(.fc_list)` on dialog open (gui.blood) and on every
+  `.ChooserClick`, and typeahead is fed by `poll_host_keys` ->
+  `pending_typeahead` -> `.Tick`, independent of UI focus/capture.
+- New `chooser_click_tests.blood` (1 test, headless): drives the real
+  `gui_draw_chooser` with a 9-item listing, clicks each row 0..8 and
+  asserts each delivers `.ChooserClick { ix }`. Verified as a real guard:
+  re-adding the `.Take` arm makes it fail (`-1 != 8`), reverting passes.
+
+Verified in the omabox box `bloodC64`: Smart attach opens in
+C64Games (9 items), the last item `Tetris_C64_EN.zip` now
+selects/highlights and previews on click; double-click attach and
+arrow-key/typeahead navigation unchanged.
+
 ## Current status (2027-01-01: VICE border-mode geometry crop, 173/173)
 
 `blood check` ok, **173/173 tests** green. The display now crops the VIC
